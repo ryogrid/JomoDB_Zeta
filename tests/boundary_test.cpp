@@ -136,24 +136,29 @@ std::map<std::string, std::vector<std::byte>> scan_all(Db& db) {
 
 // ----------------------------------------------------------------
 // Maximum key (1,024 bytes) with the guaranteed value size
-// (1,978 bytes), including after the tree has split around it:
-// the guarantee of 02 section 5 holds for any key in any leaf.
+// (1,934 bytes — the 48-byte versioned cell fixed part of
+// design-mvcc/01 section 3.1 shrank it from 1,978), including
+// after the tree has split around it: the guarantee of 02
+// section 5 holds for any key in any leaf. (The byte counts are
+// literals here: the public kMaxKeySize/kMaxValueSize constants
+// are now the 10 GB configured-limit defaults of design-mvcc/06
+// section 1.1, not the format's inline capacities.)
 // ----------------------------------------------------------------
 void max_key_and_guaranteed_value() {
     Db db = open_fresh("maxkey");
-    const std::string key_a(kMaxKeySize, 'K');
-    const std::string key_b(kMaxKeySize, 'L');
-    const auto value_a = pattern_value(kMaxValueSize, 1);
-    const auto value_b = pattern_value(kMaxValueSize, 2);
+    const std::string key_a(1024, 'K');
+    const std::string key_b(1024, 'L');
+    const auto value_a = pattern_value(1934, 1);
+    const auto value_b = pattern_value(1934, 2);
     commit_put(db, key_a, value_a);
     // Force splits with ordinary keys, then place the second
     // max-size pair. The filler keys ("f...") all sort after both
     // max keys, so the leaf that receives key_b has a short filler
     // key (or nothing) as its high key: the worst case HK = 1,024
     // is NOT constructed here. The assertion still covers the
-    // guarantee, because the per-operation limit 4026 - K - HK
+    // guarantee, because the per-operation limit 3982 - K - HK
     // shrinks as HK grows and reaches its minimum, exactly
-    // 1,978, at the largest legal HK = K = 1,024 — a 1,978-byte
+    // 1,934, at the largest legal HK = K = 1,024 — a 1,934-byte
     // value is within the limit for every legal high-key length,
     // so placing it under a maximum key in an already-split tree
     // exercises the guarantee in a non-trivial leaf.
@@ -177,13 +182,12 @@ void max_key_and_guaranteed_value() {
 }
 
 // ----------------------------------------------------------------
-// Per-operation values near the ceiling (02 section 5): with a
-// 1-byte key in a fresh database's rightmost (only) leaf the
-// high key is empty, so the absolute ceiling 4,025 is reachable;
-// with a maximum key in the same position the limit is exactly
-// 4026 - 1024 - 0 = 3,002. One byte over either limit is
-// ValueTooLarge and — a validation-class error — leaves the
-// transaction active.
+// Values at and past the old per-operation ceiling (02 section
+// 5): the two largest sizes that used to fit in a page still
+// store and persist (the first blocks), and the sizes the
+// ceiling used to reject are ordinary chained values since
+// overflow storage landed (design-mvcc/06) — the third block
+// pins that acceptance.
 // ----------------------------------------------------------------
 void per_operation_ceiling() {
     {
@@ -199,8 +203,8 @@ void per_operation_ceiling() {
     }
     {
         Db db = open_fresh("ceil2");
-        const std::string key(kMaxKeySize, 'K');
-        const auto value = pattern_value(3002, 4);
+        const std::string key(1024, 'K');
+        const auto value = pattern_value(2958, 4);
         commit_put(db, key, value);
         CHECK(db.shutdown().has_value());
         Db db2 = reopen("ceil2");
@@ -210,24 +214,23 @@ void per_operation_ceiling() {
         cleanup(scratch_path("ceil2"));
     }
     {
+        // The sizes the per-operation ceiling used to reject
+        // are ordinary chained values now (design-mvcc/06): a
+        // 2,959-byte value under a maximum key, and a value one
+        // byte past the old absolute in-page maximum, both
+        // store, commit, and read back after a restart.
         Db db = open_fresh("ceil3");
-        auto tx = db.begin();
-        CHECK(tx.has_value());
-        const std::string key(kMaxKeySize, 'K');
-        CHECK_ERR(tx.value().put(key, pattern_value(3003, 5)),
-                  Error::ValueTooLarge);
-        CHECK_ERR(tx.value().put("x",
-                                 pattern_value(kAbsoluteMaxValueSize + 1,
-                                               6)),
-                  Error::ValueTooLarge);
-        // Both rejections leave the transaction active.
-        CHECK(tx.value().put("ok", bytes_of("fine")).has_value());
-        CHECK(tx.value().commit().has_value());
+        const std::string key(1024, 'K');
+        const auto v2959 = pattern_value(2959, 5);
+        commit_put(db, key, v2959);
+        const auto vbig = pattern_value(kAbsoluteMaxValueSize + 1, 6);
+        commit_put(db, "x", vbig);
         CHECK(db.shutdown().has_value());
         Db db2 = reopen("ceil3");
-        CHECK(committed_get(db2, key) == std::nullopt);
-        auto got = committed_get(db2, "ok");
-        CHECK(got.has_value() && string_of(*got) == "fine");
+        auto got_key = committed_get(db2, key);
+        CHECK(got_key.has_value() && *got_key == v2959);
+        auto got_x = committed_get(db2, "x");
+        CHECK(got_x.has_value() && *got_x == vbig);
         CHECK(db2.shutdown().has_value());
         cleanup(scratch_path("ceil3"));
     }

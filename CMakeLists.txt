@@ -21,11 +21,14 @@ add_library(jomodb
   src/storage/disk_manager.cpp
   src/storage/buffer_pool.cpp
   src/core/db_inner.cpp
+  src/tree/overflow_chain.cpp
   src/tree/tree.cpp
   src/wal/log_record.cpp
   src/wal/log_manager.cpp
   src/wal/checkpoint.cpp
   src/tx/lock_manager.cpp
+  src/tx/version_store.cpp
+  src/tx/spill_file.cpp
   src/recovery/recovery.cpp
   src/core/tx.cpp
   src/common/config.cpp
@@ -47,7 +50,7 @@ add_test(NAME smoke COMMAND jomodb-smoke)
 # Unit tests. They exercise internal components (page layer, disk
 # manager, buffer pool, DbInner, log/lock managers, recovery), so
 # they also see src/.
-foreach(test_name page disk buffer_pool db tree log lock tx recovery config)
+foreach(test_name page disk buffer_pool db tree log lock tx recovery config mvcc)
   add_executable(jomodb-${test_name}-test tests/${test_name}_test.cpp)
   target_include_directories(jomodb-${test_name}-test PRIVATE src)
   target_link_libraries(jomodb-${test_name}-test PRIVATE jomodb)
@@ -101,7 +104,7 @@ add_test(NAME log_concurrency COMMAND jomodb-concurrency-test logmt)
 # restart, crash during recovery, the 03 section 6.5 meta
 # ladder, torn pages with/without a PageImage). All see src/
 # for the internal headers they exercise.
-foreach(test_name wal_fuzz boundary shutdown restart checkpoint)
+foreach(test_name wal_fuzz boundary shutdown restart checkpoint overflow memory)
   add_executable(jomodb-${test_name}-test tests/${test_name}_test.cpp)
   target_include_directories(jomodb-${test_name}-test PRIVATE src)
   target_link_libraries(jomodb-${test_name}-test PRIVATE jomodb)

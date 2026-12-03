@@ -8,6 +8,16 @@
 // tests/tree_test.cpp in Phase 4 so both suites run the same
 // checks. The checker fetches pages through the buffer pool
 // directly, so it may only run when no transaction is active.
+//
+// With overflow storage (design-mvcc/06), the strings a page
+// denotes are not always the bytes it stores: leaf keys,
+// separators and high keys are compared as FULL strings,
+// materialised through their overflow chains, and separators
+// are validated under the relaxed invariant of 06 section 4.1
+// (max(left) < S <= min(right)) — which is exactly what the
+// routed-bound structure below checks, since a child's key
+// range is [separator_before, separator_after) in full strings
+// and a page's high key must equal its successor's low bound.
 
 #include <algorithm>
 #include <map>
@@ -18,6 +28,7 @@
 
 #include "core/db_inner.hpp"
 #include "storage/page.hpp"
+#include "tree/overflow_chain.hpp"
 
 namespace jomodb_test {
 
@@ -38,9 +49,10 @@ bool fetch_copy(DbInner& inner, PageId id, PageImage& out) {
 // ------------------------------------------------------------------
 
 struct InvariantChecker {
-    explicit InvariantChecker(DbInner& db) : inner(db) {}
+    explicit InvariantChecker(DbInner& db) : inner(db), chains(db) {}
 
     DbInner& inner;
+    OverflowChains chains;
     bool ok = true;
     std::string why;
     std::map<std::uint16_t, std::vector<PageId>> level_pages;
@@ -56,6 +68,16 @@ struct InvariantChecker {
 
     static std::string str_of(std::span<const std::byte> s) {
         return {reinterpret_cast<const char*>(s.data()), s.size()};
+    }
+
+    // The full string a descriptor denotes, or nullopt when its
+    // chain cannot be read (a checker failure, reported by the
+    // caller through fail()).
+    std::optional<std::string> full_string(const KeyDescriptor& d) {
+        if (d.total_length == 0) return std::string{};
+        auto bytes = chains.materialise(d);
+        if (!bytes) return std::nullopt;
+        return str_of(bytes.value());
     }
 
     static bool in_range(const std::string& k,
@@ -80,13 +102,17 @@ struct InvariantChecker {
             fail("level mismatch");
             return;
         }
-        const auto hk = page.high_key();
+        const auto hk = full_string(page.high_key_descriptor());
+        if (!hk) {
+            fail("high key chain unreadable");
+            return;
+        }
         if (high) {
-            if (str_of(hk) != *high) {
+            if (*hk != *high) {
                 fail("page high key != routed high bound");
                 return;
             }
-        } else if (!hk.empty()) {
+        } else if (!hk->empty()) {
             fail("rightmost page carries a high key");
             return;
         }
@@ -101,17 +127,44 @@ struct InvariantChecker {
                 return;
             }
             std::string prev;
+            std::uint64_t prev_key_length = 0;
+            PageId prev_key_head = 0;
             for (std::size_t i = 0; i < page.cell_count(); ++i) {
-                const std::string k = str_of(page.leaf_cell(i).key);
-                if (i > 0 && !(prev < k)) {
-                    fail("leaf keys not strictly increasing");
+                const auto cell = page.leaf_cell(i);
+                const auto k = full_string(KeyDescriptor{
+                    cell.key, cell.key_length, cell.key_chain_head});
+                if (!k) {
+                    fail("leaf key chain unreadable");
                     return;
                 }
-                if (!in_range(k, low, high)) {
+                // Non-decreasing, not strictly increasing: a
+                // key's version chain occupies consecutive slots
+                // with equal keys (design-mvcc/01 section 3.1),
+                // which the non-decreasing check also keeps
+                // consecutive (an equal key can never reappear
+                // after a larger one).
+                if (i > 0 && prev > *k) {
+                    fail("leaf keys not non-decreasing");
+                    return;
+                }
+                // All version cells of one key carry the SAME
+                // key descriptor (design-mvcc/06 section 3.2):
+                // equal full keys in a run must agree on total
+                // length and chain head.
+                if (i > 0 && prev == *k &&
+                    (cell.key_length != prev_key_length ||
+                     cell.key_chain_head != prev_key_head)) {
+                    fail("version cells of a key disagree on the "
+                         "key descriptor");
+                    return;
+                }
+                if (!in_range(*k, low, high)) {
                     fail("leaf key outside [low, high)");
                     return;
                 }
-                prev = k;
+                prev = *k;
+                prev_key_length = cell.key_length;
+                prev_key_head = cell.key_chain_head;
             }
             return;
         }
@@ -121,24 +174,39 @@ struct InvariantChecker {
         }
         std::string prev_sep;
         for (std::size_t i = 1; i < page.cell_count(); ++i) {
-            const std::string k = str_of(page.internal_cell(i).key);
-            if (i > 1 && !(prev_sep < k)) {
+            const auto cell = page.internal_cell(i);
+            const auto k = full_string(cell.descriptor());
+            if (!k) {
+                fail("separator chain unreadable");
+                return;
+            }
+            if (i > 1 && !(prev_sep < *k)) {
                 fail("separators not strictly increasing");
                 return;
             }
-            prev_sep = k;
+            prev_sep = *k;
         }
         for (std::size_t i = 0; i < page.cell_count(); ++i) {
             const auto cell = page.internal_cell(i);
-            const std::optional<std::string> clow =
-                (i == 0) ? low
-                         : std::optional<std::string>(
-                               str_of(page.internal_cell(i).key));
-            const std::optional<std::string> chigh =
-                (i + 1 < page.cell_count())
-                    ? std::optional<std::string>(
-                          str_of(page.internal_cell(i + 1).key))
-                    : high;
+            std::optional<std::string> clow = low;
+            if (i > 0) {
+                auto s = full_string(page.internal_cell(i).descriptor());
+                if (!s) {
+                    fail("separator chain unreadable");
+                    return;
+                }
+                clow = s;
+            }
+            std::optional<std::string> chigh = high;
+            if (i + 1 < page.cell_count()) {
+                auto s =
+                    full_string(page.internal_cell(i + 1).descriptor());
+                if (!s) {
+                    fail("separator chain unreadable");
+                    return;
+                }
+                chigh = s;
+            }
             dfs(cell.child, clow, chigh,
                 static_cast<std::uint16_t>(expect_level - 1), depth + 1);
             if (!ok) return;
@@ -183,8 +251,9 @@ struct InvariantChecker {
                 PageImage cimg;
                 if (!fetch_copy(inner, chain[i], cimg)) return false;
                 const auto succ_low = low_of[chain[i + 1]];
-                if (!succ_low ||
-                    str_of(TreePage(cimg).high_key()) != *succ_low) {
+                const auto hk =
+                    full_string(TreePage(cimg).high_key_descriptor());
+                if (!succ_low || !hk || *hk != *succ_low) {
                     fail("high key != successor low bound");
                     return false;
                 }

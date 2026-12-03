@@ -139,7 +139,7 @@ void check_tree(DbInner& inner, const char* where) {
 
 void check_get(Tree& tree, const Model& model, const std::string& key) {
     auto it = model.find(key);
-    auto got = tree.get(key);
+    auto got = tree.get_latest(key);
     if (it == model.end()) {
         CHECK(!got.has_value());
         if (got) return;
@@ -152,7 +152,7 @@ void check_get(Tree& tree, const Model& model, const std::string& key) {
 
 void check_scan(Tree& tree, const Model& model, const std::string& start,
                 const std::string& end) {
-    auto got = tree.scan_range(start, end);
+    auto got = tree.scan_latest(start, end);
     CHECK(got.has_value());
     if (!got) return;
     std::vector<Tree::Entry> expected;
@@ -184,50 +184,52 @@ void single_leaf_crud_and_validation() {
     Model model;
 
     check_get(tree, model, "a");
-    auto missing_erase = tree.erase("a", sink);
+    auto missing_erase = tree.erase("a", /*self=*/1, sink);
     CHECK(!missing_erase.has_value());
     CHECK(missing_erase.error().error == Error::NotFound);
 
-    CHECK(tree.put("a", bytes_of("1"), sink).has_value());
+    CHECK(tree.put("a", bytes_of("1"), /*self=*/1, sink).has_value());
     model["a"] = bytes_of("1");
-    CHECK(tree.put("b", bytes_of(""), sink).has_value());  // empty value
+    CHECK(tree.put("b", bytes_of(""), /*self=*/1, sink).has_value());  // empty value
     model["b"] = {};
     check_get(tree, model, "a");
     check_get(tree, model, "b");
 
-    CHECK(tree.put("a", bytes_of("22"), sink).has_value());  // overwrite
+    CHECK(tree.put("a", bytes_of("22"), /*self=*/1, sink).has_value());  // overwrite
     model["a"] = bytes_of("22");
     check_get(tree, model, "a");
 
-    CHECK(tree.erase("a", sink).has_value());
+    CHECK(tree.erase("a", /*self=*/1, sink).has_value());
     model.erase("a");
     check_get(tree, model, "a");
-    auto again = tree.erase("a", sink);
+    auto again = tree.erase("a", /*self=*/1, sink);
     CHECK(!again.has_value());
     CHECK(again.error().error == Error::NotFound);
 
-    // Validation (07): empty key, oversized key, malformed UTF-8,
-    // oversized value.
-    auto empty_key = tree.put("", bytes_of("v"), sink);
+    // Validation (07): the empty key is the one argument error
+    // left at this layer. What used to be format limits are
+    // ordinary data since design-mvcc/06: a 1,025-byte key
+    // (stored through a key chain), a value past the old
+    // absolute in-page maximum (a value chain), and a key that
+    // is not valid UTF-8 (keys are arbitrary byte strings, 06
+    // section 9) all store and read back.
+    auto empty_key = tree.put("", bytes_of("v"), /*self=*/1, sink);
     CHECK(!empty_key.has_value());
     CHECK(empty_key.error().error == Error::InvalidArgument);
-    auto empty_get = tree.get("");
+    auto empty_get = tree.get_latest("");
     CHECK(!empty_get.has_value());
     CHECK(empty_get.error().error == Error::InvalidArgument);
     const std::string big_key(1025, 'k');
-    auto too_big = tree.put(big_key, bytes_of("v"), sink);
-    CHECK(!too_big.has_value());
-    CHECK(too_big.error().error == Error::KeyTooLarge);
+    CHECK(tree.put(big_key, bytes_of("v"), /*self=*/1, sink).has_value());
+    model[big_key] = bytes_of("v");
     const std::string bad_utf8("\xff\xfe", 2);
-    auto bad = tree.put(bad_utf8, bytes_of("v"), sink);
-    CHECK(!bad.has_value());
-    CHECK(bad.error().error == Error::InvalidArgument);
-    auto too_large_value = tree.put("ok", pattern_value(4026, 1), sink);
-    CHECK(!too_large_value.has_value());
-    CHECK(too_large_value.error().error == Error::ValueTooLarge);
-    auto bad_scan = tree.scan_range("", bad_utf8);
-    CHECK(!bad_scan.has_value());
-    CHECK(bad_scan.error().error == Error::InvalidArgument);
+    CHECK(tree.put(bad_utf8, bytes_of("v"), /*self=*/1, sink).has_value());
+    model[bad_utf8] = bytes_of("v");
+    const auto big_value = pattern_value(4026, 1);
+    CHECK(tree.put("ok", big_value, /*self=*/1, sink).has_value());
+    model["ok"] = big_value;
+    auto bad_scan = tree.scan_latest("", bad_utf8);
+    CHECK(bad_scan.has_value());
 
     check_full(tree, model);
     check_tree(*f.inner, "crud");
@@ -243,7 +245,7 @@ void leaf_split_and_root_install() {
     for (int i = 0; i < 200; ++i) {
         std::snprintf(buf, sizeof(buf), "k%03d", i);
         auto v = pattern_value(64, static_cast<unsigned>(i));
-        CHECK(tree.put(buf, v, sink).has_value());
+        CHECK(tree.put(buf, v, /*self=*/1, sink).has_value());
         model[buf] = v;
     }
     // The root must have been replaced by an internal node.
@@ -277,7 +279,7 @@ void three_level_growth() {
     for (int i = 0; i < 5000; ++i) {
         std::snprintf(buf, sizeof(buf), "n%05d", i);
         auto v = pattern_value(200, static_cast<unsigned>(i));
-        CHECK(tree.put(buf, v, sink).has_value());
+        CHECK(tree.put(buf, v, /*self=*/1, sink).has_value());
         model[buf] = v;
     }
     PageImage img;
@@ -302,7 +304,7 @@ void three_level_growth() {
     for (int idx : order) {
         std::snprintf(buf, sizeof(buf), "s%05d", idx);
         auto v = pattern_value(300, static_cast<unsigned>(idx));
-        CHECK(tree2.put(buf, v, sink).has_value());
+        CHECK(tree2.put(buf, v, /*self=*/1, sink).has_value());
         model2[buf] = v;
     }
     CHECK(fetch_copy(*g.inner, g.inner->root_page_id(), img));
@@ -321,14 +323,14 @@ void erase_empties_leaf_no_merge() {
     for (int i = 0; i < 60; ++i) {
         std::snprintf(buf, sizeof(buf), "a%02d", i);
         auto v = pattern_value(300, static_cast<unsigned>(i));
-        CHECK(tree.put(buf, v, sink).has_value());
+        CHECK(tree.put(buf, v, /*self=*/1, sink).has_value());
         model[buf] = v;
     }
-    // Erase a contiguous run long enough to empty at least one
-    // whole leaf (a leaf here holds ~13 entries).
+    // Erase a contiguous run long enough to fully delete at
+    // least one whole leaf (a leaf here holds ~11 entries).
     for (int i = 10; i < 50; ++i) {
         std::snprintf(buf, sizeof(buf), "a%02d", i);
-        CHECK(tree.erase(buf, sink).has_value());
+        CHECK(tree.erase(buf, /*self=*/1, sink).has_value());
         model.erase(buf);
     }
     check_tree(*f.inner, "erase");
@@ -337,7 +339,9 @@ void erase_empties_leaf_no_merge() {
     check_get(tree, model, "a05");  // neighbours survive
     check_get(tree, model, "a55");
 
-    // Walk the leaf level and confirm an empty leaf is still linked.
+    // Walk the leaf level and confirm a fully-deleted leaf is
+    // still linked: deletes mark versions (the cells stay), and
+    // leaves are never merged away.
     PageId id = f.inner->root_page_id();
     for (;;) {
         PageImage img;
@@ -346,15 +350,19 @@ void erase_empties_leaf_no_merge() {
         if (page.type() == PageType::kLeaf) break;
         id = page.internal_cell(0).child;
     }
-    int empty_leaves = 0;
+    int dead_leaves = 0;
     while (id != kNoPage) {
         PageImage img;
         CHECK(fetch_copy(*f.inner, id, img));
         TreePage page(img);
-        if (page.cell_count() == 0) ++empty_leaves;
+        bool all_dead = page.cell_count() > 0;
+        for (std::size_t i = 0; i < page.cell_count(); ++i) {
+            if (page.leaf_cell(i).deleter == 0) all_dead = false;
+        }
+        if (all_dead) ++dead_leaves;
         id = page.right_link();
     }
-    CHECK(empty_leaves >= 1);
+    CHECK(dead_leaves >= 1);
     f.dispose();
 }
 
@@ -365,29 +373,31 @@ void boundary_sizes() {
     Model model;
 
     const std::string key1024(1024, 'K');
-    const auto v1978 = pattern_value(1978, 3);
-    CHECK(tree.put(key1024, v1978, sink).has_value());  // guaranteed limit
-    model[key1024] = v1978;
+    const auto v1934 = pattern_value(1934, 3);
+    CHECK(tree.put(key1024, v1934, /*self=*/1, sink).has_value());  // guaranteed limit
+    model[key1024] = v1934;
 
-    const auto v4025 = pattern_value(4025, 4);
-    CHECK(tree.put("x", v4025, sink).has_value());  // per-op limit, HK = 0
-    model["x"] = v4025;
+    const auto v3981 = pattern_value(3981, 4);
+    CHECK(tree.put("x", v3981, /*self=*/1, sink).has_value());  // per-op limit, HK = 0
+    model["x"] = v3981;
 
     const std::string key1024b(1024, 'L');
-    const auto v1979 = pattern_value(1979, 5);
-    CHECK(tree.put(key1024b, v1979, sink).has_value());  // fits per-op here
-    model[key1024b] = v1979;
+    const auto v1935 = pattern_value(1935, 5);
+    CHECK(tree.put(key1024b, v1935, /*self=*/1, sink).has_value());  // fits per-op here
+    model[key1024b] = v1935;
 
-    auto too_big = tree.put("y", pattern_value(4026, 6), sink);
-    CHECK(!too_big.has_value());
-    CHECK(too_big.error().error == Error::ValueTooLarge);
+    // One byte past the old absolute in-page maximum: an
+    // ordinary chained value since design-mvcc/06.
+    const auto v3982 = pattern_value(3982, 6);
+    CHECK(tree.put("y", v3982, /*self=*/1, sink).has_value());
+    model["y"] = v3982;
 
     // Force many splits around the boundary entries.
     char buf[16];
     for (int i = 0; i < 300; ++i) {
         std::snprintf(buf, sizeof(buf), "m%03d", i);
         auto v = pattern_value(100, static_cast<unsigned>(i));
-        CHECK(tree.put(buf, v, sink).has_value());
+        CHECK(tree.put(buf, v, /*self=*/1, sink).has_value());
         model[buf] = v;
     }
     check_tree(*f.inner, "bounds");
@@ -400,15 +410,17 @@ void boundary_sizes() {
     Fixture g = Fixture::create("bounds2", 8);
     Tree tree2(*g.inner);
     Model model2;
-    for (int i = 0; i < 19; ++i) {
+    for (int i = 0; i < 15; ++i) {
         std::snprintf(buf, sizeof(buf), "o%02d", i);
         auto v = pattern_value(200, static_cast<unsigned>(i));
-        CHECK(tree2.put(buf, v, sink).has_value());
+        CHECK(tree2.put(buf, v, /*self=*/1, sink).has_value());
         model2[buf] = v;
     }
     CHECK(g.inner->root_page_id() == 2);  // still a single leaf
-    const auto big = pattern_value(1978, 9);
-    CHECK(tree2.put("o00", big, sink).has_value());
+    // A maximum INLINE value (1,024 bytes): a larger one would
+    // be chained and the cell would not grow at all.
+    const auto big = pattern_value(1024, 9);
+    CHECK(tree2.put("o00", big, /*self=*/1, sink).has_value());
     model2["o00"] = big;
     CHECK(g.inner->root_page_id() != 2);  // the overwrite split it
     check_tree(*g.inner, "bounds2");
@@ -417,16 +429,15 @@ void boundary_sizes() {
 }
 
 // ------------------------------------------------------------------
-// Internal split at the byte boundary (regression): the split
-// formulas must charge the slot-0 pseudo-cell's slot to each half.
-// The construction fills a level-1 root by direct separator inserts
-// until one more post splits it, with separator key lengths
-// [1024, 1024, 1024, 914, 88, 88] in the merged sequence: at the
-// count midpoint (mid = 3) the left half's usage is exactly 4,096
-// under the old arithmetic that omitted the pseudo-cell slot, but
-// 4,098 in truth, so the old code chose mid = 3 and the rebuild
-// failed with Corrupt. The fixed chooser must reject that midpoint
-// and complete the split.
+// Internal split with maximum-length keys: many 1,024-byte keys
+// (each stored whole in its leaf cells) with small values fill
+// leaves one or two at a time, so inserts keep splitting leaves
+// and posting separators until the root itself splits and the
+// tree reaches level 2. Separator derivation shortens every
+// posted separator to a prefix of the boundary key
+// (design-mvcc/06 section 4.3), so the internal pages stay
+// small; the checker validates the relaxed separator invariant
+// over the full keys.
 // ------------------------------------------------------------------
 
 std::string padded_key(char first, std::size_t len) {
@@ -438,44 +449,32 @@ void internal_split_byte_boundary() {
     Tree tree(*f.inner);
     StampSink sink;
     Model model;
-    const auto put_big = [&](const std::string& k, unsigned seed) {
-        const auto v = pattern_value(1978, seed);
-        CHECK(tree.put(k, v, sink).has_value());
+    for (int i = 0; i < 200; ++i) {
+        const std::string k =
+            padded_key(static_cast<char>('a' + (i % 26)), 1020) +
+            std::to_string(1000 + i);  // 1,024 bytes in all
+        const auto v = pattern_value(60, static_cast<unsigned>(i));
+        CHECK(tree.put(k, v, /*self=*/1, sink).has_value());
         model[k] = v;
-    };
-    // Each 1,024-byte key with a 1,978-byte value fills its leaf
-    // exactly, so every insert after the first splits a leaf and
-    // posts one separator to the root.
-    put_big(padded_key('a', 1024), 1);
-    put_big(padded_key('b', 1024), 2);   // root separator: 1024
-    put_big(padded_key('c', 1024), 3);   // root separator: 1024
-    put_big(padded_key('e', 914), 4);    // root separator: 914
-    put_big(padded_key('f', 88), 5);     // root separator: 88
-    put_big(padded_key('g', 88), 6);     // root separator: 88
-    check_tree(*f.inner, "ibound setup");
-    // The trigger: splits the leaf holding 'c...' and posts a
-    // sixth separator (1,024) between the 1024s and the 914, which
-    // splits the root itself.
-    put_big(padded_key('d', 1024), 7);
+    }
     PageImage img;
     CHECK(fetch_copy(*f.inner, f.inner->root_page_id(), img));
     CHECK(TreePage(img).type() == PageType::kInternal);
-    CHECK(TreePage(img).level() == 2);  // the split raised the tree
+    CHECK(TreePage(img).level() == 2);  // the splits raised the tree
     check_tree(*f.inner, "ibound");
     check_full(tree, model);
     f.dispose();
 }
 
 // ------------------------------------------------------------------
-// Chain fallback: a merged leaf sequence no two-way split can
-// separate. [C(1,0), A(1024,1978), B(1024,1978)] under high key
-// length 0: splitting after C leaves [A, B] too large for one page
-// (64 + 0 + 3008 + 3008), and splitting after A leaves [C, A] too
-// large under B's key (64 + 1024 + 7 + 3008); only the three-page
-// partition [C] / [A] / [B] fits (each group exactly within its
-// budget: B's page is 64 + 0 + 3008, A's page is 64 + 1024 + 3008
-// under B's key). B's insert must engage the chain: page count
-// goes from 2 (meta + root leaf) to 5 (meta + root + 3 leaves).
+// Splits among chained keys: keys past the inline threshold
+// store a 64-byte prefix per cell, so a leaf holds dozens of
+// long keys; splits derive separators from the full keys
+// (design-mvcc/06 section 4.3) — here adjacent keys share more
+// than 64 bytes of prefix, so the derived separators are
+// themselves long and chained. The checker validates the
+// relaxed invariant over the materialised strings, and the
+// model check reads every key back through its chain.
 // ------------------------------------------------------------------
 
 void leaf_split_chain_fallback() {
@@ -483,34 +482,29 @@ void leaf_split_chain_fallback() {
     Tree tree(*f.inner);
     StampSink sink;
     Model model;
-    const auto vc = bytes_of("");
-    CHECK(tree.put("a", vc, sink).has_value());
-    model["a"] = vc;
-    const std::string ka = padded_key('b', 1024);
-    const auto va = pattern_value(1978, 11);
-    CHECK(tree.put(ka, va, sink).has_value());
-    model[ka] = va;
-    CHECK(f.inner->page_count() == 3);  // both cells in the root leaf
-    const std::string kb = padded_key('c', 1024);
-    const auto vb = pattern_value(1978, 12);
-    CHECK(tree.put(kb, vb, sink).has_value());
-    model[kb] = vb;
-    CHECK(f.inner->page_count() == 6);  // the chain made 3 leaves
+    // 60 keys of 2,000 bytes sharing a 1,900-byte prefix: the
+    // distinguishing suffix sits far past the stored prefix, so
+    // every separator derivation walks both key chains.
+    const std::string prefix(1900, 'p');
+    for (int i = 0; i < 60; ++i) {
+        const std::string k = prefix + std::to_string(1000 + i) +
+                              std::string(96, 'q');
+        const auto v = pattern_value(50, static_cast<unsigned>(i));
+        CHECK(tree.put(k, v, /*self=*/1, sink).has_value());
+        model[k] = v;
+    }
     check_tree(*f.inner, "chain");
     check_full(tree, model);
     f.dispose();
 }
 
 // ------------------------------------------------------------------
-// Forced ValueTooLarge: a value that satisfies the per-operation
-// limit (4,025 in a rightmost leaf) but cannot be placed by any
-// split. The leaf holds 30 cells (K=32, V=30) and one cell with
-// key "n" (K=1, V=0); inserting "m" with V=4025 gives a merged
-// sequence whose big cell (4,032 bytes with overhead) fits in a
-// group only as the last group under high key length 0 — but "n"
-// sorts after it, so its group would carry "n" as high key and
-// total 64 + 1 + 4032 = 4,097. No two-way split and no partition
-// fits: the put must report ValueTooLarge and change nothing.
+// Huge values are chained, not rejected: a value far past the
+// old in-page maximum stores through a value chain and reads
+// back whole (design-mvcc/06 sections 3.1 and 5.5). The old
+// "no split can place it" rejection is gone with the
+// per-operation limit — placement only ever moves the cell's
+// 48-byte fixed part, however long the chain behind it is.
 // ------------------------------------------------------------------
 
 void split_value_too_large() {
@@ -522,17 +516,67 @@ void split_value_too_large() {
         const std::string k =
             "a" + std::to_string(1000 + i) + std::string(27, 'x');
         const auto v = pattern_value(30, static_cast<unsigned>(i));
-        CHECK(tree.put(k, v, sink).has_value());
+        CHECK(tree.put(k, v, /*self=*/1, sink).has_value());
         model[k] = v;
     }
     const auto vn = bytes_of("");
-    CHECK(tree.put("n", vn, sink).has_value());
+    CHECK(tree.put("n", vn, /*self=*/1, sink).has_value());
     model["n"] = vn;
-    auto r = tree.put("m", pattern_value(4025, 7), sink);
-    CHECK(!r.has_value());
-    CHECK(r.error().error == Error::ValueTooLarge);
+    const auto big = pattern_value(200'000, 7);
+    CHECK(tree.put("m", big, /*self=*/1, sink).has_value());
+    model["m"] = big;
     check_tree(*f.inner, "toolarge");
-    check_full(tree, model);  // tree and model unchanged
+    check_full(tree, model);
+    f.dispose();
+}
+
+// ------------------------------------------------------------------
+// Chain outgrows a page: a key's versions are a placement unit
+// (design-mvcc/01 section 3.1), so once the chain alone exceeds
+// one page no split can place a further version, and the put
+// reports the chain bound's designated error, BufferFull
+// (design-mvcc/01 section 3.3), changing nothing. With chained values
+// the chain's weight is its cells' fixed parts plus the stored
+// bytes of the one version that may hold its value inline —
+// the newest (design-mvcc/06 section 3.4): a version created
+// with a 100-byte value under a 1,024-byte key occupies
+// 48 + 1024 + 100 = 1,172 bytes while newest and 48 + 1024 =
+// 1,072 once a newer version converts it. Three versions
+// therefore fill a leaf (64 + 3 slots + 1172 + 1072 + 1072 =
+// 3,386 with the high key empty), and a fourth fits in no
+// group of any partition — every boundary is inside the chain.
+// ------------------------------------------------------------------
+
+void chain_outgrows_page() {
+    Fixture f = Fixture::create("chainbig", 16);
+    Tree tree(*f.inner);
+    StampSink sink;
+    Model model;
+    const std::string key(1024, 'K');
+    const auto v = pattern_value(100, 21);
+    CHECK(tree.put(key, v, /*self=*/1, sink).has_value());
+    CHECK(tree.erase(key, /*self=*/1, sink).has_value());
+    CHECK(tree.put(key, v, /*self=*/1, sink).has_value());
+    CHECK(tree.erase(key, /*self=*/1, sink).has_value());
+    CHECK(tree.put(key, v, /*self=*/1, sink).has_value());
+    CHECK(tree.erase(key, /*self=*/1, sink).has_value());
+    // The chain now holds three marked versions; a fourth
+    // version cannot be placed anywhere.
+    auto r = tree.put(key, pattern_value(100, 23), /*self=*/1, sink);
+    CHECK(!r.has_value());
+    CHECK(r.error().error == Error::BufferFull);
+    // Nothing changed: the chain still has exactly three
+    // versions and the latest-state view is unchanged (head
+    // marked, so the model stays empty).
+    std::size_t chain_n = 0;
+    auto vc = tree.visit_chain(
+        key, [&](const std::vector<Tree::VersionInfo>& ch) {
+            chain_n = ch.size();
+        });
+    CHECK(vc.has_value());
+    CHECK(chain_n == 3);
+    check_full(tree, model);
+    check_tree(*f.inner, "chainbig");
     f.dispose();
 }
 
@@ -564,9 +608,9 @@ std::vector<std::byte> random_value(std::mt19937_64& rng) {
     } else if (roll < 90) {
         n = 65 + rng() % 536;
     } else if (roll < 97) {
-        n = 601 + rng() % 1378;
+        n = 601 + rng() % 1334;
     } else {
-        n = kMaxValueSize;  // exactly the guaranteed limit
+        n = 1934;  // exactly the guaranteed limit
     }
     return pattern_value(n, static_cast<unsigned>(rng() % 251));
 }
@@ -583,15 +627,36 @@ void random_model_test(std::uint64_t seed) {
         const unsigned roll = static_cast<unsigned>(rng() % 100);
         if (roll < 45) {
             const std::string key = random_key(rng);
-            const auto value = random_value(rng);
-            auto r = tree.put(key, value, sink);
+            auto value = random_value(rng);
+            // A version chain is a placement unit (design-mvcc/01
+            // section 3.1): a chain that outgrows one page can no
+            // longer be placed by any split (the deterministic
+            // chain_outgrows_page test below pins that outcome).
+            // The random workload stays clear of it: when the
+            // key's existing chain is already long, the value is
+            // capped small, so every put here must succeed.
+            std::size_t chain_bytes = 0;
+            auto vc = tree.visit_chain(
+                key, [&](const std::vector<Tree::VersionInfo>& ch) {
+                    for (const auto& v : ch) {
+                        chain_bytes += kLeafCellOverhead +
+                                       key.size() + v.value.size();
+                    }
+                });
+            CHECK(vc.has_value());
+            if (chain_bytes + kLeafCellOverhead + key.size() +
+                    value.size() >
+                3500) {
+                value = pattern_value(32, 7);
+            }
+            auto r = tree.put(key, value, /*self=*/1, sink);
             CHECK(r.has_value());
             if (r) model[key] = value;
         } else if (roll < 65) {
             check_get(tree, model, random_key(rng));
         } else if (roll < 80) {
             const std::string key = random_key(rng);
-            auto r = tree.erase(key, sink);
+            auto r = tree.erase(key, /*self=*/1, sink);
             const bool existed = model.erase(key) > 0;
             CHECK(r.has_value() == existed);
             if (!r) CHECK(r.error().error == Error::NotFound);
@@ -627,6 +692,7 @@ int main() {
     internal_split_byte_boundary();
     leaf_split_chain_fallback();
     split_value_too_large();
+    chain_outgrows_page();
     for (std::uint64_t seed : {1, 7, 12345}) {
         random_model_test(seed);
     }

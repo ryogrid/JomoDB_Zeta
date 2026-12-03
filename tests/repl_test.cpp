@@ -283,9 +283,10 @@ void example_and_persistence(const std::string& cli) {
 void errors_and_eof(const std::string& cli) {
     const std::string db = scratch_path("errors");
     cleanup(db);
-    // One byte past the API limits (kMaxKeySize, and the absolute
-    // value ceiling): both must be rejected with the bracketed
-    // error format and leave the transaction active (07 section 3).
+    // A 1,025-byte key and a 5,000-byte value: past the old
+    // format limits, ordinary chained data since design-mvcc/06
+    // (the configured limits are far above these), so both puts
+    // succeed inside the error-behaviour scenario.
     const std::string big_key(1025, 'k');
     const std::string big_value(5000, 'v');
     {
@@ -305,8 +306,8 @@ void errors_and_eof(const std::string& cli) {
              "del\n"            // usage
              "scan q z\n"       // empty range
              "\n");             // blank line: ignored
-        send(s, "put " + big_key + " v\n");       // [KeyTooLarge]
-        send(s, "put bigval " + big_value + "\n");  // [ValueTooLarge]
+        send(s, "put " + big_key + " v\n");       // ok (chained key)
+        send(s, "put bigval " + big_value + "\n");  // ok (chained value)
         send(s,
              "put marker alive\n"  // succeeds: the tx stayed active
              "commit\n"
@@ -330,8 +331,8 @@ void errors_and_eof(const std::string& cli) {
                          "error: usage: get <key>\n"
                          "error: usage: del <key>\n"
                          "(0 entries)\n"  // scan q z
-                         "[KeyTooLarge] key too large\n"
-                         "[ValueTooLarge] value too large\n"
+                         "ok\n"  // put big_key
+                         "ok\n"  // put bigval
                          "ok\n"  // put marker alive
                          "ok\n"  // commit
                          "ok\n"  // begin

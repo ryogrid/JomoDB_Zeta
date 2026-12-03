@@ -28,9 +28,15 @@ namespace jomodb {
 inline constexpr int kVersionMajor = 0;
 inline constexpr int kVersionMinor = 1;
 
-// API-contract size limits (02-files-and-pages.md section 5).
-inline constexpr std::size_t kMaxKeySize = 1024;
-inline constexpr std::size_t kMaxValueSize = 1978;
+// API-contract size limits: the compiled-in defaults of the
+// configured maxima `storage.max_key_bytes` /
+// `storage.max_value_bytes` (design-mvcc/01 section 3.3,
+// design-mvcc/06 section 1.1). Each defaults to 10 GiB; a
+// configuration file overrides the operative limit at open
+// time, so these constants state the default, not the limit in
+// force for any particular database.
+inline constexpr std::size_t kMaxKeySize = 10'737'418'240;
+inline constexpr std::size_t kMaxValueSize = 10'737'418'240;
 
 // Default buffer pool size in frames (04-buffer-pool.md section 1).
 inline constexpr std::size_t kDefaultFrameCount = 1024;
@@ -39,11 +45,11 @@ inline constexpr std::size_t kDefaultFrameCount = 1024;
 // enumerator corresponds to exactly one former return code.
 enum class Error {
     NotFound,        // Get/Delete of a non-existent key; transaction continues
-    TxAborted,       // No-wait lock conflict: the transaction was rolled back
+    TxAborted,       // Deadlock victim or lock-wait timeout: the transaction was rolled back
     TxNotActive,     // The Tx already finished (committed / rolled back / aborted)
     DbClosed,        // The Db is closed
-    InvalidArgument, // Empty key, malformed UTF-8, start/end misuse
-    KeyTooLarge,     // Key longer than 1,024 bytes
+    InvalidArgument, // Empty key, start/end misuse
+    KeyTooLarge,     // Key longer than the storable key limit
     ValueTooLarge,   // Value longer than the applicable limit
     BufferFull,      // No evictable buffer pool frame; the transaction was rolled back
     Io,              // A file operation failed
@@ -101,13 +107,17 @@ class Tx {
     Tx& operator=(const Tx&) = delete;
     ~Tx();  // rolls back if still active
 
-    // Inserts or overwrites. On a no-wait lock conflict the
-    // transaction is rolled back and Error::TxAborted is returned.
+    // Inserts or overwrites. Takes the key's exclusive lock,
+    // waiting if another transaction holds it (design-mvcc/01
+    // section 6); on a deadlock-victim or lock-wait-timeout
+    // outcome the transaction is rolled back and
+    // Error::TxAborted is returned.
     std::expected<void, ErrorState> put(std::string_view key,
                      std::span<const std::byte> val);
-    // The value stored for `key` (an owned copy), or
-    // Error::NotFound; the transaction continues either way unless
-    // the key lock conflicts (Error::TxAborted).
+    // The value visible to this transaction's snapshot
+    // (design-mvcc/01 sections 2 and 5), or Error::NotFound;
+    // the transaction continues either way. Reads take no key
+    // locks and never block or abort on a lock conflict.
     std::expected<std::vector<std::byte>, ErrorState> get(std::string_view key);
     // Removes `key`. Error::NotFound if it did not exist (the
     // transaction continues). Spelled with a trailing underscore:

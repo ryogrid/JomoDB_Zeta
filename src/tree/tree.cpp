@@ -41,76 +41,59 @@ int compare_bytes(std::span<const std::byte> a,
 // Argument validation (07-public-api.md; 02 section 4).
 // ------------------------------------------------------------------
 
-bool valid_utf8(std::string_view s) {
-    const auto* p = reinterpret_cast<const unsigned char*>(s.data());
-    const std::size_t n = s.size();
-    std::size_t i = 0;
-    while (i < n) {
-        const unsigned char c = p[i];
-        if (c < 0x80) {
-            ++i;
-            continue;
-        }
-        std::uint32_t cp;
-        std::size_t len;
-        if ((c & 0xE0) == 0xC0) {
-            cp = c & 0x1F;
-            len = 2;
-            if (cp < 2) return false;  // overlong lead C0/C1
-        } else if ((c & 0xF0) == 0xE0) {
-            cp = c & 0x0F;
-            len = 3;
-        } else if ((c & 0xF8) == 0xF0) {
-            cp = c & 0x07;
-            len = 4;
-            if (cp > 4) return false;  // would exceed U+10FFFF
-        } else {
-            return false;
-        }
-        if (i + len > n) return false;
-        for (std::size_t j = 1; j < len; ++j) {
-            const unsigned char cc = p[i + j];
-            if ((cc & 0xC0) != 0x80) return false;
-            cp = (cp << 6) | (cc & 0x3F);
-        }
-        if (len == 3) {
-            if (cp < 0x800) return false;  // overlong
-            if (cp >= 0xD800 && cp <= 0xDFFF) return false;  // surrogate
-        }
-        if (len == 4 && (cp < 0x10000 || cp > 0x10FFFF)) return false;
-        i += len;
-    }
-    return true;
-}
-
-// A key parameter: non-empty, at most kMaxKeySize bytes, valid
-// UTF-8. (Scan bounds pass allow_empty for the open-bound
-// convention of decision D6.)
-std::expected<void, ErrorState> validate_key(std::string_view key, bool allow_empty) {
-    if (key.empty()) {
-        if (allow_empty) return {};
-        return std::unexpected(ErrorState{Error::InvalidArgument});
-    }
-    if (key.size() > kMaxKeySize) {
-        return std::unexpected(ErrorState{Error::KeyTooLarge});
-    }
-    if (!valid_utf8(key)) {
+// A key parameter: non-empty, and nothing else. Keys are
+// arbitrary byte strings (design-mvcc/06 section 9): no UTF-8
+// condition, and no format length cap — the configured
+// storage.max_key_bytes limit is the transaction layer's to
+// enforce, because it is configuration, not format. (Scan
+// bounds pass allow_empty for the open-bound convention of
+// decision D6.)
+std::expected<void, ErrorState> validate_key(std::string_view key,
+                                             bool allow_empty) {
+    if (key.empty() && !allow_empty) {
         return std::unexpected(ErrorState{Error::InvalidArgument});
     }
     return {};
 }
 
 // ------------------------------------------------------------------
-// Page reading helpers (call with the page's guard held).
+// Page reading helpers (call with the page's guard held). Every
+// key comparison goes through the overflow module's descriptor
+// primitive (design-mvcc/06 section 4.4), so these helpers can
+// fail (a chain walk can hit a damaged page) and return
+// expected values.
 // ------------------------------------------------------------------
 
-// First slot whose cell key is >= `key` (binary search over slots).
-std::size_t leaf_lower_bound(const TreePage& page,
-                             std::span<const std::byte> key) {
+// The descriptor a leaf cell's key fields form.
+KeyDescriptor leaf_key_descriptor(const TreePage::LeafCell& cell) {
+    return KeyDescriptor{cell.key, cell.key_length, cell.key_chain_head};
+}
+
+// Descriptor identity: same total length, same chain head, same
+// stored bytes. Two cells carry the same key iff their
+// descriptors are identical — a chain head names one key's one
+// chain (design-mvcc/06 section 3.2), and a complete descriptor
+// is its string. Chain runs inside a leaf are recognised by
+// identity, which never walks a chain; only the search that
+// lands on the run pays for full comparisons.
+bool same_key_descriptor(const KeyDescriptor& a, const KeyDescriptor& b) {
+    return a.total_length == b.total_length &&
+           a.chain_head == b.chain_head &&
+           compare_bytes(a.stored, b.stored) == 0;
+}
+
+// First slot whose cell key is >= `key` (binary search over
+// slots, comparing full keys through the descriptor primitive).
+std::expected<std::size_t, ErrorState> leaf_lower_bound(
+    const OverflowChains& chains, const TreePage& page,
+    std::span<const std::byte> key) {
     std::size_t lo = 0, hi = page.cell_count();
     while (lo < hi) {
         const std::size_t mid = lo + (hi - lo) / 2;
-        if (compare_bytes(page.leaf_cell(mid).key, key) < 0) {
+        auto cmp = chains.compare(leaf_key_descriptor(page.leaf_cell(mid)),
+                                  key);
+        if (!cmp) return std::unexpected(cmp.error());
+        if (cmp.value() < 0) {
             lo = mid + 1;
         } else {
             hi = mid;
@@ -120,18 +103,25 @@ std::size_t leaf_lower_bound(const TreePage& page,
 }
 
 // The child to descend to for `key` (03 section 3): the first
-// separator strictly greater than `key` selects the child stored in
-// the slot just before it; slot 0's pseudo-cell covers "before the
-// first separator". With no key (scan from the beginning) it is
-// always the leftmost child.
-PageId child_for_key(const TreePage& page, std::span<const std::byte> key,
-                     bool has_key) {
+// separator strictly greater than `key` selects the child stored
+// in the slot just before it; slot 0's pseudo-cell covers
+// "before the first separator". With no key (scan from the
+// beginning) it is always the leftmost child. Separator
+// comparisons are full-string comparisons through the
+// descriptor primitive (design-mvcc/06 section 4.4): a separator
+// is a shortened prefix, so the stored bytes alone cannot
+// decide routing when the target shares the prefix.
+std::expected<PageId, ErrorState> child_for_key(
+    const OverflowChains& chains, const TreePage& page,
+    std::span<const std::byte> key, bool has_key) {
     const std::size_t count = page.cell_count();
     if (!has_key) return page.internal_cell(0).child;
     std::size_t lo = 1, hi = count;
     while (lo < hi) {
         const std::size_t mid = lo + (hi - lo) / 2;
-        if (compare_bytes(page.internal_cell(mid).key, key) <= 0) {
+        auto cmp = chains.compare(page.internal_cell(mid).descriptor(), key);
+        if (!cmp) return std::unexpected(cmp.error());
+        if (cmp.value() <= 0) {
             lo = mid + 1;
         } else {
             hi = mid;
@@ -146,19 +136,104 @@ std::vector<Tree::LeafData> read_leaf_cells(const TreePage& page) {
     cells.reserve(page.cell_count());
     for (std::size_t i = 0; i < page.cell_count(); ++i) {
         const auto cell = page.leaf_cell(i);
-        cells.push_back(Tree::LeafData{to_bytes(cell.key),
-                                       to_bytes(cell.value)});
+        Tree::LeafData data;
+        data.key = to_bytes(cell.key);
+        data.value = to_bytes(cell.value);
+        data.key_length = cell.key_length;
+        data.value_length = cell.value_length;
+        data.key_chain_head = cell.key_chain_head;
+        data.value_chain_head = cell.value_chain_head;
+        data.creator = cell.creator;
+        data.deleter = cell.deleter;
+        cells.push_back(std::move(data));
     }
     return cells;
+}
+
+// The page-layer write form of a LeafData: spans over the owned
+// vectors (which outlive the call at every split site).
+TreePage::LeafCellData page_cell_of(const Tree::LeafData& cell) {
+    TreePage::LeafCellData data;
+    data.key = as_bytes(cell.key);
+    data.value = as_bytes(cell.value);
+    data.key_length = cell.key_length;
+    data.value_length = cell.value_length;
+    data.key_chain_head = cell.key_chain_head;
+    data.value_chain_head = cell.value_chain_head;
+    data.creator = cell.creator;
+    data.deleter = cell.deleter;
+    return data;
+}
+
+// The slot range [begin, end) of `key`'s version chain in
+// `page` (design-mvcc/01 section 3.1: all versions of a key are
+// consecutive slots, newest first). begin is the lower-bound
+// slot — the chain head's position, and the position a new head
+// inserts at; the chain is empty when begin == end. The run
+// past begin is recognised by descriptor identity (see
+// same_key_descriptor), after one full comparison confirms the
+// lower-bound slot really holds `key`.
+std::expected<std::pair<std::size_t, std::size_t>, ErrorState> chain_range(
+    const OverflowChains& chains, const TreePage& page,
+    std::span<const std::byte> key) {
+    auto begin = leaf_lower_bound(chains, page, key);
+    if (!begin) return std::unexpected(begin.error());
+    std::size_t end = begin.value();
+    if (end < page.cell_count()) {
+        const KeyDescriptor head =
+            leaf_key_descriptor(page.leaf_cell(end));
+        auto cmp = chains.compare(head, key);
+        if (!cmp) return std::unexpected(cmp.error());
+        if (cmp.value() == 0) {
+            ++end;
+            while (end < page.cell_count() &&
+                   same_key_descriptor(
+                       leaf_key_descriptor(page.leaf_cell(end)), head)) {
+                ++end;
+            }
+        }
+    }
+    return std::pair{begin.value(), end};
+}
+
+// The chain's cells in slots [begin, end), newest first, as
+// owned version records.
+std::vector<Tree::VersionInfo> read_chain(const TreePage& page,
+                                          std::size_t begin,
+                                          std::size_t end) {
+    std::vector<Tree::VersionInfo> chain;
+    chain.reserve(end - begin);
+    for (std::size_t i = begin; i < end; ++i) {
+        const auto cell = page.leaf_cell(i);
+        Tree::VersionInfo info;
+        info.value = to_bytes(cell.value);
+        info.value_length = cell.value_length;
+        info.value_chain_head = cell.value_chain_head;
+        info.creator = cell.creator;
+        info.deleter = cell.deleter;
+        chain.push_back(std::move(info));
+    }
+    return chain;
 }
 
 std::vector<Tree::SepData> read_separators(const TreePage& page) {
     std::vector<Tree::SepData> seps;
     for (std::size_t i = 1; i < page.cell_count(); ++i) {
         const auto cell = page.internal_cell(i);
-        seps.push_back(Tree::SepData{to_bytes(cell.key), cell.child});
+        Tree::SepData sep;
+        sep.key = to_bytes(cell.key);
+        sep.key_length = cell.key_length;
+        sep.key_chain_head = cell.key_chain_head;
+        sep.child = cell.child;
+        seps.push_back(std::move(sep));
     }
     return seps;
+}
+
+// The descriptor a LeafData's key fields form, and a SepData's.
+KeyDescriptor descriptor_of(const Tree::LeafData& cell) {
+    return KeyDescriptor{as_bytes(cell.key), cell.key_length,
+                         cell.key_chain_head};
 }
 
 // ------------------------------------------------------------------
@@ -168,15 +243,19 @@ std::vector<Tree::SepData> read_separators(const TreePage& page) {
 // A page, however, has a byte budget that also depends on the high
 // key the page will carry, and cell sizes vary, so the count
 // midpoint is adjusted to the nearest position (by count) at which
-// both halves actually fit their pages. With values inside the
-// guaranteed limit of 02 section 5 a fitting position always
-// exists; the search only matters for values admitted under the
-// per-operation limit. NOTES (design-silent): if no two-way
-// position fits (a configuration the per-operation limit admits
-// but no two-page split can hold), the split falls back to
-// partitioning the sequence into a chain of three or more pages
-// (see partition_leaf / partition_internal below); only a
-// sequence no partition can hold reports ValueTooLarge.
+// both halves actually fit their pages. Separator and high-key
+// charges use STORED sizes (design-mvcc/06 sections 4.2 and 4.3):
+// a derived separator stores at most kKeyPrefixBytes however long
+// the keys it separates are, which is what makes a two-way split
+// position essentially always findable now. NOTES (design-silent):
+// if no two-way position fits, the split falls back to partitioning
+// the sequence into a chain of three or more pages (see
+// partition_leaf / partition_internal below). A sequence no
+// partition can hold is one whose single indivisible group — one
+// key's version chain, which a split may never divide (01 section
+// 3.1) — exceeds one leaf on its own (a single cell always fits:
+// 06 section 3.1); that is the chain bound of 01 section 3.3 and
+// reports Error::BufferFull.
 // ------------------------------------------------------------------
 
 std::size_t leaf_cell_total(const Tree::LeafData& cell) {
@@ -186,23 +265,45 @@ std::size_t leaf_cell_total(const Tree::LeafData& cell) {
 
 bool leaf_half_fits(const std::vector<Tree::LeafData>& cells,
                     std::size_t begin, std::size_t end,
-                    std::size_t high_key_len) {
-    std::size_t used = kHeaderSize + high_key_len;
+                    std::size_t high_key_stored_len) {
+    std::size_t used = kHeaderSize + high_key_stored_len;
     for (std::size_t i = begin; i < end; ++i) used += leaf_cell_total(cells[i]);
     return used <= kPageSize;
 }
 
+// The stored size a page's high key is charged when it becomes
+// the derived separator between cells[p - 1] and cells[p]: the
+// separator is a prefix of cells[p]'s key (design-mvcc/06
+// section 4.3), so its stored size is at most the stored size
+// of that key's descriptor — and never more than
+// kKeyPrefixBytes, however the key is stored.
+std::size_t derived_separator_stored(const Tree::LeafData& right_first) {
+    return std::min<std::size_t>(
+        static_cast<std::size_t>(right_first.key_length), kKeyPrefixBytes);
+}
+
 // Split position p: left = cells[0, p), right = cells[p, size).
-// The left page's high key becomes cells[p].key; the right page
-// keeps the old high key.
+// The left page's high key becomes the separator derived at the
+// boundary; the right page keeps the old high key. A position
+// inside a version chain (cells[p - 1] and cells[p] denoting
+// the same key) is never a candidate (design-mvcc/01 section
+// 3.1: a key's versions move between pages only as a whole
+// group).
 std::optional<std::size_t> choose_leaf_split(
-    const std::vector<Tree::LeafData>& cells, std::size_t old_high_key_len) {
+    const std::vector<Tree::LeafData>& cells,
+    std::size_t old_high_stored_len) {
     const std::size_t m = cells.size();
     std::optional<std::size_t> best;
     std::size_t best_dist = 0;
     for (std::size_t p = 1; p < m; ++p) {
-        if (!leaf_half_fits(cells, 0, p, cells[p].key.size())) continue;
-        if (!leaf_half_fits(cells, p, m, old_high_key_len)) continue;
+        if (same_key_descriptor(descriptor_of(cells[p - 1]),
+                                descriptor_of(cells[p]))) {
+            continue;  // inside a chain
+        }
+        if (!leaf_half_fits(cells, 0, p, derived_separator_stored(cells[p]))) {
+            continue;
+        }
+        if (!leaf_half_fits(cells, p, m, old_high_stored_len)) continue;
         const std::size_t dist = (2 * p >= m) ? (2 * p - m) : (m - 2 * p);
         if (!best || dist < best_dist) {
             best = p;
@@ -218,21 +319,22 @@ std::size_t sep_cell_total(const Tree::SepData& sep) {
 
 bool internal_half_fits(const std::vector<Tree::SepData>& seps,
                         std::size_t begin, std::size_t end,
-                        std::size_t high_key_len) {
+                        std::size_t high_key_stored_len) {
     // kSlotSize + kInternalCellOverhead is the slot-0 pseudo-cell
     // (its slot and its content), matching TreePage's accounting.
-    std::size_t used = kHeaderSize + high_key_len + kSlotSize +
+    std::size_t used = kHeaderSize + high_key_stored_len + kSlotSize +
                        kInternalCellOverhead;
     for (std::size_t i = begin; i < end; ++i) used += sep_cell_total(seps[i]);
     return used <= kPageSize;
 }
 
 // Midpoint index `mid`: seps[mid] moves up (it is dropped from both
-// halves); left = seps[0, mid) under high key seps[mid].key, right =
-// seps(mid, size) under the old high key, with seps[mid].child as
-// the right page's leftmost child.
+// halves); left = seps[0, mid) under a high key denoting
+// seps[mid]'s string, right = seps(mid, size) under the old high
+// key, with seps[mid].child as the right page's leftmost child.
 std::optional<std::size_t> choose_internal_split(
-    const std::vector<Tree::SepData>& seps, std::size_t old_high_key_len) {
+    const std::vector<Tree::SepData>& seps,
+    std::size_t old_high_stored_len) {
     const std::size_t m = seps.size();
     std::optional<std::size_t> best;
     std::size_t best_dist = 0;
@@ -240,7 +342,7 @@ std::optional<std::size_t> choose_internal_split(
         if (!internal_half_fits(seps, 0, mid, seps[mid].key.size())) {
             continue;
         }
-        if (!internal_half_fits(seps, mid + 1, m, old_high_key_len)) {
+        if (!internal_half_fits(seps, mid + 1, m, old_high_stored_len)) {
             continue;
         }
         const std::size_t dist = (2 * mid >= m) ? (2 * mid - m) : (m - 2 * mid);
@@ -254,30 +356,37 @@ std::optional<std::size_t> choose_internal_split(
 
 // ------------------------------------------------------------------
 // Multi-page split fallback. Rarely, no two-way split position
-// fits (a page can hold two cells that cannot be separated into
-// two pages once the high keys they would carry are accounted
-// for). The merged sequence is then partitioned into a chain of
-// pages by a right-to-left feasibility DP whose reconstruction
-// greedily takes the longest feasible group at each step; that
-// greedy choice is not guaranteed to use the fewest pages.
-// Group [begin, end) carries high key cells[end].key (or the old
-// high key for the last group). Returns the group start indices,
-// beginning with 0 and ending with the sequence length, or
-// nullopt if no partition exists at all (only possible for cells
-// admitted under the per-operation limit that cannot fit under
-// any successor's key).
+// fits (a page can hold version cells that cannot be separated
+// into two pages once the high keys they would carry are
+// accounted for). The merged sequence is then partitioned into
+// a chain of pages by a right-to-left feasibility DP whose
+// reconstruction greedily takes the longest feasible group at
+// each step; that greedy choice is not guaranteed to use the
+// fewest pages. Group [begin, end) carries the separator
+// derived at its right boundary (or the old high key for the
+// last group). Returns the group start indices, beginning with
+// 0 and ending with the sequence length, or nullopt if no
+// partition exists at all.
 // ------------------------------------------------------------------
 
 std::optional<std::vector<std::size_t>> partition_leaf(
-    const std::vector<Tree::LeafData>& cells, std::size_t old_high_key_len) {
+    const std::vector<Tree::LeafData>& cells,
+    std::size_t old_high_stored_len) {
     const std::size_t m = cells.size();
     std::vector<std::size_t> prefix(m + 1, 0);
     for (std::size_t i = 0; i < m; ++i) {
         prefix[i + 1] = prefix[i] + leaf_cell_total(cells[i]);
     }
     auto group_fits = [&](std::size_t begin, std::size_t end) {
-        const std::size_t hk =
-            (end < m) ? cells[end].key.size() : old_high_key_len;
+        // A group boundary must fall on a chain boundary
+        // (design-mvcc/01 section 3.1), as in choose_leaf_split.
+        if (end < m && same_key_descriptor(descriptor_of(cells[end - 1]),
+                                           descriptor_of(cells[end]))) {
+            return false;
+        }
+        const std::size_t hk = (end < m)
+                                   ? derived_separator_stored(cells[end])
+                                   : old_high_stored_len;
         return kHeaderSize + hk + (prefix[end] - prefix[begin]) <= kPageSize;
     };
     std::vector<char> feasible(m + 1, 0);
@@ -315,7 +424,8 @@ std::optional<std::vector<std::size_t>> partition_leaf(
 // between groups g and g + 1 is seps[starts[g + 1] - 1], and group
 // g + 1's leftmost child is that separator's child.
 std::optional<std::vector<std::size_t>> partition_internal(
-    const std::vector<Tree::SepData>& seps, std::size_t old_high_key_len) {
+    const std::vector<Tree::SepData>& seps,
+    std::size_t old_high_stored_len) {
     const std::size_t m = seps.size();
     std::vector<std::size_t> prefix(m + 1, 0);
     for (std::size_t i = 0; i < m; ++i) {
@@ -323,8 +433,10 @@ std::optional<std::vector<std::size_t>> partition_internal(
     }
     auto group_fits = [&](std::size_t begin, std::size_t end) {
         // Group holds seps[begin, end); `end` is the cut index (or m).
+        // Its high key denotes the cut separator's string (or the
+        // old high key), charged at that descriptor's stored size.
         const std::size_t hk =
-            (end < m) ? seps[end].key.size() : old_high_key_len;
+            (end < m) ? seps[end].key.size() : old_high_stored_len;
         return kHeaderSize + hk + kSlotSize + kInternalCellOverhead +
                    (prefix[end] - prefix[begin]) <=
                kPageSize;
@@ -411,9 +523,13 @@ std::expected<PageGuard, ErrorState> Tree::locate(std::span<const std::byte> key
             // tree's own operations).
             return std::unexpected(ErrorState{Error::Corrupt});
         }
-        if (has_key) {
-            const auto high = view.high_key();
-            if (!high.empty() && compare_bytes(key, high) >= 0) {
+        if (has_key && view.high_key_total_length() != 0) {
+            // The move-right rule, decided on the FULL high key
+            // (design-mvcc/06 section 4.4): the stored prefix
+            // alone cannot decide when the target shares it.
+            auto cmp = chains_.compare(view.high_key_descriptor(), key);
+            if (!cmp) return fail_like<PageGuard>(cmp);
+            if (cmp.value() <= 0) {  // key >= high key
                 page_id = view.right_link();  // move right (B-link step)
                 parent = std::move(page);     // sibling latched first
                 continue;
@@ -431,151 +547,574 @@ std::expected<PageGuard, ErrorState> Tree::locate(std::span<const std::byte> key
             mode = leaf_mode;
             continue;  // `page` is destroyed: unlatch + unpin
         }
-        page_id = child_for_key(view, key, has_key);
+        auto child = child_for_key(chains_, view, key, has_key);
+        if (!child) return fail_like<PageGuard>(child);
+        page_id = child.value();
         parent = std::move(page);
     }
 }
 
 // ------------------------------------------------------------------
-// Search (03 section 4)
+// Chain reads (03 section 4, design-mvcc/01 section 5.1)
 // ------------------------------------------------------------------
 
-std::expected<std::vector<std::byte>, ErrorState> Tree::get(std::string_view key) {
+std::expected<void, ErrorState> Tree::visit_chain(std::string_view key,
+                                                  const ChainVisitor& visit) {
     auto valid = validate_key(key, /*allow_empty=*/false);
-    if (!valid) return fail_like<std::vector<std::byte>>(valid);
+    if (!valid) return valid;
     if (inner_.is_closed()) {
         return std::unexpected(ErrorState{Error::DbClosed});
     }
     const auto key_bytes = as_bytes(key);
     auto leaf = locate(key_bytes, /*has_key=*/true, /*stop_level=*/0,
                        LatchMode::kRead);
-    if (!leaf) return fail_like<std::vector<std::byte>>(leaf);
+    if (!leaf) return fail_like<void>(leaf);
     PageGuard guard = std::move(leaf).value();
     TreePage view(guard.bytes());
-    const std::size_t pos = leaf_lower_bound(view, key_bytes);
-    if (pos < view.cell_count() &&
-        compare_bytes(view.leaf_cell(pos).key, key_bytes) == 0) {
-        const auto cell = view.leaf_cell(pos);
-        // Copy the value out under the read latch, then unlatch.
-        return to_bytes(cell.value);
-    }
-    return std::unexpected(ErrorState{Error::NotFound});
+    auto range = chain_range(chains_, view, key_bytes);
+    if (!range) return fail_like<void>(range);
+    const auto [begin, end] = range.value();
+    // The evaluation point of 01 section 5.1: the chain is
+    // copied out and evaluated while the read latch is held.
+    visit(read_chain(view, begin, end));
+    return {};
 }
 
-std::expected<Tree::Lookup, ErrorState> Tree::lookup(std::string_view key) {
+std::expected<Tree::HeadState, ErrorState> Tree::head_state(
+    std::string_view key) {
     auto valid = validate_key(key, /*allow_empty=*/false);
-    if (!valid) return fail_like<Lookup>(valid);
+    if (!valid) return fail_like<HeadState>(valid);
     if (inner_.is_closed()) {
         return std::unexpected(ErrorState{Error::DbClosed});
     }
     const auto key_bytes = as_bytes(key);
     auto leaf = locate(key_bytes, /*has_key=*/true, /*stop_level=*/0,
                        LatchMode::kRead);
-    if (!leaf) return fail_like<Lookup>(leaf);
+    if (!leaf) return fail_like<HeadState>(leaf);
     PageGuard guard = std::move(leaf).value();
     TreePage view(guard.bytes());
-    Lookup out;
-    out.high_key_length = view.high_key_length();
-    const std::size_t pos = leaf_lower_bound(view, key_bytes);
-    if (pos < view.cell_count() &&
-        compare_bytes(view.leaf_cell(pos).key, key_bytes) == 0) {
-        out.value = to_bytes(view.leaf_cell(pos).value);
+    auto range = chain_range(chains_, view, key_bytes);
+    if (!range) return fail_like<HeadState>(range);
+    const auto [begin, end] = range.value();
+    HeadState out;
+    if (begin < end) {
+        const auto head = view.leaf_cell(begin);
+        out.exists = true;
+        out.creator = head.creator;
+        out.deleter = head.deleter;
+        out.value = ValueData{to_bytes(head.value), head.value_length,
+                              head.value_chain_head};
+        out.key_length = head.key_length;
+        out.key_chain_head = head.key_chain_head;
+        out.key_stored = to_bytes(head.key);
     }
     return out;
 }
 
 // ------------------------------------------------------------------
-// Insert (03 section 5)
+// Writer primitives (design-mvcc/01 section 5.3)
 // ------------------------------------------------------------------
 
-std::expected<void, ErrorState> Tree::put(std::string_view key,
-                       std::span<const std::byte> value,
-                       PageChangeSink& sink) {
+std::expected<void, ErrorState> Tree::insert_here(
+    PageGuard guard, const PageImage& before, std::string_view key,
+    const LeafData& cell, PageChangeSink& sink) {
+    TreePage view(guard.bytes());
+    const auto key_bytes = as_bytes(key);
+    auto pos = leaf_lower_bound(chains_, view, key_bytes);
+    if (!pos) return std::unexpected(pos.error());
+    if (view.insert_leaf_cell(pos.value(), page_cell_of(cell))) {
+        return sink.data_page_changed(guard, before);
+    }
+    // Does not fit even after compaction: split with the merged
+    // sequence (the new cell inserted in key order, at the head
+    // of its chain).
+    auto merged = read_leaf_cells(view);
+    merged.insert(merged.begin() + static_cast<std::ptrdiff_t>(pos.value()),
+                  cell);
+    return split_leaf(std::move(guard), merged, before, sink);
+}
+
+std::expected<void, ErrorState> Tree::rewrite_here(
+    PageGuard guard, const PageImage& before, std::size_t slot,
+    const ValueData& value, PageChangeSink& sink) {
+    TreePage view(guard.bytes());
+    // In place if the page holds the result once the old cell is
+    // removed (03 section 5, step 2); otherwise split with the
+    // merged sequence. Sizes are the STORED sizes: a chained
+    // value occupies no cell bytes however long it is
+    // (design-mvcc/06 section 3.1).
+    const auto old = view.leaf_cell(slot);
+    const std::size_t old_total = kLeafCellOverhead + old.key.size() +
+                                  old.value.size();
+    const std::size_t new_total =
+        kLeafCellOverhead + old.key.size() + value.stored.size();
+    const std::size_t used_after = kHeaderSize + view.high_key_length() +
+                                   kSlotSize * view.cell_count() +
+                                   view.live_content_bytes() - old_total +
+                                   new_total;
+    if (used_after <= kPageSize) {
+        LeafData cell;
+        cell.key = to_bytes(old.key);
+        cell.value = value.stored;
+        cell.key_length = old.key_length;
+        cell.value_length = value.total_length;
+        cell.key_chain_head = old.key_chain_head;
+        cell.value_chain_head = value.chain_head;
+        cell.creator = old.creator;
+        cell.deleter = old.deleter;
+        view.erase_cell(slot);
+        const bool inserted =
+            view.insert_leaf_cell(slot, page_cell_of(cell));
+        if (!inserted) return std::unexpected(ErrorState{Error::Corrupt});
+        return sink.data_page_changed(guard, before);
+    }
+    auto merged = read_leaf_cells(view);
+    merged[slot].value = value.stored;
+    merged[slot].value_length = value.total_length;
+    merged[slot].value_chain_head = value.chain_head;
+    return split_leaf(std::move(guard), merged, before, sink);
+}
+
+std::expected<void, ErrorState> Tree::insert_version(
+    std::string_view key, const ValueData& value, PageId key_chain_head,
+    TxId creator, PageChangeSink& sink) {
     auto valid = validate_key(key, /*allow_empty=*/false);
     if (!valid) return valid;
-    if (value.size() > kAbsoluteMaxValueSize) {
-        return std::unexpected(ErrorState{Error::ValueTooLarge});
-    }
     if (inner_.is_closed()) return std::unexpected(ErrorState{Error::DbClosed});
     const auto key_bytes = as_bytes(key);
-
     auto leaf = locate(key_bytes, /*has_key=*/true, /*stop_level=*/0,
                        LatchMode::kWrite);
     if (!leaf) return fail_like<void>(leaf);
     PageGuard guard = std::move(leaf).value();
-    // The capture snapshot: taken before any modification of the
-    // leaf, under its write latch. If the operation splits, the
-    // snapshot travels into split_leaf with the guard.
-    const PageImage before = snapshot_of(guard);
     TreePage view(guard.bytes());
-
-    // The per-operation value limit of 02 section 5, against the
-    // high key of the leaf the key lands in (decision D5).
-    const std::size_t limit =
-        kPageSize - kHeaderSize - kSlotSize - kLeafCellOverhead - key.size() -
-        view.high_key_length();
-    if (value.size() > limit) {
-        return std::unexpected(ErrorState{Error::ValueTooLarge});
+    auto range = chain_range(chains_, view, key_bytes);
+    if (!range) return fail_like<void>(range);
+    const auto [begin, end] = range.value();
+    const PageImage before = snapshot_of(guard);
+    LeafData cell;
+    cell.value = value.stored;
+    cell.value_length = value.total_length;
+    cell.value_chain_head = value.chain_head;
+    cell.creator = creator;
+    if (begin < end) {
+        // The key already has cells here: every version cell of
+        // a key carries the same key descriptor (design-mvcc/06
+        // section 3.2), so the new cell adopts the existing
+        // cells' stored prefix and chain head, whatever the
+        // caller passed.
+        const auto head = view.leaf_cell(begin);
+        cell.key = to_bytes(head.key);
+        cell.key_length = head.key_length;
+        cell.key_chain_head = head.key_chain_head;
+    } else if (key.size() > kKeyInlineMax) {
+        // A brand-new long key: the cell stores the 64-byte
+        // prefix; the caller created the key chain holding the
+        // rest and passes its head.
+        cell.key = to_bytes(key_bytes.subspan(0, kKeyPrefixBytes));
+        cell.key_length = key.size();
+        cell.key_chain_head = key_chain_head;
+    } else {
+        cell.key = to_bytes(key_bytes);
+        cell.key_length = key.size();
+        cell.key_chain_head = 0;
     }
-
-    const std::size_t pos = leaf_lower_bound(view, key_bytes);
-    const bool found = pos < view.cell_count() &&
-                       compare_bytes(view.leaf_cell(pos).key, key_bytes) == 0;
-    if (found) {
-        // Overwrite: in place if the new cell fits once the old one
-        // is removed (03 section 5, step 2); otherwise split with
-        // the merged sequence.
-        const auto old = view.leaf_cell(pos);
-        const std::size_t old_total =
-            kLeafCellOverhead + old.key.size() + old.value.size();
-        const std::size_t new_total =
-            kLeafCellOverhead + key.size() + value.size();
-        const std::size_t used_after = kHeaderSize + view.high_key_length() +
-                                       kSlotSize * view.cell_count() +
-                                       view.live_content_bytes() - old_total +
-                                       new_total;
-        if (used_after <= kPageSize) {
-            view.erase_cell(pos);
-            const bool inserted =
-                view.insert_leaf_cell(pos, key_bytes, value);
-            if (!inserted) return std::unexpected(ErrorState{Error::Corrupt});
-            return sink.data_page_changed(guard, before);
-        }
-        auto merged = read_leaf_cells(view);
-        merged[pos].value = to_bytes(value);
-        return split_leaf(std::move(guard), merged, before, sink);
-    }
-
-    if (view.insert_leaf_cell(pos, key_bytes, value)) {
-        return sink.data_page_changed(guard, before);
-    }
-    // Does not fit even after compaction: split with the merged
-    // sequence (the new cell inserted in key order).
-    auto merged = read_leaf_cells(view);
-    merged.insert(merged.begin() + static_cast<std::ptrdiff_t>(pos),
-                  LeafData{to_bytes(key_bytes), to_bytes(value)});
-    return split_leaf(std::move(guard), merged, before, sink);
+    return insert_here(std::move(guard), before, key, cell, sink);
 }
+
+std::expected<void, ErrorState> Tree::rewrite_version_value(
+    std::string_view key, TxId creator, const ValueData& value,
+    PageChangeSink& sink) {
+    auto valid = validate_key(key, /*allow_empty=*/false);
+    if (!valid) return valid;
+    if (inner_.is_closed()) return std::unexpected(ErrorState{Error::DbClosed});
+    const auto key_bytes = as_bytes(key);
+    auto leaf = locate(key_bytes, /*has_key=*/true, /*stop_level=*/0,
+                       LatchMode::kWrite);
+    if (!leaf) return fail_like<void>(leaf);
+    PageGuard guard = std::move(leaf).value();
+    TreePage view(guard.bytes());
+    auto range = chain_range(chains_, view, key_bytes);
+    if (!range) return fail_like<void>(range);
+    const auto [begin, end] = range.value();
+    std::size_t slot = end;  // not found
+    for (std::size_t i = begin; i < end; ++i) {
+        if (view.leaf_cell(i).creator == creator) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == end) {
+        // The caller (the key lock's holder, or recovery walking
+        // a chain in undo order) guarantees the version exists.
+        return std::unexpected(ErrorState{Error::Corrupt});
+    }
+    const PageImage before = snapshot_of(guard);
+    return rewrite_here(std::move(guard), before, slot, value, sink);
+}
+
+std::expected<void, ErrorState> Tree::mark_head_deleted(
+    std::string_view key, TxId deleter, PageChangeSink& sink) {
+    auto valid = validate_key(key, /*allow_empty=*/false);
+    if (!valid) return valid;
+    if (inner_.is_closed()) return std::unexpected(ErrorState{Error::DbClosed});
+    const auto key_bytes = as_bytes(key);
+    auto leaf = locate(key_bytes, /*has_key=*/true, /*stop_level=*/0,
+                       LatchMode::kWrite);
+    if (!leaf) return fail_like<void>(leaf);
+    PageGuard guard = std::move(leaf).value();
+    TreePage view(guard.bytes());
+    auto range = chain_range(chains_, view, key_bytes);
+    if (!range) return fail_like<void>(range);
+    const auto [begin, end] = range.value();
+    if (begin == end) {
+        return std::unexpected(ErrorState{Error::NotFound});
+    }
+    const PageImage before = snapshot_of(guard);
+    view.set_leaf_deleter(begin, deleter);
+    return sink.data_page_changed(guard, before);
+}
+
+std::expected<bool, ErrorState> Tree::erase_version(std::string_view key,
+                                                    TxId creator,
+                                                    PageChangeSink& sink) {
+    auto valid = validate_key(key, /*allow_empty=*/false);
+    if (!valid) return fail_like<bool>(valid);
+    if (inner_.is_closed()) return std::unexpected(ErrorState{Error::DbClosed});
+    const auto key_bytes = as_bytes(key);
+    auto leaf = locate(key_bytes, /*has_key=*/true, /*stop_level=*/0,
+                       LatchMode::kWrite);
+    if (!leaf) return fail_like<bool>(leaf);
+    PageGuard guard = std::move(leaf).value();
+    TreePage view(guard.bytes());
+    auto range = chain_range(chains_, view, key_bytes);
+    if (!range) return fail_like<bool>(range);
+    const auto [begin, end] = range.value();
+    std::size_t slot = end;
+    for (std::size_t i = begin; i < end; ++i) {
+        if (view.leaf_cell(i).creator == creator) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == end) return false;  // already gone: the end state holds
+    const PageImage before = snapshot_of(guard);
+    view.erase_cell(slot);  // the content becomes a hole; no merge
+    auto reported = sink.data_page_changed(guard, before);
+    if (!reported) return fail_like<bool>(reported);
+    return true;
+}
+
+std::expected<bool, ErrorState> Tree::clear_deleter(std::string_view key,
+                                                    TxId deleter,
+                                                    PageChangeSink& sink) {
+    auto valid = validate_key(key, /*allow_empty=*/false);
+    if (!valid) return fail_like<bool>(valid);
+    if (inner_.is_closed()) return std::unexpected(ErrorState{Error::DbClosed});
+    const auto key_bytes = as_bytes(key);
+    auto leaf = locate(key_bytes, /*has_key=*/true, /*stop_level=*/0,
+                       LatchMode::kWrite);
+    if (!leaf) return fail_like<bool>(leaf);
+    PageGuard guard = std::move(leaf).value();
+    TreePage view(guard.bytes());
+    auto range = chain_range(chains_, view, key_bytes);
+    if (!range) return fail_like<bool>(range);
+    const auto [begin, end] = range.value();
+    std::size_t slot = end;
+    for (std::size_t i = begin; i < end; ++i) {
+        if (view.leaf_cell(i).deleter == deleter) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == end) return false;  // no mark names it: already clear
+    const PageImage before = snapshot_of(guard);
+    view.set_leaf_deleter(slot, 0);
+    auto reported = sink.data_page_changed(guard, before);
+    if (!reported) return fail_like<bool>(reported);
+    return true;
+}
+
+// ------------------------------------------------------------------
+// Latest-state convenience form (the tree suite's single writer)
+// ------------------------------------------------------------------
+
+std::expected<void, ErrorState> Tree::put(std::string_view key,
+                       std::span<const std::byte> value, TxId self,
+                       PageChangeSink& sink) {
+    auto valid = validate_key(key, /*allow_empty=*/false);
+    if (!valid) return valid;
+    if (inner_.is_closed()) return std::unexpected(ErrorState{Error::DbClosed});
+    const auto key_bytes = as_bytes(key);
+
+    // The representation decisions (design-mvcc/06 sections 3.2
+    // to 3.4) are taken from the head state, exactly as the
+    // transaction layer takes them; this convenience form's
+    // single fictitious writer makes the head stable between
+    // the read and the primitives, the assumption the class
+    // comment states. Chains this call creates are tracked so a
+    // failure can free the ones nothing ended up referencing.
+    auto head = head_state(key);
+    if (!head) return fail_like<void>(head);
+    const HeadState& hs = head.value();
+
+    std::vector<PageId> created;    // unreferenced until installed
+    std::vector<PageId> detached;   // unreferenced by a success
+    auto free_all = [this](const std::vector<PageId>& heads) {
+        for (const PageId h : heads) {
+            auto freed = chains_.free_chain(h);
+            (void)freed;  // freeing never fails the operation (06 5.3)
+        }
+    };
+
+    // The new version's value representation: a chain for a
+    // value past the inline threshold, the bytes otherwise.
+    ValueData new_value;
+    if (value.size() > kValueInlineMax) {
+        PageId chain_head = 0;
+        auto written = chains_.write_chain(sink, kChainKindValue, value,
+                                           &chain_head);
+        if (chain_head != 0) created.push_back(chain_head);
+        if (!written) {
+            free_all(created);
+            return fail_like<void>(written);
+        }
+        new_value = ValueData{{}, static_cast<std::uint64_t>(value.size()),
+                              chain_head};
+    } else {
+        new_value = ValueData{to_bytes(value),
+                              static_cast<std::uint64_t>(value.size()), 0};
+    }
+
+    if (hs.exists && hs.creator == self && hs.deleter == 0) {
+        // Own live version: overwrite in place (01 section 5.3);
+        // the chain does not grow. The superseded representation's
+        // chain (if any) is detached by the rewrite and freed
+        // once it lands.
+        if (hs.value.has_value() && hs.value->chain_head != 0) {
+            detached.push_back(hs.value->chain_head);
+        }
+        auto rewritten = rewrite_version_value(key, self, new_value, sink);
+        if (!rewritten) {
+            free_all(created);
+            return rewritten;
+        }
+        free_all(detached);
+        return {};
+    }
+
+    // Insert path: a new head version is created. First the
+    // conversion of 06 section 3.4: the current head, if it
+    // holds its (non-empty) value inline, moves it into a chain
+    // — after this insert only the newest version may hold a
+    // value inline.
+    if (hs.exists && hs.value.has_value() &&
+        hs.value->chain_head == 0 && hs.value->total_length > 0) {
+        PageId conv_head = 0;
+        auto written = chains_.write_chain(sink, kChainKindValue,
+                                           as_bytes(hs.value->stored),
+                                           &conv_head);
+        if (conv_head != 0) created.push_back(conv_head);
+        if (!written) {
+            free_all(created);
+            return fail_like<void>(written);
+        }
+        const ValueData chained{{}, hs.value->total_length, conv_head};
+        auto converted =
+            rewrite_version_value(key, hs.creator, chained, sink);
+        if (!converted) {
+            free_all(created);
+            return converted;
+        }
+        // The conversion chain is referenced by the head cell now.
+        created.erase(std::remove(created.begin(), created.end(), conv_head),
+                      created.end());
+    }
+    // A brand-new long key gets its key chain (06 section 3.2);
+    // an existing key's chain is reused by insert_version.
+    PageId key_chain = 0;
+    if (!hs.exists && key.size() > kKeyInlineMax) {
+        auto written = chains_.write_chain(
+            sink, kChainKindKey, key_bytes.subspan(kKeyPrefixBytes),
+            &key_chain);
+        if (key_chain != 0) created.push_back(key_chain);
+        if (!written) {
+            free_all(created);
+            return fail_like<void>(written);
+        }
+    }
+    auto inserted = insert_version(key, new_value, key_chain, self, sink);
+    if (!inserted) {
+        free_all(created);
+        return inserted;
+    }
+    return {};
+}
+
+std::expected<void, ErrorState> Tree::erase(std::string_view key, TxId self,
+                                            PageChangeSink& sink) {
+    auto valid = validate_key(key, /*allow_empty=*/false);
+    if (!valid) return valid;
+    if (inner_.is_closed()) return std::unexpected(ErrorState{Error::DbClosed});
+    const auto key_bytes = as_bytes(key);
+    auto leaf = locate(key_bytes, /*has_key=*/true, /*stop_level=*/0,
+                       LatchMode::kWrite);
+    if (!leaf) return fail_like<void>(leaf);
+    PageGuard guard = std::move(leaf).value();
+    TreePage view(guard.bytes());
+    auto range = chain_range(chains_, view, key_bytes);
+    if (!range) return fail_like<void>(range);
+    const auto [begin, end] = range.value();
+    if (begin == end || view.leaf_cell(begin).deleter != 0) {
+        // No chain, or the head is already deleted in the latest
+        // state (01 section 5.3's delete rows).
+        return std::unexpected(ErrorState{Error::NotFound});
+    }
+    const PageImage before = snapshot_of(guard);
+    view.set_leaf_deleter(begin, self);
+    return sink.data_page_changed(guard, before);
+}
+
+std::expected<std::vector<std::byte>, ErrorState> Tree::get_latest(
+    std::string_view key) {
+    std::optional<VersionInfo> head;
+    auto visited = visit_chain(
+        key, [&](const std::vector<VersionInfo>& chain) {
+            if (!chain.empty() && chain.front().deleter == 0) {
+                head = chain.front();
+            }
+        });
+    if (!visited) return fail_like<std::vector<std::byte>>(visited);
+    if (!head) return std::unexpected(ErrorState{Error::NotFound});
+    if (head->value_chain_head == 0) return head->value;
+    // The head's value lives in its chain: materialise it (the
+    // chain is write-once, so reading it after the leaf latch
+    // was released is sound).
+    return chains_.read_chain(head->value_chain_head, head->value_length,
+                              kChainKindValue);
+}
+
+// ------------------------------------------------------------------
+// Separator derivation (design-mvcc/06 section 4.3)
+// ------------------------------------------------------------------
+
+namespace {
+
+// An owned key descriptor: the stored bytes in a vector, for
+// the split code paths that must keep a descriptor alive across
+// page rebuilds (a KeyDescriptor's span would dangle into the
+// page being re-initialised).
+struct OwnedDescriptor {
+    std::vector<std::byte> stored;
+    std::uint64_t total_length = 0;
+    PageId chain_head = 0;
+
+    KeyDescriptor descriptor() const {
+        return KeyDescriptor{stored, total_length, chain_head};
+    }
+};
+
+OwnedDescriptor own_descriptor(const KeyDescriptor& d) {
+    return OwnedDescriptor{to_bytes(d.stored), d.total_length, d.chain_head};
+}
+
+// Derives the separator between the adjacent keys A (the left
+// page's greatest key) and B (the right page's least key): the
+// shortest prefix of B that is still greater than A — B's bytes
+// up to one past the first position where A and B differ
+// (design-mvcc/06 section 4.3). The result denotes a string S
+// with A < S <= B. When S is longer than the stored prefix, the
+// separator gets its own key chain holding S's bytes past the
+// prefix; the chain is written (and published through `sink`)
+// before any page is rebuilt, so a failure here leaves the
+// tree untouched.
+std::expected<Tree::SepData, ErrorState> derive_separator(
+    OverflowChains& chains, PageChangeSink& sink,
+    const Tree::LeafData& left_last, const Tree::LeafData& right_first) {
+    const KeyDescriptor a = descriptor_of(left_last);
+    const KeyDescriptor b = descriptor_of(right_first);
+    auto diff = chains.first_difference(a, b);
+    if (!diff) return std::unexpected(diff.error());
+    const std::size_t s_len = diff.value() + 1;  // <= b.total_length
+    Tree::SepData sep;
+    sep.key_length = s_len;
+    const std::size_t stored_len = std::min(s_len, kKeyPrefixBytes);
+    // B's stored bytes always cover S's stored prefix: they hold
+    // B's first min(total, 64) bytes at least (more when B is an
+    // inline key), and S is a prefix of B.
+    sep.key.assign(b.stored.begin(), b.stored.begin() + stored_len);
+    if (s_len > kKeyPrefixBytes) {
+        auto head = chains.write_chain_copy(sink, kChainKindKey, b,
+                                            kKeyPrefixBytes,
+                                            s_len - kKeyPrefixBytes);
+        if (!head) return std::unexpected(head.error());
+        sep.key_chain_head = head.value();
+    }
+    return sep;
+}
+
+// A second, independently owned representation of the string
+// `source` denotes, for a split page's high key: the descriptor
+// a page header carries must own its chain (design-mvcc/06
+// section 4.2's exactly-one-owner rule), so a chained string is
+// copied into a fresh chain; an unchained one copies for free.
+std::expected<OwnedDescriptor, ErrorState> copy_for_high_key(
+    OverflowChains& chains, PageChangeSink& sink,
+    const KeyDescriptor& source) {
+    OwnedDescriptor out = own_descriptor(source);
+    if (source.chain_head != 0) {
+        auto head = chains.write_chain_copy(
+            sink, kChainKindKey, source, source.stored.size(),
+            static_cast<std::size_t>(source.total_length -
+                                     source.stored.size()));
+        if (!head) return std::unexpected(head.error());
+        out.chain_head = head.value();
+    }
+    return out;
+}
+
+}  // namespace
 
 std::expected<void, ErrorState> Tree::split_leaf(PageGuard leaf,
                               const std::vector<LeafData>& merged,
                               const PageImage& leaf_before,
                               PageChangeSink& sink) {
     TreePage view(leaf.bytes());
-    const std::vector<std::byte> old_high = to_bytes(view.high_key());
+    const OwnedDescriptor old_high = own_descriptor(view.high_key_descriptor());
     const PageId old_right = view.right_link();
     const PageId leaf_id = leaf.page_id();
 
-    const auto pos = choose_leaf_split(merged, old_high.size());
+    const auto pos = choose_leaf_split(merged, old_high.stored.size());
     if (!pos) {
         // No two-way split position fits: partition the merged
         // sequence into a chain of pages instead.
-        const auto starts = partition_leaf(merged, old_high.size());
-        if (!starts) return std::unexpected(ErrorState{Error::ValueTooLarge});
-        return split_leaf_chain(std::move(leaf), merged, *starts, old_high,
-                                old_right, leaf_before, sink);
+        const auto starts = partition_leaf(merged, old_high.stored.size());
+        if (!starts) {
+            // No partition exists, so one indivisible group —
+            // a single key's version chain — exceeds one leaf:
+            // the chain bound of design-mvcc/01 section 3.3,
+            // whose designated error is Error::BufferFull (the
+            // page-sized resource for this key's retained
+            // versions is exhausted; Phase 3 vacuum's
+            // reclamation relieves it). Not ValueTooLarge: the
+            // value being written may be a few bytes.
+            return std::unexpected(ErrorState{Error::BufferFull});
+        }
+        return split_leaf_chain(std::move(leaf), merged, *starts,
+                                old_high.descriptor(), old_right, leaf_before,
+                                sink);
     }
     const std::size_t p = *pos;
+
+    // The separator and the left page's own high-key
+    // representation are derived (and their chains written)
+    // before any page is rebuilt: a failure leaves the tree
+    // untouched, and the pages below only copy descriptors.
+    auto separator = derive_separator(chains_, sink, merged[p - 1],
+                                      merged[p]);
+    if (!separator) return fail_like<void>(separator);
+    auto left_high =
+        copy_for_high_key(chains_, sink, separator.value().descriptor());
+    if (!left_high) return fail_like<void>(left_high);
 
     auto allocated = inner_.allocate_page();
     if (!allocated) return fail_like<void>(allocated);
@@ -588,29 +1127,26 @@ std::expected<void, ErrorState> Tree::split_leaf(PageGuard leaf,
     // link. (Two pages latched: leaf + sibling, left to right.)
     {
         TreePage::init(sibling.bytes(), PageType::kLeaf, /*level=*/0,
-                       as_bytes(old_high));
+                       old_high.descriptor());
         TreePage sv(sibling.bytes());
         sv.set_right_link(old_right);
         for (std::size_t i = p; i < merged.size(); ++i) {
-            if (!sv.insert_leaf_cell(i - p, as_bytes(merged[i].key),
-                                     as_bytes(merged[i].value))) {
+            if (!sv.insert_leaf_cell(i - p, page_cell_of(merged[i]))) {
                 return std::unexpected(ErrorState{Error::Corrupt});
             }
         }
         auto reported = sink.page_created(sibling);
         if (!reported) return reported;
     }
-    // The leaf keeps the lower half; its high key becomes the split
-    // key (the first key of the sibling).
-    const std::vector<std::byte> split_key = merged[p].key;
+    // The leaf keeps the lower half; its high key is the derived
+    // separator (its own representation of it).
     {
         TreePage::init(leaf.bytes(), PageType::kLeaf, /*level=*/0,
-                       as_bytes(split_key));
+                       left_high.value().descriptor());
         TreePage lv(leaf.bytes());
         lv.set_right_link(sibling_id);
         for (std::size_t i = 0; i < p; ++i) {
-            if (!lv.insert_leaf_cell(i, as_bytes(merged[i].key),
-                                     as_bytes(merged[i].value))) {
+            if (!lv.insert_leaf_cell(i, page_cell_of(merged[i]))) {
                 return std::unexpected(ErrorState{Error::Corrupt});
             }
         }
@@ -622,21 +1158,21 @@ std::expected<void, ErrorState> Tree::split_leaf(PageGuard leaf,
     // the separator by re-descent.
     sibling = PageGuard{};
     leaf = PageGuard{};
-    return post_separator(split_key, sibling_id, leaf_id, /*split_level=*/0,
-                          sink);
+    return post_separator(std::move(separator).value(), sibling_id, leaf_id,
+                          /*split_level=*/0, sink);
 }
 
 // ------------------------------------------------------------------
 // Separator posting and root installation (03 section 5, step 4)
 // ------------------------------------------------------------------
 
-std::expected<void, ErrorState> Tree::post_separator(std::vector<std::byte> split_key,
+std::expected<void, ErrorState> Tree::post_separator(SepData separator,
                                   PageId new_page, PageId split_page,
                                   std::uint16_t split_level,
                                   PageChangeSink& sink) {
     if (inner_.root_page_id() == split_page) {
         auto installed =
-            install_root(split_key, new_page, split_page, split_level, sink);
+            install_root(separator, new_page, split_page, split_level, sink);
         if (!installed) return fail_like<void>(installed);
         if (installed.value()) return {};
         // The root changed meanwhile: fall through and post by the
@@ -644,7 +1180,12 @@ std::expected<void, ErrorState> Tree::post_separator(std::vector<std::byte> spli
     }
     const auto target_level =
         static_cast<std::uint16_t>(split_level + 1);
-    auto node = locate(as_bytes(split_key), /*has_key=*/true, target_level,
+    // The re-descent compares full keys: materialise the
+    // separator string (a complete separator is its stored
+    // bytes; a chained one streams its chain).
+    auto full = chains_.materialise(separator.descriptor());
+    if (!full) return fail_like<void>(full);
+    auto node = locate(as_bytes(full.value()), /*has_key=*/true, target_level,
                        LatchMode::kWrite);
     if (!node) return fail_like<void>(node);
     PageGuard guard = std::move(node).value();
@@ -654,16 +1195,25 @@ std::expected<void, ErrorState> Tree::post_separator(std::vector<std::byte> spli
     auto seps = read_separators(view);
     const PageId leftmost = view.internal_cell(0).child;
     std::size_t idx = 0;
-    while (idx < seps.size() &&
-           compare_bytes(as_bytes(seps[idx].key), as_bytes(split_key)) <= 0) {
+    while (idx < seps.size()) {
+        auto cmp = chains_.compare(seps[idx].descriptor(),
+                                   separator.descriptor());
+        if (!cmp) return std::unexpected(cmp.error());
+        if (cmp.value() > 0) break;
         ++idx;
     }
     // Separator slots start at 1 (slot 0 is the pseudo-cell).
-    if (view.insert_internal_cell(idx + 1, as_bytes(split_key), new_page)) {
+    if (view.insert_internal_cell(idx + 1, separator.descriptor(),
+                                  new_page)) {
         return sink.structural_page_changed(guard, before);
     }
+    SepData entry;
+    entry.key = separator.key;
+    entry.key_length = separator.key_length;
+    entry.key_chain_head = separator.key_chain_head;
+    entry.child = new_page;
     seps.insert(seps.begin() + static_cast<std::ptrdiff_t>(idx),
-                SepData{split_key, new_page});
+                std::move(entry));
     return split_internal(std::move(guard), seps, leftmost, target_level,
                           before, sink);
 }
@@ -675,20 +1225,26 @@ std::expected<void, ErrorState> Tree::split_internal(PageGuard node,
                                   const PageImage& node_before,
                                   PageChangeSink& sink) {
     TreePage view(node.bytes());
-    const std::vector<std::byte> old_high = to_bytes(view.high_key());
+    const OwnedDescriptor old_high = own_descriptor(view.high_key_descriptor());
     const PageId old_right = view.right_link();
     const PageId node_id = node.page_id();
 
-    const auto mid = choose_internal_split(merged, old_high.size());
+    const auto mid = choose_internal_split(merged, old_high.stored.size());
     if (!mid) {
-        const auto starts = partition_internal(merged, old_high.size());
+        const auto starts = partition_internal(merged, old_high.stored.size());
         if (!starts) return std::unexpected(ErrorState{Error::Corrupt});
         return split_internal_chain(std::move(node), merged, leftmost_child,
-                                    level, *starts, old_high, old_right,
-                                    node_before, sink);
+                                    level, *starts, old_high.descriptor(),
+                                    old_right, node_before, sink);
     }
     const std::size_t m = *mid;
-    const std::vector<std::byte> up_key = merged[m].key;
+    // The separator at the midpoint moves up to the parent
+    // verbatim — its descriptor (chain included) changes owner,
+    // per design-mvcc/06 section 4.2 — while the node's own high
+    // key, which denotes the same string, gets a fresh copy.
+    const SepData up = merged[m];
+    auto left_high = copy_for_high_key(chains_, sink, up.descriptor());
+    if (!left_high) return fail_like<void>(left_high);
 
     auto allocated = inner_.allocate_page();
     if (!allocated) return fail_like<void>(allocated);
@@ -701,14 +1257,14 @@ std::expected<void, ErrorState> Tree::split_internal(PageGuard node,
     // its leftmost child is the moved-up separator's child.
     {
         TreePage::init(sibling.bytes(), PageType::kInternal, level,
-                       as_bytes(old_high));
+                       old_high.descriptor());
         TreePage sv(sibling.bytes());
         sv.set_right_link(old_right);
         if (!sv.set_leftmost_child(merged[m].child)) {
             return std::unexpected(ErrorState{Error::Corrupt});
         }
         for (std::size_t i = m + 1; i < merged.size(); ++i) {
-            if (!sv.insert_internal_cell(i - m, as_bytes(merged[i].key),
+            if (!sv.insert_internal_cell(i - m, merged[i].descriptor(),
                                          merged[i].child)) {
                 return std::unexpected(ErrorState{Error::Corrupt});
             }
@@ -717,17 +1273,17 @@ std::expected<void, ErrorState> Tree::split_internal(PageGuard node,
         if (!reported) return reported;
     }
     // The node keeps the separators before the moved-up one; its
-    // high key becomes the moved-up separator's key.
+    // high key denotes the moved-up separator's string.
     {
         TreePage::init(node.bytes(), PageType::kInternal, level,
-                       as_bytes(up_key));
+                       left_high.value().descriptor());
         TreePage nv(node.bytes());
         nv.set_right_link(sibling_id);
         if (!nv.set_leftmost_child(leftmost_child)) {
             return std::unexpected(ErrorState{Error::Corrupt});
         }
         for (std::size_t i = 0; i < m; ++i) {
-            if (!nv.insert_internal_cell(i + 1, as_bytes(merged[i].key),
+            if (!nv.insert_internal_cell(i + 1, merged[i].descriptor(),
                                          merged[i].child)) {
                 return std::unexpected(ErrorState{Error::Corrupt});
             }
@@ -737,13 +1293,13 @@ std::expected<void, ErrorState> Tree::split_internal(PageGuard node,
     }
     sibling = PageGuard{};
     node = PageGuard{};
-    return post_separator(up_key, sibling_id, node_id, level, sink);
+    return post_separator(up, sibling_id, node_id, level, sink);
 }
 
 std::expected<void, ErrorState> Tree::split_leaf_chain(PageGuard leaf,
                                     const std::vector<LeafData>& merged,
                                     const std::vector<std::size_t>& starts,
-                                    const std::vector<std::byte>& old_high,
+                                    const KeyDescriptor& old_high,
                                     PageId old_right,
                                     const PageImage& leaf_before,
                                     PageChangeSink& sink) {
@@ -752,6 +1308,22 @@ std::expected<void, ErrorState> Tree::split_leaf_chain(PageGuard leaf,
     // A chain partition has at least two groups by construction;
     // anything less would read past the merged sequence below.
     if (groups < 2) return std::unexpected(ErrorState{Error::Corrupt});
+    const OwnedDescriptor old_high_owned = own_descriptor(old_high);
+    // Derive every boundary separator (and every group's high-key
+    // copy of it) before any page is rebuilt, as in split_leaf.
+    std::vector<SepData> separators;
+    std::vector<OwnedDescriptor> highs;
+    for (std::size_t g = 0; g + 1 < groups; ++g) {
+        auto sep = derive_separator(chains_, sink,
+                                    merged[starts[g + 1] - 1],
+                                    merged[starts[g + 1]]);
+        if (!sep) return fail_like<void>(sep);
+        auto high = copy_for_high_key(chains_, sink,
+                                      sep.value().descriptor());
+        if (!high) return fail_like<void>(high);
+        separators.push_back(std::move(sep).value());
+        highs.push_back(std::move(high).value());
+    }
     // Allocate every sibling first (the allocator takes no pool
     // pins), so each page can be built with its right link known.
     std::vector<PageId> ids{leaf_id};
@@ -769,13 +1341,13 @@ std::expected<void, ErrorState> Tree::split_leaf_chain(PageGuard leaf,
         PageGuard guard = std::move(fetched).value();
         const bool last = (g + 1 == groups);
         TreePage::init(guard.bytes(), PageType::kLeaf, /*level=*/0,
-                       last ? as_bytes(old_high)
-                            : as_bytes(merged[starts[g + 1]].key));
+                       last ? old_high_owned.descriptor()
+                            : highs[g].descriptor());
         TreePage sv(guard.bytes());
         sv.set_right_link(last ? old_right : ids[g + 1]);
         for (std::size_t i = starts[g]; i < starts[g + 1]; ++i) {
-            if (!sv.insert_leaf_cell(i - starts[g], as_bytes(merged[i].key),
-                                     as_bytes(merged[i].value))) {
+            if (!sv.insert_leaf_cell(i - starts[g],
+                                     page_cell_of(merged[i]))) {
                 return std::unexpected(ErrorState{Error::Corrupt});
             }
         }
@@ -785,12 +1357,11 @@ std::expected<void, ErrorState> Tree::split_leaf_chain(PageGuard leaf,
     // The leaf keeps group 0.
     {
         TreePage::init(leaf.bytes(), PageType::kLeaf, /*level=*/0,
-                       as_bytes(merged[starts[1]].key));
+                       highs[0].descriptor());
         TreePage lv(leaf.bytes());
         lv.set_right_link(ids[1]);
         for (std::size_t i = 0; i < starts[1]; ++i) {
-            if (!lv.insert_leaf_cell(i, as_bytes(merged[i].key),
-                                     as_bytes(merged[i].value))) {
+            if (!lv.insert_leaf_cell(i, page_cell_of(merged[i]))) {
                 return std::unexpected(ErrorState{Error::Corrupt});
             }
         }
@@ -800,7 +1371,7 @@ std::expected<void, ErrorState> Tree::split_leaf_chain(PageGuard leaf,
     leaf = PageGuard{};
     // Post one separator per new sibling, in key order.
     for (std::size_t g = 1; g < groups; ++g) {
-        auto posted = post_separator(merged[starts[g]].key, ids[g], leaf_id,
+        auto posted = post_separator(separators[g - 1], ids[g], leaf_id,
                                      /*split_level=*/0, sink);
         if (!posted) return posted;
     }
@@ -811,13 +1382,25 @@ std::expected<void, ErrorState> Tree::split_internal_chain(
     PageGuard node, const std::vector<SepData>& merged,
     PageId leftmost_child, std::uint16_t level,
     const std::vector<std::size_t>& starts,
-    const std::vector<std::byte>& old_high, PageId old_right,
+    const KeyDescriptor& old_high, PageId old_right,
     const PageImage& node_before, PageChangeSink& sink) {
     const PageId node_id = node.page_id();
     const std::size_t groups = starts.size() - 1;
     // A chain partition has at least two groups by construction;
     // anything less would read past the merged sequence below.
     if (groups < 2) return std::unexpected(ErrorState{Error::Corrupt});
+    const OwnedDescriptor old_high_owned = own_descriptor(old_high);
+    // Every group's high key denotes its cut separator's string
+    // (the last group's is the old high key): write the copies
+    // before any page is rebuilt, as in split_internal. The cut
+    // separators themselves move up verbatim later.
+    std::vector<OwnedDescriptor> highs;
+    for (std::size_t g = 0; g + 1 < groups; ++g) {
+        auto high = copy_for_high_key(
+            chains_, sink, merged[starts[g + 1] - 1].descriptor());
+        if (!high) return fail_like<void>(high);
+        highs.push_back(std::move(high).value());
+    }
     std::vector<PageId> ids{node_id};
     for (std::size_t g = 1; g < groups; ++g) {
         auto allocated = inner_.allocate_page();
@@ -827,7 +1410,7 @@ std::expected<void, ErrorState> Tree::split_internal_chain(
     // Sibling group g: leftmost child is the child of the cut
     // separator before it (merged[starts[g] - 1]); its separators
     // are merged[starts[g], starts[g + 1] - 1); its high key is the
-    // next cut separator's key, or the old high key for the last
+    // next cut separator's string, or the old high key for the last
     // group.
     for (std::size_t g = 1; g < groups; ++g) {
         auto fetched = inner_.pool.new_page(ids[g], LatchMode::kWrite);
@@ -835,8 +1418,8 @@ std::expected<void, ErrorState> Tree::split_internal_chain(
         PageGuard guard = std::move(fetched).value();
         const bool last = (g + 1 == groups);
         TreePage::init(guard.bytes(), PageType::kInternal, level,
-                       last ? as_bytes(old_high)
-                            : as_bytes(merged[starts[g + 1] - 1].key));
+                       last ? old_high_owned.descriptor()
+                            : highs[g].descriptor());
         TreePage sv(guard.bytes());
         sv.set_right_link(last ? old_right : ids[g + 1]);
         if (!sv.set_leftmost_child(merged[starts[g] - 1].child)) {
@@ -845,7 +1428,7 @@ std::expected<void, ErrorState> Tree::split_internal_chain(
         const std::size_t end = starts[g + 1] - 1;
         for (std::size_t i = starts[g]; i < end; ++i) {
             if (!sv.insert_internal_cell(i - starts[g] + 1,
-                                         as_bytes(merged[i].key),
+                                         merged[i].descriptor(),
                                          merged[i].child)) {
                 return std::unexpected(ErrorState{Error::Corrupt});
             }
@@ -853,10 +1436,10 @@ std::expected<void, ErrorState> Tree::split_internal_chain(
         auto reported = sink.page_created(guard);
         if (!reported) return reported;
     }
-    // The node keeps group 0 under the first cut separator's key.
+    // The node keeps group 0 under the first cut separator's string.
     {
         TreePage::init(node.bytes(), PageType::kInternal, level,
-                       as_bytes(merged[starts[1] - 1].key));
+                       highs[0].descriptor());
         TreePage nv(node.bytes());
         nv.set_right_link(ids[1]);
         if (!nv.set_leftmost_child(leftmost_child)) {
@@ -864,7 +1447,7 @@ std::expected<void, ErrorState> Tree::split_internal_chain(
         }
         const std::size_t end = starts[1] - 1;
         for (std::size_t i = 0; i < end; ++i) {
-            if (!nv.insert_internal_cell(i + 1, as_bytes(merged[i].key),
+            if (!nv.insert_internal_cell(i + 1, merged[i].descriptor(),
                                          merged[i].child)) {
                 return std::unexpected(ErrorState{Error::Corrupt});
             }
@@ -876,14 +1459,14 @@ std::expected<void, ErrorState> Tree::split_internal_chain(
     // Post each cut separator, in key order; each points at the
     // page of the group that follows it.
     for (std::size_t g = 0; g + 1 < groups; ++g) {
-        auto posted = post_separator(merged[starts[g + 1] - 1].key, ids[g + 1],
+        auto posted = post_separator(merged[starts[g + 1] - 1], ids[g + 1],
                                      node_id, level, sink);
         if (!posted) return posted;
     }
     return {};
 }
 
-std::expected<bool, ErrorState> Tree::install_root(const std::vector<std::byte>& split_key,
+std::expected<bool, ErrorState> Tree::install_root(const SepData& separator,
                                 PageId new_page, PageId split_page,
                                 std::uint16_t split_level,
                                 PageChangeSink& sink) {
@@ -896,10 +1479,10 @@ std::expected<bool, ErrorState> Tree::install_root(const std::vector<std::byte>&
     {
         TreePage::init(guard.bytes(), PageType::kInternal,
                        static_cast<std::uint16_t>(split_level + 1),
-                       std::span<const std::byte>{});
+                       KeyDescriptor{});
         TreePage view(guard.bytes());
         if (!view.set_leftmost_child(split_page) ||
-            !view.insert_internal_cell(1, as_bytes(split_key), new_page)) {
+            !view.insert_internal_cell(1, separator.descriptor(), new_page)) {
             return std::unexpected(ErrorState{Error::Corrupt});
         }
         auto reported = sink.page_created(guard);
@@ -912,37 +1495,12 @@ std::expected<bool, ErrorState> Tree::install_root(const std::vector<std::byte>&
 }
 
 // ------------------------------------------------------------------
-// Delete (03 section 7)
+// Range scan over chains (03 section 8, design-mvcc/01 section 5.2)
 // ------------------------------------------------------------------
 
-std::expected<void, ErrorState> Tree::erase(std::string_view key,
-                                            PageChangeSink& sink) {
-    auto valid = validate_key(key, /*allow_empty=*/false);
-    if (!valid) return valid;
-    if (inner_.is_closed()) return std::unexpected(ErrorState{Error::DbClosed});
-    const auto key_bytes = as_bytes(key);
-    auto leaf = locate(key_bytes, /*has_key=*/true, /*stop_level=*/0,
-                       LatchMode::kWrite);
-    if (!leaf) return fail_like<void>(leaf);
-    PageGuard guard = std::move(leaf).value();
-    const PageImage before = snapshot_of(guard);
-    TreePage view(guard.bytes());
-    const std::size_t pos = leaf_lower_bound(view, key_bytes);
-    if (pos >= view.cell_count() ||
-        compare_bytes(view.leaf_cell(pos).key, key_bytes) != 0) {
-        return std::unexpected(ErrorState{Error::NotFound});
-    }
-    view.erase_cell(pos);  // the content becomes a hole; no merge
-    return sink.data_page_changed(guard, before);
-}
-
-// ------------------------------------------------------------------
-// Range scan (03 section 8)
-// ------------------------------------------------------------------
-
-std::expected<bool, ErrorState> Tree::scan_range_visit(std::string_view start,
+std::expected<bool, ErrorState> Tree::scan_chains(std::string_view start,
                                     std::string_view end,
-                                    const ScanVisitor& visit) {
+                                    const ScanChainsVisitor& visit) {
     auto valid_start = validate_key(start, /*allow_empty=*/true);
     if (!valid_start) return fail_like<bool>(valid_start);
     auto valid_end = validate_key(end, /*allow_empty=*/true);
@@ -963,49 +1521,75 @@ std::expected<bool, ErrorState> Tree::scan_range_visit(std::string_view start,
     if (!leaf) return fail_like<bool>(leaf);
     PageGuard guard = std::move(leaf).value();
 
-    std::vector<std::byte> last_key;
+    std::vector<std::byte> last_key;  // the last FULL key returned
     bool have_last = false;
     for (;;) {
         TreePage view(guard.bytes());
-        const auto high = view.high_key();
+        const KeyDescriptor high = view.high_key_descriptor();
         // Skip a leaf the scan has already passed (possible only
         // if a concurrent split moved its range right; 03 section
         // 8's high-key re-check against the last returned key).
-        const bool passed =
-            have_last && !high.empty() &&
-            compare_bytes(as_bytes(last_key), high) >= 0;
+        bool passed = false;
+        if (have_last && high.total_length != 0) {
+            auto cmp = chains_.compare(high, as_bytes(last_key));
+            if (!cmp) return fail_like<bool>(cmp);
+            passed = cmp.value() <= 0;  // last_key >= high key
+        }
         bool hit_end = false;
         if (!passed) {
-            for (std::size_t i = 0; i < view.cell_count(); ++i) {
-                const auto cell = view.leaf_cell(i);
-                if (has_start && compare_bytes(cell.key, start_bytes) < 0) {
-                    continue;
+            std::size_t i = 0;
+            while (i < view.cell_count()) {
+                // The chain of the key at slot i: the run of
+                // cells sharing its descriptor (01 section 3.1).
+                const KeyDescriptor run =
+                    leaf_key_descriptor(view.leaf_cell(i));
+                std::size_t j = i + 1;
+                while (j < view.cell_count() &&
+                       same_key_descriptor(
+                           leaf_key_descriptor(view.leaf_cell(j)), run)) {
+                    ++j;
                 }
-                if (has_end && compare_bytes(cell.key, end_bytes) >= 0) {
-                    hit_end = true;
-                    break;
+                if (has_start) {
+                    auto cmp = chains_.compare(run, start_bytes);
+                    if (!cmp) return fail_like<bool>(cmp);
+                    if (cmp.value() < 0) {
+                        i = j;
+                        continue;
+                    }
                 }
-                // Copy the entry out and hand it to the visitor
-                // while this leaf is still latched (06 section 6:
-                // the copy-out moment is when the transaction
-                // layer takes the entry's key lock).
+                if (has_end) {
+                    auto cmp = chains_.compare(run, end_bytes);
+                    if (!cmp) return fail_like<bool>(cmp);
+                    if (cmp.value() >= 0) {
+                        hit_end = true;
+                        break;
+                    }
+                }
+                // The visitor sees the FULL key (design-mvcc/06
+                // section 5.5): materialise the run's string —
+                // under the leaf latch, as the evaluation point
+                // of 01 section 5.1 prescribes; the chain pages
+                // are write-once, so the bytes are stable.
+                auto full_key = chains_.materialise(run);
+                if (!full_key) return fail_like<bool>(full_key);
                 const std::string key(
-                    reinterpret_cast<const char*>(cell.key.data()),
-                    cell.key.size());
-                const std::vector<std::byte> value = to_bytes(cell.value);
-                if (!visit(key, value)) {
+                    reinterpret_cast<const char*>(full_key.value().data()),
+                    full_key.value().size());
+                if (!visit(key, read_chain(view, i, j))) {
                     return false;  // stopped early
                 }
-                last_key = to_bytes(cell.key);
+                last_key = std::move(full_key).value();
                 have_last = true;
+                i = j;
             }
         }
         if (hit_end) break;
         const PageId right = view.right_link();
         if (right == kNoPage) break;
-        if (has_end && (high.empty() ||
-                        compare_bytes(high, end_bytes) >= 0)) {
-            break;  // everything further is >= end
+        if (has_end && high.total_length != 0) {
+            auto cmp = chains_.compare(high, end_bytes);
+            if (!cmp) return fail_like<bool>(cmp);
+            if (cmp.value() >= 0) break;  // everything further >= end
         }
         // Move right by coupling: the next leaf is latched before
         // the current one is released (the fetch happens while
@@ -1018,16 +1602,31 @@ std::expected<bool, ErrorState> Tree::scan_range_visit(std::string_view start,
     return true;
 }
 
-std::expected<std::vector<Tree::Entry>, ErrorState> Tree::scan_range(std::string_view start,
-                                                  std::string_view end) {
+std::expected<std::vector<Tree::Entry>, ErrorState> Tree::scan_latest(
+    std::string_view start, std::string_view end) {
     std::vector<Entry> out;
-    auto done = scan_range_visit(
+    std::optional<ErrorState> materialise_error;
+    auto done = scan_chains(
         start, end,
-        [&out](std::string_view key, std::span<const std::byte> value) {
-            out.push_back(Entry{std::string(key), to_bytes(value)});
+        [&](std::string_view key, const std::vector<VersionInfo>& chain) {
+            if (chain.empty() || chain.front().deleter != 0) return true;
+            const VersionInfo& head = chain.front();
+            if (head.value_chain_head == 0) {
+                out.push_back(Entry{std::string(key), head.value});
+                return true;
+            }
+            auto bytes = chains_.read_chain(head.value_chain_head,
+                                            head.value_length,
+                                            kChainKindValue);
+            if (!bytes) {
+                materialise_error = bytes.error();
+                return false;  // stop the scan; reported below
+            }
+            out.push_back(Entry{std::string(key), std::move(bytes).value()});
             return true;
         });
     if (!done) return fail_like<std::vector<Entry>>(done);
+    if (materialise_error) return std::unexpected(*materialise_error);
     return out;
 }
 

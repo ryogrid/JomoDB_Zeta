@@ -1,9 +1,10 @@
 // Phase 3 tests: the public transaction API — the operation
-// protocol, no-wait conflicts between interleaved transactions on
-// one thread, forced aborts, runtime rollback (including multiple
-// writes to the same key in one transaction), and the
-// TxNotActive / validation-error contract (06, 07). Plain main()
-// + checks, in the style of the other suites.
+// protocol, MVCC snapshot visibility between interleaved
+// transactions on one thread (design-mvcc/01), waiting-lock
+// write conflicts, write skew, forced aborts, runtime rollback
+// (including multiple writes to the same key in one transaction),
+// and the TxNotActive / validation-error contract (06, 07).
+// Plain main() + checks, in the style of the other suites.
 
 #include <cstdio>
 #include <csignal>
@@ -83,6 +84,42 @@ Db open_fresh(const char* name, Options options = {}) {
     return std::move(db).value();
 }
 
+// Opens a fresh Db whose lock-wait timeout is short (100 ms),
+// so a single-threaded write-write conflict resolves by timeout
+// instead of waiting out the 5 s default (design-mvcc/02: write
+// conflicts WAIT now; on one thread nothing would ever release
+// the lock, so the timeout is the only way the scenario ends).
+Db open_fresh_short_lock_timeout(const char* name) {
+    const std::string base = scratch_path(name);
+    cleanup(base);
+    const std::string conf = base + "-test.conf";
+    auto* f = ::fopen(conf.c_str(), "wb");
+    CHECK(f != nullptr);
+    if (f) {
+        std::fputs("tx.lock_wait_timeout_ms = 100\n", f);
+        ::fclose(f);
+    }
+    auto db = Db::open_with_options(base, Options{.config_path = conf});
+    CHECK(db.has_value());
+    return std::move(db).value();
+}
+
+// Opens a fresh Db with the given config file contents.
+Db open_fresh_with_config(const char* name, const char* contents) {
+    const std::string base = scratch_path(name);
+    cleanup(base);
+    const std::string conf = base + "-test.conf";
+    auto* f = ::fopen(conf.c_str(), "wb");
+    CHECK(f != nullptr);
+    if (f) {
+        std::fputs(contents, f);
+        ::fclose(f);
+    }
+    auto db = Db::open_with_options(base, Options{.config_path = conf});
+    CHECK(db.has_value());
+    return std::move(db).value();
+}
+
 void commit_kv(Db& db, const std::string& key, const std::string& val) {
     auto tx = db.begin();
     CHECK(tx.has_value());
@@ -153,56 +190,64 @@ void own_writes_visible_and_empty_value() {
     CHECK(db.shutdown().has_value());
 }
 
-void interleaved_conflicts() {
-    Db db = open_fresh("conflicts");
+void interleaved_visibility() {
+    Db db = open_fresh_short_lock_timeout("visibility");
     commit_kv(db, "shared", "base");
 
-    // A writer's X lock aborts a concurrent reader (no-wait).
+    // No dirty reads, and repeatable reads: a writer's
+    // uncommitted version is invisible to a reader, and the
+    // version committed after the reader began stays invisible
+    // — the reader reads its Begin snapshot throughout
+    // (design-mvcc/01 sections 5.1-5.2).
     {
         auto w = db.begin();
         auto r = db.begin();
         CHECK(w.has_value() && r.has_value());
         CHECK(w.value().put("shared", bytes_of("w")).has_value());
-        CHECK_ERR(r.value().get("shared"), Error::TxAborted);
-        // The aborted reader is finished.
-        CHECK_ERR(r.value().get("shared"), Error::TxNotActive);
+        CHECK(get_opt(r.value(), "shared") == "base");
         CHECK(w.value().commit().has_value());
+        CHECK(get_opt(r.value(), "shared") == "base");
+        CHECK(r.value().commit().has_value());
         CHECK(committed_get(db, "shared") == "w");
     }
-    // A reader's S lock aborts a concurrent writer.
+    // A reader never blocks or aborts a writer: reads take no
+    // locks (01 section 6).
     {
         auto r = db.begin();
         auto w = db.begin();
         CHECK(r.has_value() && w.has_value());
         CHECK(get_opt(r.value(), "shared") == "w");
-        CHECK_ERR(w.value().put("shared", bytes_of("x")),
-                  Error::TxAborted);
+        CHECK(w.value().put("shared", bytes_of("x")).has_value());
+        CHECK(w.value().commit().has_value());
         CHECK(r.value().commit().has_value());
     }
     // Two readers coexist.
     {
         auto r1 = db.begin();
         auto r2 = db.begin();
-        CHECK(get_opt(r1.value(), "shared") == "w");
-        CHECK(get_opt(r2.value(), "shared") == "w");
+        CHECK(get_opt(r1.value(), "shared") == "x");
+        CHECK(get_opt(r2.value(), "shared") == "x");
         CHECK(r1.value().commit().has_value());
         CHECK(r2.value().commit().has_value());
     }
-    // S -> X upgrade succeeds for the sole holder...
+    // Read-then-write in one transaction: the read took no
+    // lock, so nothing stands between the transaction and its
+    // write (the old S -> X upgrade question is gone).
     {
         auto tx = db.begin();
-        CHECK(get_opt(tx.value(), "shared") == "w");
+        CHECK(get_opt(tx.value(), "shared") == "x");
         CHECK(tx.value().put("shared", bytes_of("up")).has_value());
         CHECK(tx.value().commit().has_value());
     }
-    // ...but not with a second reader present.
+    // ...and the same with a second reader present: readers
+    // hold nothing, so the writer is not blocked by them.
     {
         auto r1 = db.begin();
         auto r2 = db.begin();
         CHECK(get_opt(r1.value(), "shared") == "up");
         CHECK(get_opt(r2.value(), "shared") == "up");
-        CHECK_ERR(r1.value().put("shared", bytes_of("no")),
-                  Error::TxAborted);
+        CHECK(r1.value().put("shared", bytes_of("rw")).has_value());
+        CHECK(r1.value().commit().has_value());
         CHECK(r2.value().commit().has_value());
     }
     // Disjoint keys never conflict.
@@ -214,11 +259,25 @@ void interleaved_conflicts() {
         CHECK(a.value().commit().has_value());
         CHECK(b.value().commit().has_value());
     }
+    // Two writers on one key DO conflict — strict 2PL is kept
+    // for writes (01 section 6). The second writer waits; with
+    // this Db's short configured timeout it aborts with
+    // TxAborted, and the first writer's value stands.
+    {
+        auto w1 = db.begin();
+        auto w2 = db.begin();
+        CHECK(w1.has_value() && w2.has_value());
+        CHECK(w1.value().put("shared", bytes_of("first")).has_value());
+        CHECK_ERR(w2.value().put("shared", bytes_of("second")),
+                  Error::TxAborted);
+        CHECK(w1.value().commit().has_value());
+        CHECK(committed_get(db, "shared") == "first");
+    }
     CHECK(db.shutdown().has_value());
 }
 
 void forced_abort_rolls_back_earlier_writes() {
-    Db db = open_fresh("forcedabort");
+    Db db = open_fresh_short_lock_timeout("forcedabort");
     commit_kv(db, "held", "by-other");
     // tx_other holds an X lock on "held" (uncommitted write).
     auto other = db.begin();
@@ -337,22 +396,32 @@ void validation_leaves_tx_active() {
     CHECK(tx.has_value());
     CHECK_ERR(tx.value().put("", bytes_of("v")),
               Error::InvalidArgument);
-    const std::string big_key(kMaxKeySize + 1, 'k');
-    CHECK_ERR(tx.value().put(big_key, bytes_of("v")),
-              Error::KeyTooLarge);
-    const std::vector<std::byte> big_val(kAbsoluteMaxValueSize + 1,
-                                         std::byte{'v'});
-    CHECK_ERR(tx.value().put("k", big_val), Error::ValueTooLarge);
-    // Malformed UTF-8 in a key (a lone continuation byte).
-    const std::string bad_utf8("\x80", 1);
-    CHECK_ERR(tx.value().put(bad_utf8, bytes_of("v")),
-              Error::InvalidArgument);
     CHECK_ERR(tx.value().get(""), Error::InvalidArgument);
-    CHECK_ERR(tx.value().delete_(big_key), Error::KeyTooLarge);
     // Still active after all of that.
     CHECK(tx.value().put("k", bytes_of("fine")).has_value());
     CHECK(tx.value().commit().has_value());
     CHECK(committed_get(db, "k") == "fine");
+    // What used to be format limits are ordinary data now
+    // (design-mvcc/06): a 1,025-byte key stores through a key
+    // chain, a value past the old absolute in-page maximum
+    // through a value chain, and a key that is not valid UTF-8
+    // is an ordinary byte string (06 section 9). Only the
+    // CONFIGURED limits reject, with KeyTooLarge /
+    // ValueTooLarge (the config-limit tests cover those).
+    const std::string big_key(1025, 'k');
+    commit_kv(db, big_key, "v");
+    CHECK(committed_get(db, big_key) == "v");
+    const std::vector<std::byte> big_val(kAbsoluteMaxValueSize + 1,
+                                         std::byte{'v'});
+    {
+        auto tx2 = db.begin();
+        CHECK(tx2.has_value());
+        CHECK(tx2.value().put("bigval", big_val).has_value());
+        CHECK(tx2.value().commit().has_value());
+    }
+    const std::string bad_utf8("\x80", 1);
+    commit_kv(db, bad_utf8, "v");
+    CHECK(committed_get(db, bad_utf8) == "v");
     CHECK(db.shutdown().has_value());
 }
 
@@ -382,25 +451,207 @@ void scan_range_semantics() {
     CHECK(with_own.has_value() && with_own.value().size() == 2);
     CHECK(tx.value().commit().has_value());
 
-    // Scan locks its returned keys: a concurrent writer aborts.
+    // Scans take no locks (01 section 6): a writer can write a
+    // key the reader just scanned, and the reader's repeat scan
+    // still returns its snapshot content.
     auto reader = db.begin();
     auto writer = db.begin();
     CHECK(reader.has_value() && writer.has_value());
     auto scanned = reader.value().scan_range("a1", "a2");
     CHECK(scanned.has_value() && scanned.value().size() == 1);
-    CHECK_ERR(writer.value().put("a1", bytes_of("blocked")),
-              Error::TxAborted);
+    CHECK(writer.value().put("a1", bytes_of("new")).has_value());
+    CHECK(writer.value().commit().has_value());
+    auto rescanned = reader.value().scan_range("a1", "a2");
+    CHECK(rescanned.has_value() && rescanned.value().size() == 1);
+    if (rescanned && rescanned.value().size() == 1) {
+        CHECK(string_of(rescanned.value()[0].value) == "v-a1");
+    }
     CHECK(reader.value().commit().has_value());
 
-    // A scan that reaches a key X-locked by another transaction
-    // aborts and discards the partial result.
+    // A scanner facing another transaction's uncommitted write
+    // sees the committed value, not the dirty one, and is not
+    // aborted.
     auto holder = db.begin();
     CHECK(holder.has_value());
     CHECK(holder.value().put("b1", bytes_of("held")).has_value());
     auto scanner = db.begin();
     CHECK(scanner.has_value());
-    CHECK_ERR(scanner.value().scan_range("", ""), Error::TxAborted);
+    auto seen = scanner.value().scan_range("b1", "b15");
+    CHECK(seen.has_value() && seen.value().size() == 1);
+    if (seen && seen.value().size() == 1) {
+        CHECK(string_of(seen.value()[0].value) == "v-b1");
+    }
+    CHECK(scanner.value().commit().has_value());
     CHECK(holder.value().rollback().has_value());
+    CHECK(db.shutdown().has_value());
+}
+
+// The configured size limits (design-mvcc/06 section 1.1): a
+// key above storage.max_key_bytes is Error::KeyTooLarge and a
+// value above storage.max_value_bytes is
+// Error::ValueTooLarge — the config check comes first, ahead
+// of the format's own limits — and the transaction stays
+// active.
+void config_size_limits() {
+    Db db = open_fresh_with_config(
+        "cfglimits",
+        "storage.max_key_bytes = 64\nstorage.max_value_bytes = 64\n");
+    auto tx = db.begin();
+    CHECK(tx.has_value());
+    const std::string key64(64, 'k');
+    const std::string key65(65, 'k');
+    const std::vector<std::byte> val64(64, std::byte{'v'});
+    const std::vector<std::byte> val65(65, std::byte{'v'});
+    CHECK_ERR(tx.value().put(key65, bytes_of("v")),
+              Error::KeyTooLarge);
+    CHECK_ERR(tx.value().put("k", val65), Error::ValueTooLarge);
+    CHECK_ERR(tx.value().delete_(key65), Error::KeyTooLarge);
+    // At the limit is fine, and the transaction is still active.
+    CHECK(tx.value().put(key64, val64).has_value());
+    CHECK(tx.value().commit().has_value());
+    CHECK(db.shutdown().has_value());
+}
+
+// The visibility matrix of design-mvcc/01 section 5: own
+// writes, deleted-after-snapshot reads, and snapshot scans
+// (a fixed version set — no phantoms).
+void visibility_matrix() {
+    Db db = open_fresh("matrix");
+    commit_kv(db, "victim", "alive");
+    commit_kv(db, "stable", "s0");
+
+    // A key deleted (and the delete committed) after the
+    // reader's snapshot still reads its snapshot value; a fresh
+    // transaction sees it gone.
+    {
+        auto reader = db.begin();
+        auto deleter = db.begin();
+        CHECK(reader.has_value() && deleter.has_value());
+        CHECK(deleter.value().delete_("victim").has_value());
+        CHECK(deleter.value().commit().has_value());
+        CHECK(get_opt(reader.value(), "victim") == "alive");
+        CHECK(reader.value().commit().has_value());
+        CHECK(committed_get(db, "victim") == std::nullopt);
+    }
+    // Own writes: put reads back, delete hides, put after own
+    // delete reads back the new value.
+    {
+        auto tx = db.begin();
+        CHECK(tx.has_value());
+        CHECK(tx.value().put("stable", bytes_of("mine")).has_value());
+        CHECK(get_opt(tx.value(), "stable") == "mine");
+        CHECK(tx.value().delete_("stable").has_value());
+        CHECK(get_opt(tx.value(), "stable") == std::nullopt);
+        CHECK(tx.value().put("stable", bytes_of("back")).has_value());
+        CHECK(get_opt(tx.value(), "stable") == "back");
+        CHECK(tx.value().commit().has_value());
+        CHECK(committed_get(db, "stable") == "back");
+    }
+    // Snapshot scan: a key inserted and committed after Begin
+    // does not appear (no phantom), a key deleted after Begin
+    // still appears, and two scans in one transaction agree.
+    {
+        commit_kv(db, "gone", "g0");
+        auto reader = db.begin();
+        CHECK(reader.has_value());
+        auto writer = db.begin();
+        CHECK(writer.has_value());
+        CHECK(writer.value().put("newkey", bytes_of("n")).has_value());
+        CHECK(writer.value().delete_("gone").has_value());
+        CHECK(writer.value().commit().has_value());
+        auto first = reader.value().scan_range("", "");
+        auto second = reader.value().scan_range("", "");
+        CHECK(first.has_value() && second.has_value());
+        if (first && second) {
+            CHECK(first.value().size() == second.value().size());
+            bool saw_new = false, saw_gone = false;
+            for (const auto& e : first.value()) {
+                if (e.key == "newkey") saw_new = true;
+                if (e.key == "gone") {
+                    saw_gone = true;
+                    CHECK(string_of(e.value) == "g0");
+                }
+            }
+            CHECK(!saw_new);
+            CHECK(saw_gone);
+        }
+        CHECK(reader.value().commit().has_value());
+    }
+    // Version chain growth, behaviourally: a reader pinned
+    // before a batch of committed overwrites keeps reading the
+    // original value; a fresh reader sees the newest.
+    {
+        auto reader = db.begin();
+        CHECK(reader.has_value());
+        for (int i = 1; i <= 5; ++i) {
+            commit_kv(db, "stable", "s" + std::to_string(i));
+            CHECK(get_opt(reader.value(), "stable") == "back");
+        }
+        CHECK(reader.value().commit().has_value());
+        CHECK(committed_get(db, "stable") == "s5");
+    }
+    CHECK(db.shutdown().has_value());
+}
+
+// Write skew (design-mvcc/01 section 2): snapshot isolation
+// permits it, and this test DEMONSTRATES it as documented
+// behaviour, not a bug. Two accounts hold 100 each; the
+// application invariant is a + b >= 0... enforced as: a
+// transaction may zero its account only if the total covers
+// it. Both transactions read the same snapshot (total 200),
+// each zeroes a DIFFERENT account, their write sets are
+// disjoint, so both commit — and the invariant is broken.
+void write_skew() {
+    Db db = open_fresh("skew");
+    commit_kv(db, "acct-a", "100");
+    commit_kv(db, "acct-b", "100");
+    auto t1 = db.begin();
+    auto t2 = db.begin();
+    CHECK(t1.has_value() && t2.has_value());
+    auto total = [](Tx& tx) {
+        auto a = get_opt(tx, "acct-a");
+        auto b = get_opt(tx, "acct-b");
+        CHECK(a.has_value() && b.has_value());
+        return std::stoi(a.value()) + std::stoi(b.value());
+    };
+    CHECK(total(t1.value()) == 200);
+    CHECK(total(t2.value()) == 200);
+    // Each checks the invariant against its snapshot and zeroes
+    // its own account.
+    CHECK(t1.value().put("acct-a", bytes_of("0")).has_value());
+    CHECK(t2.value().put("acct-b", bytes_of("0")).has_value());
+    // Both commits succeed: snapshot isolation does not prevent
+    // write skew (01 section 2 declares exactly this).
+    CHECK(t1.value().commit().has_value());
+    CHECK(t2.value().commit().has_value());
+    auto a = committed_get(db, "acct-a");
+    auto b = committed_get(db, "acct-b");
+    CHECK(a == "0" && b == "0");  // total 0: the invariant is broken
+    CHECK(db.shutdown().has_value());
+}
+
+// Abort consistency over formed version chains: after several
+// committed overwrites, an aborting transaction that overwrites
+// again, deletes another key, and re-creates a deleted key
+// leaves every key at its pre-transaction state.
+void abort_consistency() {
+    Db db = open_fresh("abortchains");
+    commit_kv(db, "k", "v0");
+    commit_kv(db, "k", "v1");
+    commit_kv(db, "k", "v2");
+    commit_kv(db, "other", "o0");
+    {
+        auto tx = db.begin();
+        CHECK(tx.has_value());
+        CHECK(tx.value().put("k", bytes_of("bad")).has_value());
+        CHECK(tx.value().delete_("other").has_value());
+        CHECK(tx.value().put("other", bytes_of("bad2")).has_value());
+        CHECK(tx.value().put("fresh", bytes_of("bad3")).has_value());
+        CHECK(tx.value().rollback().has_value());
+    }
+    CHECK(committed_get(db, "k") == "v2");
+    CHECK(committed_get(db, "other") == "o0");
+    CHECK(committed_get(db, "fresh") == std::nullopt);
     CHECK(db.shutdown().has_value());
 }
 
@@ -561,7 +812,11 @@ void many_keys_with_small_pool() {
 int main() {
     basic_commit_and_reopen();
     own_writes_visible_and_empty_value();
-    interleaved_conflicts();
+    interleaved_visibility();
+    visibility_matrix();
+    write_skew();
+    abort_consistency();
+    config_size_limits();
     forced_abort_rolls_back_earlier_writes();
     rollback_correctness();
     finished_tx_is_inert();

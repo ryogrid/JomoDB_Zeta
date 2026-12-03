@@ -62,8 +62,7 @@ Fixture make_fixture(const char* name, const std::vector<PageId>& pages) {
     DiskManager disk(std::move(db_file).value());
     for (const PageId id : pages) {
         PageImage image;
-        TreePage::init(image, PageType::kLeaf, 0,
-                       std::span<const std::byte>{});
+        TreePage::init(image, PageType::kLeaf, 0, KeyDescriptor{});
         TreePage page(image);
         page.set_page_lsn(id * 10);
         page.seal_checksum();

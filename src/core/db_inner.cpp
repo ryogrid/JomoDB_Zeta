@@ -9,6 +9,7 @@
 #include <fcntl.h>
 
 #include "recovery/recovery.hpp"
+#include "tx/spill_file.hpp"
 #include "wal/checkpoint.hpp"
 #include "wal/log_manager.hpp"
 
@@ -92,7 +93,7 @@ std::expected<MetaPage, ErrorState> write_fresh_database(
 
     PageImage root_image;
     TreePage::init(root_image, PageType::kLeaf, /*level=*/0,
-                   std::span<const std::byte>{});
+                   KeyDescriptor{});
     TreePage(root_image).seal_checksum();
     auto root_written =
         db_file.write_at(kFirstTreePageId * kPageSize, root_image);
@@ -130,6 +131,7 @@ DbInner::DbInner(DiskManager&& disk_manager, std::size_t frame_count,
       config_(loaded_config.config),
       config_source_(std::move(loaded_config.source)),
       text_log_(text_log_settings(loaded_config.config)),
+      memory_budget_(loaded_config.config.memory_transaction_limit_bytes),
       meta_(meta),
       meta_copy_(meta_copy),
       root_id_(meta.root_page_id),
@@ -142,6 +144,31 @@ DbInner::DbInner(DiskManager&& disk_manager, std::size_t frame_count,
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch())
             .count());
+
+    // Lock manager wiring (design-mvcc/02): the per-request wait
+    // budget from the configuration; the victim-selection work
+    // input (02 section 5.1, criterion 1) read from this
+    // instance's live-transaction registry — the transaction's
+    // own count of the Update WAL records it has appended,
+    // maintained at the append site in tx.cpp (the write set
+    // counts operations, not records, and would overstate it);
+    // and the text-log sink for deadlock and timeout events
+    // (00 section 5). All three are set before any transaction
+    // can begin, as the lock manager's setters require.
+    locks.set_lock_wait_timeout_ms(config_.tx_lock_wait_timeout_ms);
+    locks.set_update_count_fn([this](TxId id) -> std::uint64_t {
+        std::lock_guard<std::mutex> lock(registry_mutex_);
+        for (TxState* state : registry_) {
+            if (state->id == id) {
+                return state->update_record_count.load(
+                    std::memory_order_relaxed);
+            }
+        }
+        return 0;
+    });
+    locks.set_event_fn([this](std::string_view message) {
+        text_log_.warn("lock", message);
+    });
 }
 
 DbInner::~DbInner() {
@@ -268,6 +295,15 @@ std::expected<std::shared_ptr<DbInner>, ErrorState> DbInner::create(
     if (segment_size < 2 * kPageSize) {
         return std::unexpected(ErrorState{Error::InvalidArgument});
     }
+    // Spill leftovers of a previous, crashed open at this path
+    // are unlinked before anything is created (07 section 8):
+    // a fresh database starts its transaction IDs at 1, so a
+    // surviving spill file could otherwise collide with this
+    // open's first spilling transaction.
+    {
+        TextLog spill_log(text_log_settings(loaded.config));
+        cleanup_spill_files(path, &spill_log);
+    }
     auto db_file = File::open(path, O_RDWR | O_CREAT);
     if (!db_file) {
         return std::unexpected(db_file.error());
@@ -302,6 +338,10 @@ std::expected<std::shared_ptr<DbInner>, ErrorState> DbInner::create(
     if (!checkpoint) {
         return std::unexpected(checkpoint.error());
     }
+    // Page-kind bookkeeping (design-mvcc/05 section 2): a created
+    // database's root is its only page, a leaf.
+    inner->note_page_kind(inner->root_page_id(), PageKind::kTreeLeaf,
+                          PageState::kInTree);
     inner->log_open_line();
     return inner;
 }
@@ -321,6 +361,15 @@ std::expected<std::shared_ptr<DbInner>, ErrorState> DbInner::open_existing(
     (void)options;  // the effective settings all live in `loaded`
     if (loaded.config.frame_count == 0) {
         return std::unexpected(ErrorState{Error::InvalidArgument});
+    }
+    // Open-time spill cleanup (07 section 8): before recovery
+    // runs — recovery never reads spill files — every leftover
+    // spill file of a previous crashed open is unlinked, after
+    // its header check; a candidate that fails the check is
+    // left alone and noted in the text log.
+    {
+        TextLog spill_log(text_log_settings(loaded.config));
+        cleanup_spill_files(path, &spill_log);
     }
     auto db_file = File::open(path, O_RDWR);
     if (!db_file) {
@@ -701,6 +750,56 @@ std::size_t DbInner::active_tx_count() {
     return count;
 }
 
+std::uint64_t DbInner::begin_snapshot(TxId tx) {
+    std::lock_guard<std::mutex> lock(status_mutex_);
+    status_table_[tx] = StatusEntry{TxStatus::Kind::kActive, 0};
+    return commit_seq_;
+}
+
+std::uint64_t DbInner::publish_committed(TxId tx) {
+    std::lock_guard<std::mutex> lock(status_mutex_);
+    const std::uint64_t csn = ++commit_seq_;
+    status_table_[tx] = StatusEntry{TxStatus::Kind::kCommitted, csn};
+    return csn;
+}
+
+void DbInner::publish_aborted(TxId tx) {
+    std::lock_guard<std::mutex> lock(status_mutex_);
+    status_table_[tx] = StatusEntry{TxStatus::Kind::kAborted, 0};
+}
+
+void DbInner::retire_tx_status(TxId tx) {
+    std::lock_guard<std::mutex> lock(status_mutex_);
+    status_table_.erase(tx);
+}
+
+TxStatus DbInner::status_of(TxId tx) const {
+    std::lock_guard<std::mutex> lock(status_mutex_);
+    const auto it = status_table_.find(tx);
+    if (it == status_table_.end()) return TxStatus{};
+    return TxStatus{it->second.kind, it->second.commit_sequence};
+}
+
+std::uint64_t DbInner::commit_sequence() const {
+    std::lock_guard<std::mutex> lock(status_mutex_);
+    return commit_seq_;
+}
+
+std::uint64_t DbInner::oldest_active_snapshot() const {
+    std::optional<std::uint64_t> oldest;
+    {
+        std::lock_guard<std::mutex> lock(registry_mutex_);
+        for (const TxState* state : registry_) {
+            if (state->phase != TxState::Phase::kActive) continue;
+            if (!oldest || state->snapshot < *oldest) {
+                oldest = state->snapshot;
+            }
+        }
+    }
+    if (oldest) return *oldest;
+    return commit_sequence();
+}
+
 void DbInner::force_rollback_all() {
     std::vector<TxState*> snapshot;
     {
@@ -732,6 +831,44 @@ std::expected<PageId, ErrorState> DbInner::allocate_page() {
         return std::unexpected(written.error());
     }
     return id;
+}
+
+std::expected<PageId, ErrorState> DbInner::allocate_pages(
+    std::size_t count) {
+    if (closed_.load()) return std::unexpected(ErrorState{Error::DbClosed});
+    std::lock_guard<std::mutex> lock(allocator_mutex_);
+    if (closed_.load()) return std::unexpected(ErrorState{Error::DbClosed});
+    const PageId first = meta_.page_count;
+    meta_.page_count += count;
+    auto written = write_meta_locked();
+    if (!written) {
+        meta_.page_count = first;  // the allocation did not happen
+        return std::unexpected(written.error());
+    }
+    return first;
+}
+
+void DbInner::note_page_kind(PageId id, PageKind kind, PageState state) {
+    std::lock_guard<std::mutex> lock(page_kinds_mutex_);
+    page_kinds_[id] = PageKindEntry{kind, state};
+}
+
+void DbInner::mark_page_free(PageId id) {
+    std::lock_guard<std::mutex> lock(page_kinds_mutex_);
+    auto [it, inserted] = page_kinds_.try_emplace(id);
+    // An unrecorded page being freed is an overflow page (chain
+    // freeing is the only caller); the recorded kind of a known
+    // page is preserved either way. Freeing is idempotent
+    // (design-mvcc/06 section 5.3): a Free page stays Free.
+    if (inserted) it->second.kind = PageKind::kOverflow;
+    it->second.state = PageState::kFree;
+}
+
+std::optional<DbInner::PageKindEntry> DbInner::page_kind(PageId id) const {
+    std::lock_guard<std::mutex> lock(page_kinds_mutex_);
+    const auto it = page_kinds_.find(id);
+    if (it == page_kinds_.end()) return std::nullopt;
+    return it->second;
 }
 
 PageId DbInner::root_page_id() const {
@@ -776,6 +913,14 @@ std::expected<void, ErrorState> DbInner::close() {
     // begin while the roll-back below runs (the tree stays usable
     // for the undo until closed_ is set).
     closing_.store(true);
+    // Wake any transaction blocked in a lock wait before the
+    // roll-back (02 section 5.3 names Db::shutdown, but this
+    // internal close — the destructor's fallback — has the same
+    // hazard: the roll-back must not wait behind a lock request
+    // that may never be granted). The drain then waits until
+    // the woken waiters have actually left the lock manager.
+    locks.interrupt_all_waits();
+    locks.wait_for_waits_to_drain();
     // Force-roll-back first, while the tree and the WAL are still
     // usable (07 section 1); only then is the Db marked closed.
     force_rollback_all();
@@ -819,6 +964,17 @@ std::expected<void, ErrorState> DbInner::shutdown() {
     // after the verification in step 1c.
     closing_.store(true);
 
+    // Step 1a': wake every transaction blocked in a lock wait
+    // (02 section 5.3) before the abort pass: those waiters
+    // unwind through their own abort path with
+    // LockResult::kInterrupted — their blocked operations answer
+    // DbClosed — instead of sleeping out their wait budgets
+    // while the abort pass waits behind them. The drain then
+    // waits until the woken waiters have actually left the lock
+    // manager, so the abort pass finds none still inside it.
+    locks.interrupt_all_waits();
+    locks.wait_for_waits_to_drain();
+
     std::expected<void, ErrorState> first_error = {};
 
     // Step 1b: abort every still-active transaction, with the
@@ -855,6 +1011,17 @@ std::expected<void, ErrorState> DbInner::shutdown() {
     assert(remaining == 0);
     if (remaining != 0) {
         return std::unexpected(ErrorState{Error::Corrupt});
+    }
+    // Spill files (07 section 8): every live transaction has
+    // been rolled back above, and each rollback unlinks its own
+    // spill file — so a spill file still present now is a bug,
+    // not a state. Log it at ERROR and unlink defensively
+    // rather than failing the shutdown.
+    if (any_spill_file_present(path_)) {
+        text_log_.error(
+            "db", "spill file remained after the shutdown abort "
+                  "pass; unlinking defensively");
+        cleanup_spill_files(path_, &text_log_);
     }
     // The abort pass is done and verified: seal the tree layer
     // before the checkpoint, as close() does after its roll-back.

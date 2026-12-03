@@ -139,7 +139,10 @@ std::expected<void, ErrorState> BufferPool::write_back_frame(std::size_t frame) 
         auto flushed = wal_flush_hook_(lsn);
         if (!flushed) return flushed;
     }
-    TreePage(copy).seal_checksum();
+    // The seal dispatches on the page's format (tree or
+    // overflow, design-mvcc/06 section 2.1): the two layouts
+    // keep their checksums at different offsets.
+    seal_page_checksum(copy);
     auto written = disk_.write_page(page_id, copy);
     if (!written) return written;
     {
@@ -386,7 +389,7 @@ std::expected<PageGuard, ErrorState> BufferPool::get_frame(PageId page_id, Latch
             auto read = disk_.read_page(page_id, frames_[frame]->image);
             if (!read) {
                 loaded = read;
-            } else if (!TreePage::verify_checksum(frames_[frame]->image)) {
+            } else if (!verify_page_checksum(frames_[frame]->image)) {
                 loaded = std::unexpected(ErrorState{Error::Corrupt});
             }
         }

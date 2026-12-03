@@ -2,20 +2,32 @@
 // binary, scenarios selected by argv (default: all):
 //
 //   stress     N threads run random versioned transactions over a
-//              shared key space with no-wait retries. Serializability
-//              is checked via per-key version counters embedded in
-//              the values: every committed write to a key carries
-//              counter = (counter it read under its locks) + 1, so
-//              the committed counters of each key must be exactly
-//              {1..N} — a lost update duplicates a counter, a dirty
-//              read leaves a gap. The final content must equal the
-//              model derived from the committed history alone, and
-//              the tree invariant checker must pass afterwards.
-//   contention A long-lived writer holding a hot key makes other
-//              transactions touching it abort promptly (wall-clock
-//              bounded), while disjoint keys proceed; then a hot-key
-//              hammering phase asserts commits keep progressing in
-//              consecutive time windows (no livelock).
+//              shared key space with abort retries. Snapshot
+//              isolation (design-mvcc/01) is checked via per-key
+//              version counters embedded in the values: every
+//              committed write to a key carries counter = (counter
+//              it read from its snapshot) + 1. Two writers that read
+//              the same snapshot mint the same counter — that is
+//              write skew at the application level, permitted by
+//              the design — so counters are NOT expected to be
+//              exactly {1..N}; the witnesses are: every observed
+//              read names a (counter, writer) pair present in the
+//              key's committed history (no dirty reads), every
+//              committed write's read basis — the pair its counter
+//              was computed from — is itself in the key's
+//              committed history at an earlier put order (or is
+//              (0, 0), the absent key), and the final content
+//              equals the model derived from the committed
+//              history alone (each key's value is its last
+//              committed write in put order). The tree invariant
+//              checker must pass afterwards.
+//   contention A long-lived writer holding a hot key: readers
+//              read past it from their snapshots without waiting
+//              (wall-clock bounded), writers wait for its lock and
+//              proceed once it commits, and disjoint keys proceed
+//              throughout; then a hot-key hammering phase asserts
+//              commits keep progressing across consecutive
+//              batches (no livelock).
 //   storm      Buffer-pool fetch storm: frame_count = 8 against a
 //              working set of thousands of keys, many threads
 //              fetching/evicting concurrently; final content must
@@ -100,9 +112,9 @@ void cleanup(const std::string& base) {
 // a tombstone put in the same transaction: the tombstone carries
 // the key's counter forward, so the per-key counter sequence
 // survives deletion (a recreated key must not restart at 1 —
-// that would duplicate counters already in the committed
-// history). The model treats a tombstone as the key's physical
-// value; "logically absent" is the flag.
+// that would mint a (counter, writer) pair indistinguishable
+// from the deleted incarnation's). The model treats a tombstone
+// as the key's physical value; "logically absent" is the flag.
 // ------------------------------------------------------------------
 
 constexpr std::size_t kValueSize = 24;
@@ -154,6 +166,25 @@ struct WriteRec {
     std::uint64_t counter;
     bool deleted;
     std::uint64_t writer;
+    // Global order of the put that created this version,
+    // assigned by the engine from a shared atomic counter the
+    // moment the put succeeds. Same-key puts are serialised by
+    // the key lock, so among a key's committed writes the
+    // largest put_seq is the chain head — the value a fresh
+    // reader sees. (Seed writes recorded outside the engine
+    // keep the default 0: they precede every engine write.)
+    std::uint64_t put_seq = 0;
+    // Read basis: the (counter, writer) pair of the version
+    // this write's counter was computed from — the version the
+    // writer's snapshot showed it for the key, from the same
+    // read that supplied the counter (the writer mints
+    // counter = read_counter + 1). (0, 0) when the snapshot
+    // showed the key absent. The engine fills these in from
+    // its per-attempt read state; writes recorded outside the
+    // engine (seeds, the contention part-1 history) keep the
+    // (0, 0) default.
+    std::uint64_t read_counter = 0;
+    std::uint64_t read_writer = 0;
 };
 
 struct ReadRec {
@@ -177,52 +208,97 @@ struct History {
     }
 };
 
-// Verifies the serializability witnesses and derives the model:
-// per key, committed counters are exactly {1..N}; every read a
-// committed transaction made that returned a value observed a
-// (counter, writer) pair that is in the key's committed history
-// — not merely a counter below the committed maximum, so a read
-// of a value written by a transaction that never committed (or
+// Verifies the snapshot-isolation witnesses and derives the
+// model. Per key: every counter lies in
+// [1, number of committed writes to the key] — a counter is
+// (a counter the writer's snapshot showed it) + 1, and the
+// snapshot showed only committed writes. And every committed
+// write's read basis — the (counter, writer) pair of the
+// version its counter was computed from — appears in the
+// key's committed history at a smaller put_seq, or is (0, 0),
+// the read of an absent key: a write can only mint counter
+// c + 1 from a version that was genuinely committed before
+// the writer read it (no invented bases, and no bases taken
+// from data that never committed).
+//
+// (counter, writer) pairs are NOT required to be unique per
+// key, and deliberately so. Under design-mvcc/01 a Put acts
+// on the latest state of the key, not on the writer's
+// snapshot (section 2; the writer's-view table in section
+// 5.3): a writer whose lock wait spans another writer's
+// commit supersedes the new head with a value computed from
+// its older snapshot — interposition — because the design
+// has no first-writer-wins check (section 6; OD-5 rejected
+// first-updater-wins). The visible counter can therefore
+// move backwards, and a later read-modify-write by the same
+// writer can mint a (counter, writer) pair that already
+// appears in the key's history. Pair uniqueness would
+// witness a stronger property than the design provides; the
+// read-basis witness above is the sound per-write form.
+// Counters may also repeat across writers: two writers that
+// read the same snapshot both mint counter c + 1 (write
+// skew at the application level, permitted by
+// design-mvcc/01 section 2), so the old SS2PL exactness —
+// committed counters exactly {1..N} — does NOT hold here
+// and is not checked. Every read a committed
+// transaction made that returned a value observed a (counter,
+// writer) pair that is in the key's committed history — not
+// merely a counter below the committed maximum, so a read of a
+// value written by a transaction that never committed (or
 // aborted) fails even when its counter coincidentally exists in
-// the committed set under a different writer. A read that
-// observed absence (counter 0) has no pair to check: absence is
-// the initial state, a NotFound observation takes no lock that
-// would exclude a later first write, and the reader is always
-// serializable before that write; a wrong absence for a
-// physically present key is still caught whenever it has a
-// consequence, because a follow-up write in the same attempt
-// would mint a duplicate counter and break the {1..N} exactness
-// above. The model value of a key is its highest-counter
-// committed write's encoding (a tombstone if that write was a
-// delete).
+// the committed set under a different writer (no dirty reads).
+// A read that observed absence (counter 0) has no pair to
+// check: absence is the initial state, and under snapshot
+// isolation it is also the correct observation for any key
+// first committed after the reader's snapshot. The model value
+// of a key is its committed write with the largest put_seq —
+// the chain head (a tombstone if that write was a delete).
 std::map<std::string, std::optional<std::vector<std::byte>>>
 check_history_and_model(History& history, const char* where) {
     std::map<std::string, std::optional<std::vector<std::byte>>> model;
     for (auto& [key, ws] : history.writes) {
-        std::vector<std::uint64_t> counters;
-        counters.reserve(ws.size());
         const WriteRec* last = nullptr;
         for (const auto& w : ws) {
-            counters.push_back(w.counter);
-            if (!last || w.counter > last->counter) last = &w;
-        }
-        std::sort(counters.begin(), counters.end());
-        bool gapless = true;
-        for (std::size_t i = 0; i < counters.size(); ++i) {
-            if (counters[i] != i + 1) gapless = false;
-        }
-        if (!gapless) {
-            std::string detail;
-            for (std::uint64_t c : counters) {
-                detail += " " + std::to_string(c);
+            if (w.counter < 1 || w.counter > ws.size()) {
+                fail(std::string(where) + ": key " + key +
+                     " committed counter " +
+                     std::to_string(w.counter) + " outside [1, " +
+                     std::to_string(ws.size()) + "]");
             }
-            fail(std::string(where) + ": key " + key +
-                 " committed counters are not exactly {1..N}: " +
-                 detail);
+            if (!last || w.put_seq > last->put_seq) last = &w;
+            // Read-basis witness (see the header note for why
+            // this replaces pair uniqueness): the version this
+            // write's counter was computed from must itself be
+            // a committed write to the key, put earlier. A
+            // (0, 0) basis is the read of an absent key and
+            // needs no history entry.
+            if (w.read_counter == 0 && w.read_writer == 0) {
+                continue;
+            }
+            bool basis_present = false;
+            for (const auto& b : ws) {
+                if (b.put_seq < w.put_seq &&
+                    b.counter == w.read_counter &&
+                    b.writer == w.read_writer) {
+                    basis_present = true;
+                    break;
+                }
+            }
+            if (!basis_present) {
+                fail(std::string(where) + ": key " + key +
+                     " committed write (counter " +
+                     std::to_string(w.counter) + ", writer " +
+                     std::to_string(w.writer) +
+                     ") has read basis (counter " +
+                     std::to_string(w.read_counter) + ", writer " +
+                     std::to_string(w.read_writer) +
+                     ") that appears nowhere in the key's "
+                     "committed history at a smaller put_seq");
+            }
         }
-        // The physical value is the highest-counter write's
-        // encoding — a tombstone when that write was a delete (the
-        // key is then logically absent but physically present).
+        // The physical value is the last-put write's encoding —
+        // a tombstone when that write was a delete (the key is
+        // then logically absent but physically present).
         if (last) {
             model[key] =
                 encode_value(last->counter, last->writer, last->deleted);
@@ -337,7 +413,7 @@ void check_tree_after_reopen(
         fail(std::string(where) + ": invariant checker: " + checker.why);
     }
     Tree tree(*inner.value());
-    auto scanned = tree.scan_range("", "");
+    auto scanned = tree.scan_latest("", "");
     CHECK(scanned.has_value());
     if (scanned) {
         std::vector<std::pair<std::string, std::vector<std::byte>>> flat;
@@ -359,6 +435,10 @@ struct Engine {
     History& history;
     std::atomic<long> commits{0};
     std::atomic<long> aborts{0};
+    // The global put order behind WriteRec::put_seq (see its
+    // comment): fetch_add'ed the moment a version-creating put
+    // succeeds.
+    std::atomic<std::uint64_t> next_put_seq{1};
 
     // One transaction attempt. Returns true if it committed; false
     // if it aborted (TxAborted / BufferFull) and may be retried.
@@ -379,9 +459,12 @@ struct Engine {
         // Per-attempt local state, published to the history only
         // if the commit succeeds. read_counter is the counter of
         // the value last seen for the key (0 = never existed);
-        // read_live says whether that value is a live (non-
-        // tombstone) one.
+        // read_writer is the writer of that value (0 = absent);
+        // together they are the read basis a write to the key
+        // mints its counter from. read_live says whether that
+        // value is a live (non-tombstone) one.
         std::map<std::string, std::uint64_t> read_counter;
+        std::map<std::string, std::uint64_t> read_writer;
         std::map<std::string, bool> read_live;
         std::map<std::string, WriteRec> pending;
         std::vector<ReadRec> my_reads;
@@ -390,6 +473,7 @@ struct Engine {
             // Returns nullopt on abort-worthy error.
             if (pending.count(key)) {
                 read_counter[key] = pending[key].counter;
+                read_writer[key] = writer;
                 read_live[key] = !pending[key].deleted;
                 my_reads.push_back(
                     ReadRec{key, read_counter[key], writer});
@@ -399,6 +483,7 @@ struct Engine {
             if (!got) {
                 if (got.error().error == Error::NotFound) {
                     read_counter[key] = 0;
+                    read_writer[key] = 0;
                     read_live[key] = false;
                     my_reads.push_back(ReadRec{key, 0, 0});
                     return true;
@@ -416,6 +501,7 @@ struct Engine {
                 return std::nullopt;
             }
             read_counter[key] = decoded->counter;
+            read_writer[key] = decoded->writer;
             read_live[key] = !decoded->deleted;
             my_reads.push_back(
                 ReadRec{key, decoded->counter, decoded->writer});
@@ -506,6 +592,13 @@ struct Engine {
                         del.error().error == Error::BufferFull) {
                         return false;
                     }
+                    if (del.error().error == Error::NotFound) {
+                        // The latest state's head is already
+                        // deleted (a concurrent delete committed
+                        // first): the delete's goal is met; skip
+                        // the op without recording a write.
+                        continue;
+                    }
                     fail(std::string("delete_ error: ") +
                          to_string(del.error().error));
                     return false;
@@ -522,7 +615,10 @@ struct Engine {
                          to_string(tomb.error().error));
                     return false;
                 }
-                pending[key] = WriteRec{next, true, writer};
+                pending[key] = WriteRec{next, true, writer,
+                                        next_put_seq.fetch_add(1),
+                                        read_counter[key],
+                                        read_writer[key]};
             } else if (roll < scan_pct + del_pct + put_pct) {
                 if (pending.count(key)) continue;  // one write per key
                 if (!read_counter.count(key)) {
@@ -540,7 +636,10 @@ struct Engine {
                          to_string(put.error().error));
                     return false;
                 }
-                pending[key] = WriteRec{next, false, writer};
+                pending[key] = WriteRec{next, false, writer,
+                                        next_put_seq.fetch_add(1),
+                                        read_counter[key],
+                                        read_writer[key]};
             } else {
                 auto r = read_key(key);
                 if (!r) return false;
@@ -564,17 +663,18 @@ struct Engine {
     }
 
     // Runs `txs` transactions with retries; an attempt that aborts
-    // is retried as a whole (the SS2PL-NoWait client contract).
+    // (a deadlock victim or a lock-wait timeout under the waiting
+    // lock manager of design-mvcc/02) is retried as a whole.
     // `max_tries` bounds the retries per transaction (a transaction
     // that exceeds it is reported starved); 0 means unbounded. The
     // stress and storm workloads keep the bound — with their wide
     // key spaces, starvation would signal a liveness bug. The
     // contention hammer passes 0: on a handful of hot keys every
-    // attempt is a read-then-write whose S->X upgrade fails
-    // whenever another reader holds the key, so an unlucky thread
-    // can legitimately lose thousands of consecutive races while
-    // the system as a whole progresses — and system progress,
-    // counted per window, is exactly what the hammer asserts.
+    // attempt queues on the same key locks, so an unlucky thread
+    // can legitimately lose many consecutive races (victim
+    // selection, timeouts) while the system as a whole progresses
+    // — and system progress, counted per window, is exactly what
+    // the hammer asserts.
     void run_txs(std::mt19937_64& rng, std::uint64_t writer, int txs,
                  const std::function<std::string()>& pick_key, int max_ops,
                  int scan_pct, int del_pct, int put_pct,
@@ -698,16 +798,23 @@ void scenario_contention() {
     Db db = open_fresh(path, kDefaultFrameCount);
     History history;  // covers both parts; checked at the end
 
-    // Part 1: a long-lived writer holds the hot key; transactions
-    // touching it must abort promptly (no-wait), transactions on
-    // disjoint keys must proceed.
+    // Part 1: a long-lived writer holds the hot key. Under the
+    // MVCC read path (design-mvcc/01 section 6) readers never
+    // wait for it — they read their snapshot, in which the
+    // holder's uncommitted version does not exist — while
+    // writers wait on its key lock (strict 2PL, design-mvcc/02)
+    // and proceed in turn once it commits. Disjoint keys
+    // proceed throughout.
     auto holder_begin = db.begin();
     CHECK(holder_begin.has_value());
     Tx holder = std::move(holder_begin).value();
     CHECK(holder.put("hot", encode_value(1, 999)).has_value());
 
-    std::atomic<long> max_abort_us{0};
-    std::atomic<int> prompt_aborts{0};
+    std::atomic<long> max_read_us{0};
+    std::atomic<int> prompt_reads{0};
+    std::atomic<int> ready{0};
+    std::atomic<int> turn{0};
+    std::atomic<int> hot_done{0};
     {
         std::vector<std::thread> workers;
         for (int t = 0; t < 4; ++t) {
@@ -722,29 +829,29 @@ void scenario_contention() {
                         return;
                     }
                     Tx tx = std::move(begun).value();
-                    Error err;
-                    if (i % 2 == 0) {
-                        auto got = tx.get("hot");
-                        err = got ? Error::Io : got.error().error;
-                    } else {
-                        auto put = tx.put("hot", encode_value(1, 1));
-                        err = put ? Error::Io : put.error().error;
-                    }
-                    const auto t1 = std::chrono::steady_clock::now();
-                    if (err != Error::TxAborted) {
-                        fail("contention: hot-key access did not "
-                             "abort with TxAborted");
+                    // The holder's version is uncommitted: the
+                    // snapshot read answers NotFound, promptly —
+                    // it takes no lock and never waits.
+                    auto got = tx.get("hot");
+                    if (got || got.error().error != Error::NotFound) {
+                        fail("contention: hot-key read did not "
+                             "answer NotFound from its snapshot");
                         return;
                     }
+                    const auto t1 = std::chrono::steady_clock::now();
                     const long us =
                         std::chrono::duration_cast<
                             std::chrono::microseconds>(t1 - t0)
                             .count();
-                    long prev = max_abort_us.load();
+                    long prev = max_read_us.load();
                     while (prev < us &&
-                           !max_abort_us.compare_exchange_weak(prev, us)) {
+                           !max_read_us.compare_exchange_weak(prev, us)) {
                     }
-                    prompt_aborts.fetch_add(1);
+                    prompt_reads.fetch_add(1);
+                    if (!tx.commit()) {
+                        fail("contention: reader commit failed");
+                        return;
+                    }
                     // Disjoint key: proceeds immediately.
                     auto begun2 = db.begin();
                     if (!begun2) {
@@ -762,22 +869,60 @@ void scenario_contention() {
                         return;
                     }
                 }
+                // The hot write, in turn order so the committed
+                // history's put order is deterministic: it waits
+                // on the holder's lock (and then on each earlier
+                // worker's) before it can proceed.
+                ready.fetch_add(1);
+                while (turn.load() != t) std::this_thread::yield();
+                auto begun3 = db.begin();
+                if (!begun3) {
+                    fail("contention: begin (hot write) failed");
+                    return;
+                }
+                Tx tx3 = std::move(begun3).value();
+                if (!tx3.put("hot",
+                             encode_value(1,
+                                          static_cast<std::uint64_t>(
+                                              t + 1)))) {
+                    fail("contention: hot-key put failed");
+                    return;
+                }
+                if (!tx3.commit()) {
+                    fail("contention: hot-key commit failed");
+                    return;
+                }
+                history.record_commit(
+                    {{"hot",
+                      WriteRec{1, false,
+                               static_cast<std::uint64_t>(t + 1),
+                               static_cast<std::uint64_t>(t + 2)}}},
+                    {});
+                hot_done.fetch_add(1);
+                turn.fetch_add(1);
             });
         }
+        // All four writers have queued (in turn order, worker 0
+        // at the head of the lock's wait queue): none can
+        // complete while the holder holds the lock.
+        while (ready.load() != 4) std::this_thread::yield();
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        CHECK(hot_done.load() == 0);
+        CHECK(holder.commit().has_value());
+        history.record_commit({{"hot", WriteRec{1, false, 999, 1}}},
+                              {});
         for (auto& th : workers) th.join();
     }
-    std::printf("contention: %d prompt aborts, max abort latency %ld us\n",
-                prompt_aborts.load(), max_abort_us.load());
-    CHECK(prompt_aborts.load() == 4 * 25);
-    // The bound: a no-wait abort is a hash-map probe under one
-    // stripe mutex. 100 ms is generous for this VM yet far below
-    // any wait-with-timeout design (and below the holder's
-    // remaining lifetime here, which is unbounded until main
-    // commits it) — passing it proves nobody blocked on the lock.
-    CHECK(max_abort_us.load() < 100'000);
-
-    CHECK(holder.commit().has_value());
-    history.record_commit({{"hot", WriteRec{1, false, 999}}}, {});
+    std::printf("contention: %d prompt snapshot reads, max read "
+                "latency %ld us\n",
+                prompt_reads.load(), max_read_us.load());
+    CHECK(prompt_reads.load() == 4 * 25);
+    // The bound: a snapshot read is a latch-held chain walk plus
+    // a status-table probe — no lock wait. 100 ms is generous
+    // for this VM yet far below the 5 s lock-wait timeout, so
+    // passing it proves the reads did not queue on the lock.
+    CHECK(max_read_us.load() < 100'000);
+    CHECK(hot_done.load() == 4);
     {
         auto begun = db.begin();
         CHECK(begun.has_value());
@@ -786,20 +931,32 @@ void scenario_contention() {
         CHECK(got.has_value());
         if (got) {
             auto d = decode_value(got.value());
-            CHECK(d && d->counter == 1 && d->writer == 999);
+            // The last writer in turn order owns the chain head.
+            CHECK(d && d->counter == 1 && d->writer == 4);
         }
         CHECK(tx.commit().has_value());
     }
 
-    // Part 2: hammering a few hot keys — commits must keep
-    // progressing in consecutive windows (no livelock).
+    // Part 2: hammering a set of hot keys — commits must keep
+    // progressing across consecutive batches (no livelock).
+    // The batches are bounded in count rather than wall-clock:
+    // under MVCC every committed put adds a version to its
+    // key's chain (design-mvcc/01 section 3.1), and until
+    // Phase 3's vacuum reclaims old versions, a chain that
+    // outgrows one page rejects further versions — an
+    // unbounded time-windowed hammer would run into that
+    // format limit by design, not by livelock. Sixteen keys
+    // and two batches of ten transactions per thread keep
+    // every chain near ten versions. Livelock shows up as a
+    // starved transaction (run_txs bounds its retries and
+    // fails) or as a batch with no commits.
     {
         auto begun = db.begin();
         CHECK(begun.has_value());
         Tx seed = std::move(begun).value();
         std::vector<std::pair<std::string, WriteRec>> ws;
-        for (int k = 0; k < 4; ++k) {
-            const std::string key = numbered_key("hot-", k, 1);
+        for (int k = 0; k < 16; ++k) {
+            const std::string key = numbered_key("hot-", k, 2);
             CHECK(seed.put(key, encode_value(1, 0)).has_value());
             ws.emplace_back(key, WriteRec{1, false, 0});
         }
@@ -807,48 +964,31 @@ void scenario_contention() {
         history.record_commit(std::move(ws), {});
     }
     Engine engine{db, history};
-    std::atomic<bool> stop{false};
-    std::atomic<long> window_commits[2];
-    window_commits[0].store(0);
-    window_commits[1].store(0);
-    std::atomic<int> current_window{0};
-    {
+    for (int batch = 0; batch < 2; ++batch) {
+        const long commits_before = engine.commits.load();
         std::vector<std::thread> threads;
         for (int t = 0; t < 8; ++t) {
             threads.emplace_back([&, t] {
-                std::mt19937_64 rng(0xbeef + t * 131);
+                std::mt19937_64 rng(0xbeef + t * 131 + batch * 17);
                 auto pick_key = [&] {
                     return numbered_key(
-                        "hot-", static_cast<long>(rng() % 4), 1);
+                        "hot-", static_cast<long>(rng() % 16), 2);
                 };
                 auto no_scan = [] { return std::string(); };
-                while (!stop.load()) {
-                    const long before = engine.commits.load();
-                    engine.run_txs(rng, static_cast<std::uint64_t>(t + 1),
-                                   /*txs=*/1, pick_key, /*max_ops=*/1,
-                                   /*scan_pct=*/0, /*del_pct=*/0,
-                                   /*put_pct=*/100, no_scan, 0,
-                                   /*max_tries=*/0);
-                    const long delta = engine.commits.load() - before;
-                    if (delta > 0) {
-                        window_commits[current_window.load()].fetch_add(
-                            delta);
-                    }
-                }
+                engine.run_txs(rng, static_cast<std::uint64_t>(t + 1),
+                               /*txs=*/10, pick_key, /*max_ops=*/1,
+                               /*scan_pct=*/0, /*del_pct=*/0,
+                               /*put_pct=*/100, no_scan, 0,
+                               /*max_tries=*/500);
             });
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(1200));
-        current_window.store(1);
-        std::this_thread::sleep_for(std::chrono::milliseconds(1200));
-        stop.store(true);
         for (auto& th : threads) th.join();
+        std::printf("contention hammer batch %d: %ld commits, "
+                    "%ld aborted attempts\n",
+                    batch, engine.commits.load() - commits_before,
+                    engine.aborts.load());
+        CHECK(engine.commits.load() > commits_before);
     }
-    std::printf("contention hammer: window commits %ld / %ld, "
-                "aborted attempts %ld\n",
-                window_commits[0].load(), window_commits[1].load(),
-                engine.aborts.load());
-    CHECK(window_commits[0].load() > 0);
-    CHECK(window_commits[1].load() > 0);
     check_live_scan(db, history, "contention");
     CHECK(db.shutdown().has_value());
     cleanup(path);

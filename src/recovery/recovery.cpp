@@ -6,9 +6,13 @@
 // Two interpretation notes, where the design leaves the concrete
 // mechanism to the implementation:
 //
-//   * Undo is LOGICAL (key-level), not record inversion, and it
-//     does not walk 04 section 6.3's version chains (Phase 2
-//     machinery that does not exist yet). Inverting individual
+//   * Undo is LOGICAL (key-level), not record inversion, and
+//     since the version-store round it is expressed in
+//     creator/deleter terms (design-mvcc/01 sections 5.3 and
+//     8): a loser's cell-level effect is "it created this
+//     version", "it marked this version deleted", or "it
+//     overwrote its own version's value", and undo applies the
+//     matching inverse through the tree. Inverting individual
 //     records in place, ARIES-textbook style, is not sound for
 //     this log: B-tree leaf inserts shift bytes, so a winner's
 //     spans — recorded against a page state that still contained
@@ -23,29 +27,29 @@
 //     last one reflected), so the pre-redo disk image and every
 //     PageImage record are true historical states of the page —
 //     anchors. Replaying a loser page's records from its oldest
-//     anchor, parsing the leaf cells before and after each loser
-//     Update, yields exactly the (key, before-image) pairs the
-//     runtime rollback keeps in its write set. Undo then applies
-//     those pairs through the tree in the chain walk's order,
-//     and the CLRs it appends are the real diffs of those tree
-//     operations — the same form the runtime rollback writes
-//     (core/tx.cpp), so redo and any later undo treat them
-//     uniformly. Structural records (splits, separators) are
-//     never logically undone: they are nested top actions (03
-//     section 2.6) and stay, exactly as a runtime rollback
-//     leaves them. One residual remains, in a narrow bound:
-//     the reconstruction's record lists reach back to the
-//     oldest loser's first record, and a usable disk image
-//     anchors any page it covers — so the only uncompensated
-//     case is a page with NO usable disk image (torn) whose
-//     epoch-opening PageImage is itself no longer in the
-//     retained log (truncated away, the epoch having been
-//     opened by another transaction before the loser's first
-//     record): a loser record older than the earliest
-//     surviving anchor on such a page has its key effect
-//     already baked into the anchor and is chain-walked
-//     without compensation. The Phase 2 version chains retire
-//     this residual.
+//     anchor, parsing the leaf version chains before and after
+//     each loser Update, yields exactly the version-level
+//     inverses the runtime rollback keeps in its write set. Undo
+//     then applies those inverses through the tree in the chain
+//     walk's order, and the CLRs it appends are the real diffs
+//     of those tree operations — the same form the runtime
+//     rollback writes (core/tx.cpp), so redo and any later undo
+//     treat them uniformly. Structural records (splits,
+//     separators) are never logically undone: they are nested
+//     top actions (03 section 2.6) and stay, exactly as a
+//     runtime rollback leaves them. One case the per-record
+//     reconstruction cannot see: a loser's version born
+//     directly into a split sibling page — the sibling's birth
+//     is a PageImage, not an Update of the loser, so no record
+//     diff names the cell; likewise a loser record older than
+//     the earliest surviving anchor on a torn page has its key
+//     effect already baked into the anchor. A backstop sweep
+//     after the chain walk retires both: it walks every chain
+//     in the tree and removes any surviving cell that names a
+//     loser as creator or deleter. (The sweep cannot restore an
+//     overwritten value — it knows no before-image — but an
+//     overwrite is always an Update on the page holding the
+//     cell, so the reconstruction covers it.)
 //
 //   * Span application is a splice: a record's spans replace,
 //     in ascending offset order, each span's before-range in the
@@ -59,6 +63,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <queue>
@@ -326,30 +331,174 @@ std::expected<Lsn, ErrorState> append_undo_record(DbInner& inner, TxId tx,
 // Undo machinery: reconstructed write sets + the CLR sink
 // ------------------------------------------------------------------
 
-// One key-level change of one loser record, reconstructed by
-// the anchor replay: `before` is the value the key held just
-// before the record (nullopt = the key was absent), which is
-// exactly what undo must restore.
-struct KeyChange {
-    std::string key;
-    std::optional<std::vector<std::byte>> before;
+// One version cell of a leaf image, as the reconstruction sees
+// it: the fields undo reasons about (design-mvcc/01 section 8).
+// The value is the cell's REPRESENTATION (design-mvcc/06
+// section 3.1: stored bytes plus chain head): undo restores
+// representations, and two representations of the same bytes
+// are different states (an in-place overwrite that moved a
+// value into or out of a chain must be undone as such).
+struct CellSnap {
+    TxId creator = 0;
+    TxId deleter = 0;
+    ValueData value;
+
+    bool operator==(const CellSnap&) const = default;
 };
 
-// The leaf cells of a page image as a key -> value map. Only
-// called on images the replay has established as leaves.
-std::map<std::string, std::vector<std::byte>> leaf_cells_of(
-    const PageImage& image) {
-    std::map<std::string, std::vector<std::byte>> cells;
+// One key-level change of one loser record, reconstructed by
+// the anchor replay, in creator/deleter terms: the version-
+// level inverse undo must apply for it (the same three forms
+// the runtime write set records, core/tx_state.hpp).
+struct KeyChange {
+    enum class Kind { kRemoveVersion, kClearDeleter, kRestoreValue };
+    Kind kind;
+    std::string key;
+    TxId tx = 0;        // the loser the cell names
+    ValueData value;    // kRestoreValue: restore this representation
+};
+
+// The version chains of a leaf page image: full key -> its
+// cells in slot order (newest first, design-mvcc/01 section
+// 3.1). Cells are grouped by key identity — the descriptor
+// triple (total length, chain head, stored prefix), since two
+// distinct long keys can share a stored prefix — and each
+// group's key is materialised through its chain (sound here:
+// the replay runs after redo, and chains are write-once, so a
+// chain a cell names is fully published). Only called on
+// images the replay has established as leaves.
+std::expected<std::map<std::string, std::vector<CellSnap>>, ErrorState>
+leaf_chains_of(DbInner& inner, const PageImage& image) {
+    std::map<std::string, std::vector<CellSnap>> chains;
     PageImage copy = image;  // TreePage views a mutable span
     const TreePage page(copy);
-    for (std::size_t slot = 0; slot < page.cell_count(); ++slot) {
-        const auto cell = page.leaf_cell(slot);
-        std::string key(reinterpret_cast<const char*>(cell.key.data()),
-                        cell.key.size());
-        cells[std::move(key)] = std::vector<std::byte>(cell.value.begin(),
-                                                       cell.value.end());
+    OverflowChains chains_io(inner);
+    std::size_t slot = 0;
+    while (slot < page.cell_count()) {
+        const auto first = page.leaf_cell(slot);
+        const KeyDescriptor group{first.key, first.key_length,
+                                  first.key_chain_head};
+        auto full = chains_io.materialise(group);
+        if (!full) return std::unexpected(full.error());
+        std::string key(reinterpret_cast<const char*>(full.value().data()),
+                        full.value().size());
+        std::vector<CellSnap>& cells = chains[std::move(key)];
+        while (slot < page.cell_count()) {
+            const auto cell = page.leaf_cell(slot);
+            if (cell.key_length != group.total_length ||
+                cell.key_chain_head != group.chain_head ||
+                !std::equal(cell.key.begin(), cell.key.end(),
+                            group.stored.begin(), group.stored.end())) {
+                break;
+            }
+            cells.push_back(CellSnap{
+                cell.creator, cell.deleter,
+                ValueData{std::vector<std::byte>(cell.value.begin(),
+                                                 cell.value.end()),
+                          cell.value_length, cell.value_chain_head}});
+            ++slot;
+        }
     }
-    return cells;
+    return chains;
+}
+
+// The changes one loser Update made to one key's chain, from
+// the chain before (A) and after (B) the record. A runtime
+// operation under the key lock performs exactly one of: insert
+// a new head version, overwrite its own head version's value
+// in place, or set the head's deleter — and the fast paths
+// below recognise those shapes. Cells that merely moved
+// between pages (a split in the same operation writes its own
+// records) are not changes: a key only in A moved out, a key
+// only in B moved in. Anything more exotic falls back to
+// matching cells one-to-one and attributing what is left.
+std::vector<KeyChange> diff_chains(const std::string& key, TxId loser,
+                                   const std::vector<CellSnap>& a,
+                                   const std::vector<CellSnap>& b) {
+    std::vector<KeyChange> out;
+    if (a == b) return out;
+
+    // Fast path 1: a new head version appeared (insert, or an
+    // update of another transaction's head). The tail is
+    // untouched and the new head names the loser.
+    if (b.size() == a.size() + 1 && b.front().creator == loser &&
+        std::equal(b.begin() + 1, b.end(), a.begin(), a.end())) {
+        out.push_back(KeyChange{KeyChange::Kind::kRemoveVersion, key,
+                                loser, {}});
+        return out;
+    }
+    // Fast path 2: one cell changed in place — a deleter mark
+    // set by the loser, or the loser's own version's value
+    // overwritten by the loser.
+    if (a.size() == b.size()) {
+        std::size_t diffs = 0;
+        std::size_t at = 0;
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            if (a[i] != b[i]) {
+                ++diffs;
+                at = i;
+            }
+        }
+        if (diffs == 1) {
+            const CellSnap& before = a[at];
+            const CellSnap& after = b[at];
+            if (before.creator == after.creator &&
+                before.value == after.value && before.deleter == 0 &&
+                after.deleter == loser) {
+                out.push_back(KeyChange{KeyChange::Kind::kClearDeleter,
+                                        key, loser, {}});
+                return out;
+            }
+            if (before.creator == loser &&
+                before.creator == after.creator &&
+                before.deleter == after.deleter) {
+                out.push_back(KeyChange{KeyChange::Kind::kRestoreValue,
+                                        key, loser, before.value});
+                return out;
+            }
+        }
+    }
+    // Fallback: match cells one-to-one by identity; attribute
+    // what the record left behind.
+    std::vector<bool> a_used(a.size(), false), b_used(b.size(), false);
+    for (std::size_t i = 0; i < b.size(); ++i) {
+        for (std::size_t j = 0; j < a.size(); ++j) {
+            if (!a_used[j] && a[j] == b[i]) {
+                a_used[j] = true;
+                b_used[i] = true;
+                break;
+            }
+        }
+    }
+    for (std::size_t i = 0; i < b.size(); ++i) {
+        if (b_used[i]) continue;
+        if (b[i].creator == loser) {
+            // A version the loser created — unless it is the
+            // loser's own earlier version with a new value (an
+            // in-place overwrite the pairing could not match
+            // because the value differs), which restores.
+            bool restored = false;
+            for (std::size_t j = 0; j < a.size(); ++j) {
+                if (!a_used[j] && a[j].creator == b[i].creator &&
+                    a[j].deleter == b[i].deleter) {
+                    out.push_back(KeyChange{
+                        KeyChange::Kind::kRestoreValue, key, loser,
+                        a[j].value});
+                    a_used[j] = true;
+                    restored = true;
+                    break;
+                }
+            }
+            if (!restored) {
+                out.push_back(KeyChange{KeyChange::Kind::kRemoveVersion,
+                                        key, loser, {}});
+            }
+        } else if (b[i].deleter == loser) {
+            out.push_back(KeyChange{KeyChange::Kind::kClearDeleter, key,
+                                    loser, {}});
+        }
+    }
+    return out;
 }
 
 // The PageChangeSink recovery undo hands to the tree: the CLR
@@ -392,6 +541,20 @@ class RecoveryUndoSink final : public PageChangeSink {
         if (!appended) return fail_like<void>(appended);
         inner_.pool.note_page_record(guard.page_id(), appended.value());
         guard.mark_dirty();
+        // Page-kind bookkeeping, as in the runtime sink
+        // (design-mvcc/05 section 2).
+        auto kind = DbInner::PageKind::kOverflow;
+        auto state = DbInner::PageState::kInUse;
+        if (!bytes.empty() &&
+            bytes[0] == static_cast<std::byte>(PageType::kLeaf)) {
+            kind = DbInner::PageKind::kTreeLeaf;
+            state = DbInner::PageState::kInTree;
+        } else if (!bytes.empty() &&
+                   bytes[0] == static_cast<std::byte>(PageType::kInternal)) {
+            kind = DbInner::PageKind::kTreeInternal;
+            state = DbInner::PageState::kInTree;
+        }
+        inner_.note_page_kind(guard.page_id(), kind, state);
         return {};
     }
 
@@ -654,6 +817,103 @@ find_last_end_checkpoint(const LogReader& reader) {
 }
 
 // ------------------------------------------------------------------
+// Loser overflow-chain reclamation (design-mvcc/06 section 5.4,
+// design-mvcc/03 section 2.7)
+// ------------------------------------------------------------------
+
+// Collects every chain head the recovered tree still
+// references, walking from the root over child pointers and
+// right links: leaf cells contribute their key and value chain
+// heads, internal cells their separator chain heads, and every
+// page its high-key chain head. Returns false when any page
+// cannot be read — the caller then frees nothing (a leaked
+// chain is reclaimed by Phase 3's FSM rebuild; a wrongly freed
+// one would be corruption).
+bool collect_referenced_chain_heads(DbInner& inner,
+                                    std::set<PageId>& heads) {
+    std::set<PageId> visited;
+    std::vector<PageId> pending{inner.root_page_id()};
+    while (!pending.empty()) {
+        const PageId id = pending.back();
+        pending.pop_back();
+        if (!visited.insert(id).second) continue;
+        auto guard = inner.pool.fetch(id, LatchMode::kRead);
+        if (!guard) return false;
+        PageImage copy;
+        const auto bytes = guard.value().bytes();
+        std::copy(bytes.begin(), bytes.end(), copy.begin());
+        if (OverflowPage::is_overflow_image(copy)) continue;
+        const TreePage page(copy);
+        if (page.high_key_chain_head() != 0) {
+            heads.insert(page.high_key_chain_head());
+        }
+        if (page.right_link() != kNoPage) {
+            pending.push_back(page.right_link());
+        }
+        if (page.type() == PageType::kLeaf) {
+            for (std::size_t slot = 0; slot < page.cell_count(); ++slot) {
+                const auto cell = page.leaf_cell(slot);
+                if (cell.key_chain_head != 0) {
+                    heads.insert(cell.key_chain_head);
+                }
+                if (cell.value_chain_head != 0) {
+                    heads.insert(cell.value_chain_head);
+                }
+            }
+        } else if (page.type() == PageType::kInternal) {
+            for (std::size_t slot = 0; slot < page.cell_count(); ++slot) {
+                const auto cell = page.internal_cell(slot);
+                if (cell.key_chain_head != 0) {
+                    heads.insert(cell.key_chain_head);
+                }
+                if (cell.child != 0) pending.push_back(cell.child);
+            }
+        }
+    }
+    return true;
+}
+
+// Frees the chains the losers published (their PageImage
+// records are the candidate set) that the post-undo tree no
+// longer references. The rule is deliberately reference-based,
+// not record-based: a chain a loser created can survive its
+// undo legitimately — a conversion chain whose converted cell
+// belongs to a winner, a separator chain a split posted, the
+// before-representation chain an undo restored — and each of
+// those is exactly a chain some surviving cell or header still
+// names. Everything else a loser published (its removed
+// versions' value chains, its dead keys' key chains, chains it
+// wrote but never installed because the crash interrupted the
+// operation) is unreferenced once undo completes and is freed
+// here, per loser, grouped into chains by the next pointers in
+// the published images. Best-effort: any failure leaves the
+// chains marked in use (a leak), never frees a referenced one.
+void free_unreferenced_loser_chains(
+    DbInner& inner,
+    const std::map<PageId, PageImage>& published_chain_pages) {
+    if (published_chain_pages.empty()) return;
+    std::set<PageId> referenced;
+    if (!collect_referenced_chain_heads(inner, referenced)) return;
+    // Group the published pages into chains: a chain's head is
+    // a published page no other published page points at.
+    std::set<PageId> has_predecessor;
+    for (const auto& [id, image] : published_chain_pages) {
+        PageImage copy = image;  // OverflowPage views a mutable span
+        const OverflowPage page(copy);
+        if (page.next_page() != kNoPage) {
+            has_predecessor.insert(page.next_page());
+        }
+    }
+    OverflowChains chains(inner);
+    for (const auto& [id, image] : published_chain_pages) {
+        if (has_predecessor.contains(id)) continue;  // not a head
+        if (referenced.contains(id)) continue;       // still in use
+        auto freed = chains.free_chain(id);
+        (void)freed;
+    }
+}
+
+// ------------------------------------------------------------------
 // Redo + undo (04 sections 5–6)
 // ------------------------------------------------------------------
 
@@ -708,6 +968,12 @@ std::expected<void, ErrorState> run_recovery(DbInner& inner,
     undo_floor = std::max(undo_floor, reader.first_lsn());
     std::map<PageId, std::vector<std::pair<Lsn, LogRecord>>> page_records;
     std::set<TxId> has_abort;
+    // The overflow pages the losers published, by PageId: the
+    // candidate set for the post-undo chain reclamation (see
+    // free_unreferenced_loser_chains above). A loser's chain
+    // pages are loser pages (its own PageImage records touch
+    // them), so they arrive with the page_records build below.
+    std::map<PageId, PageImage> loser_chain_pages;
     if (!losers.empty()) {
         std::set<PageId> loser_pages;
         auto scanner = reader.scanner_from(undo_floor);
@@ -733,6 +999,11 @@ std::expected<void, ErrorState> run_recovery(DbInner& inner,
             const LogRecord& record = item.value()->decoded.record;
             if (touches_page(record) && loser_pages.contains(record.page_id)) {
                 page_records[record.page_id].push_back({lsn, record});
+                if (record.type == LogRecordType::kPageImage &&
+                    losers.contains(record.tx_id) &&
+                    OverflowPage::is_overflow_image(record.page_image)) {
+                    loser_chain_pages[record.page_id] = record.page_image;
+                }
             }
         }
     }
@@ -824,8 +1095,12 @@ std::expected<void, ErrorState> run_recovery(DbInner& inner,
                 record.type == LogRecordType::kUpdate &&
                 record.tx_id != 0 && losers.contains(record.tx_id) &&
                 TreePage(state).type() == PageType::kLeaf;
-            std::map<std::string, std::vector<std::byte>> cells_before;
-            if (reconstruct) cells_before = leaf_cells_of(state);
+            std::map<std::string, std::vector<CellSnap>> chains_before;
+            if (reconstruct) {
+                auto before = leaf_chains_of(inner, state);
+                if (!before) return fail_like<void>(before);
+                chains_before = std::move(before).value();
+            }
             if (record.type == LogRecordType::kPageImage ||
                 record.type == LogRecordType::kPageRewrite) {
                 state = record.page_image;
@@ -838,21 +1113,24 @@ std::expected<void, ErrorState> run_recovery(DbInner& inner,
             }
             TreePage(state).set_page_lsn(lsn);
             if (!reconstruct) continue;
-            const auto cells_after = leaf_cells_of(state);
+            auto after = leaf_chains_of(inner, state);
+            if (!after) return fail_like<void>(after);
+            const auto& chains_after = after.value();
             std::vector<KeyChange> changes;
-            for (const auto& [key, value] : cells_after) {
-                const auto it = cells_before.find(key);
-                if (it == cells_before.end()) {
-                    changes.push_back(KeyChange{key, std::nullopt});
-                } else if (it->second != value) {
-                    changes.push_back(KeyChange{key, it->second});
-                }
+            for (const auto& [key, chain_after] : chains_after) {
+                const auto it = chains_before.find(key);
+                const std::vector<CellSnap> empty;
+                const std::vector<CellSnap>& chain_before =
+                    it == chains_before.end() ? empty : it->second;
+                auto diff = diff_chains(key, record.tx_id, chain_before,
+                                        chain_after);
+                changes.insert(changes.end(),
+                               std::make_move_iterator(diff.begin()),
+                               std::make_move_iterator(diff.end()));
             }
-            for (const auto& [key, value] : cells_before) {
-                if (!cells_after.contains(key)) {
-                    changes.push_back(KeyChange{key, value});
-                }
-            }
+            // Keys only in chains_before moved off this page in
+            // a split: no change (diff_chains says the same, but
+            // there is no after-chain to diff against).
             if (!changes.empty()) {
                 key_changes[lsn] = std::move(changes);
             }
@@ -915,31 +1193,39 @@ std::expected<void, ErrorState> run_recovery(DbInner& inner,
                     // CLR sink chained to this record's prevLSN.
                     // A change whose effect is already absent
                     // (a previous recovery's undo, interrupted)
-                    // produces an empty diff or a NotFound
-                    // erase — both are completion, and the
-                    // fallback CLR below still advances the
-                    // chain.
+                    // is reported by the version primitives as
+                    // "already in the end state" — completion,
+                    // not failure — and the fallback CLR below
+                    // still advances the chain.
                     Tree tree(inner);
                     for (auto ci = changes_it->second.rbegin();
                          ci != changes_it->second.rend(); ++ci) {
                         RecoveryUndoSink sink(inner, tx, last_of[tx],
                                               current.prev_lsn);
                         std::expected<void, ErrorState> applied;
-                        if (ci->before.has_value()) {
-                            applied = tree.put(
-                                std::string_view(ci->key),
-                                std::span<const std::byte>(
-                                    ci->before->data(),
-                                    ci->before->size()),
-                                sink);
-                        } else {
-                            applied = tree.erase(
-                                std::string_view(ci->key), sink);
-                            if (!applied &&
-                                applied.error().error ==
-                                    Error::NotFound) {
-                                applied = {};
+                        switch (ci->kind) {
+                            case KeyChange::Kind::kRemoveVersion: {
+                                auto removed = tree.erase_version(
+                                    ci->key, ci->tx, sink);
+                                applied =
+                                    removed
+                                        ? std::expected<void, ErrorState>{}
+                                        : std::unexpected(removed.error());
+                                break;
                             }
+                            case KeyChange::Kind::kClearDeleter: {
+                                auto cleared = tree.clear_deleter(
+                                    ci->key, ci->tx, sink);
+                                applied =
+                                    cleared
+                                        ? std::expected<void, ErrorState>{}
+                                        : std::unexpected(cleared.error());
+                                break;
+                            }
+                            case KeyChange::Kind::kRestoreValue:
+                                applied = tree.rewrite_version_value(
+                                    ci->key, ci->tx, ci->value, sink);
+                                break;
                         }
                         if (!applied) {
                             return fail_like<void>(applied);
@@ -981,6 +1267,62 @@ std::expected<void, ErrorState> run_recovery(DbInner& inner,
             next_of[tx] = next;
             if (next != 0) heap.push({next, tx});
         }
+
+        // Backstop sweep (design-mvcc/01 section 8): remove
+        // every surviving cell that names a loser, wherever it
+        // sits. The per-record reconstruction cannot see a
+        // version born directly into a split sibling page (its
+        // birth record is a PageImage, not a loser Update), nor
+        // an effect baked into the earliest surviving anchor of
+        // a torn page; the sweep catches both by construction.
+        // Removals run before clears, and a clear that finds its
+        // cell already removed reports the end state as success
+        // — the two passes cannot conflict. Erasure and clearing
+        // never split, so the sink's structural path stays
+        // unused here. The undo target is 0: these compensations
+        // belong to no single record's chain step, and the
+        // losers' End records below close their chains
+        // regardless.
+        {
+            Tree tree(inner);
+            std::vector<std::pair<std::string, TxId>> removals;
+            std::vector<std::pair<std::string, TxId>> clears;
+            auto scanned = tree.scan_chains(
+                "", "",
+                [&](std::string_view key,
+                    const std::vector<Tree::VersionInfo>& chain) {
+                    for (const auto& cell : chain) {
+                        if (losers.contains(cell.creator)) {
+                            removals.emplace_back(std::string(key),
+                                                  cell.creator);
+                        } else if (cell.deleter != 0 &&
+                                   losers.contains(cell.deleter)) {
+                            clears.emplace_back(std::string(key),
+                                                cell.deleter);
+                        }
+                    }
+                    return true;
+                });
+            if (!scanned) return fail_like<void>(scanned);
+            for (const auto& [key, owner] : removals) {
+                RecoveryUndoSink sink(inner, owner, last_of[owner],
+                                      /*undo_target=*/0);
+                auto removed = tree.erase_version(key, owner, sink);
+                if (!removed) return fail_like<void>(removed);
+            }
+            for (const auto& [key, owner] : clears) {
+                RecoveryUndoSink sink(inner, owner, last_of[owner],
+                                      /*undo_target=*/0);
+                auto cleared = tree.clear_deleter(key, owner, sink);
+                if (!cleared) return fail_like<void>(cleared);
+            }
+        }
+
+        // Reclaim the losers' unreferenced overflow chains now
+        // that undo is complete (design-mvcc/06 section 5.4):
+        // the reference scan inside reads the post-undo tree,
+        // so a chain any surviving cell still names is kept.
+        free_unreferenced_loser_chains(inner, loser_chain_pages);
 
         // Close the losers: Abort (when the chain holds none) and
         // End for each, chained from their last walked record.
