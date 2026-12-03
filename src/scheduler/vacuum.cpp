@@ -232,17 +232,19 @@ struct Round {
 
 // Enumerates one overflow chain's pages, head first, WITHOUT
 // marking anything: the walk of OverflowChains::free_chain
-// (bounded by the head's declared total length, stopping at
-// the first non-overflow page), split from the marking so the
-// round can spend quantum page by page as it marks. The
-// enumeration reads the pages, so it must complete before any
-// page is freed — a freed page could be reused and rewritten
-// under the walk (06 section 5.3).
+// (bounded by the head's declared total length — or, for a
+// streamed chain whose head declares only its cumulative
+// length, by the file's page count; stopping at the first
+// non-overflow page), split from the marking so the round can
+// spend quantum page by page as it marks. The enumeration
+// reads the pages, so it must complete before any page is
+// freed — a freed page could be reused and rewritten under
+// the walk (06 section 5.3).
 std::expected<std::vector<PageId>, ErrorState> enumerate_chain(
     DbInner& inner, PageId head) {
     std::vector<PageId> pages;
     PageId current = head;
-    std::uint64_t bound = 0;  // page-count bound from the head's total
+    std::uint64_t bound = 0;  // page-count bound from the head page
     while (current != kNoPage) {
         auto guard = inner.pool.fetch(current, LatchMode::kRead);
         if (!guard) return std::unexpected(guard.error());
@@ -251,8 +253,14 @@ std::expected<std::vector<PageId>, ErrorState> enumerate_chain(
         }
         const OverflowPage page(guard.value().bytes());
         if (pages.empty()) {
-            bound = (page.total_length() + kOverflowPayloadSize - 1) /
-                    kOverflowPayloadSize;
+            // The head-derived bound of 06 section 5.3, as in
+            // free_chain: a streamed chain's head (flags bit 1)
+            // declares only its own cumulative length, so the
+            // bound is the file's page count for it.
+            bound = page.streamed()
+                        ? inner.page_count()
+                        : (page.total_length() + kOverflowPayloadSize - 1) /
+                              kOverflowPayloadSize;
             if (bound == 0) break;
         }
         if (pages.size() >= bound) break;

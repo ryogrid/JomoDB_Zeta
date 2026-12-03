@@ -234,7 +234,17 @@ std::expected<std::vector<std::byte>, ErrorState> OverflowChains::read_chain(
         }
         const OverflowPage page(guard.value().bytes());
         if (page.kind() != kind) return corrupt();
-        if (page.total_length() != total_length) return corrupt();
+        // The total-length field (06 section 2.1): the whole
+        // string's length on a chain written whole; on a
+        // streamed chain's page (flags bit 1, 08 section 3.2)
+        // the cumulative length through that page — the last
+        // page's field is the total itself under both
+        // conventions.
+        const std::uint64_t expected_total =
+            page.streamed()
+                ? std::min(total_length, (i + 1) * kOverflowPayloadSize)
+                : total_length;
+        if (page.total_length() != expected_total) return corrupt();
         const bool last = i + 1 == page_count;
         const std::uint64_t expected_payload =
             last ? total_length - i * kOverflowPayloadSize
@@ -512,8 +522,19 @@ std::expected<void, ErrorState> OverflowChains::free_chain(PageId head) {
         }
         const OverflowPage page(guard.value().bytes());
         if (pages.empty()) {
-            bound = (page.total_length() + kOverflowPayloadSize - 1) /
-                    kOverflowPayloadSize;
+            // The bound comes from the head page (06 section
+            // 5.3): a chain written whole declares its whole
+            // length there, but a streamed chain's head (flags
+            // bit 1) declares only the cumulative length of its
+            // own page — deriving the bound from it would free
+            // the head alone and leak the rest. For a streamed
+            // chain the bound is the file's page count, an
+            // absolute ceiling no chain in the file can exceed,
+            // so a cyclic walk still terminates.
+            bound = page.streamed()
+                        ? db_.page_count()
+                        : (page.total_length() + kOverflowPayloadSize - 1) /
+                              kOverflowPayloadSize;
             if (bound == 0) break;
         }
         // The bound is checked BEFORE the page joins the list:
@@ -526,6 +547,196 @@ std::expected<void, ErrorState> OverflowChains::free_chain(PageId head) {
     }
     for (const PageId id : pages) db_.mark_page_free(id);
     return {};
+}
+
+// ------------------------------------------------------------------
+// ChainWriter (design-mvcc/08 section 3)
+// ------------------------------------------------------------------
+
+std::expected<void, ErrorState> ChainWriter::append(
+    PageChangeSink& sink, std::span<const std::byte> bytes) {
+    if (finished_) return corrupt();
+    total_ += bytes.size();
+    while (!bytes.empty()) {
+        const std::size_t room = kOverflowPayloadSize - staging_.size();
+        const std::size_t take = std::min(room, bytes.size());
+        staging_.insert(staging_.end(), bytes.begin(),
+                        bytes.begin() + static_cast<std::ptrdiff_t>(take));
+        bytes = bytes.subspan(take);
+        if (staging_.size() == kOverflowPayloadSize) {
+            auto flushed = flush_page(sink);
+            if (!flushed) return flushed;
+        }
+    }
+    return {};
+}
+
+std::expected<void, ErrorState> ChainWriter::flush_page(
+    PageChangeSink& sink) {
+    // One page at a time (08 section 3.2): the chain's total
+    // does not exist yet, so pages cannot be batch-allocated
+    // the way write_chain allocates them.
+    auto allocated = db_.allocate_pages(1);
+    if (!allocated) return std::unexpected(allocated.error());
+    const PageId id = allocated.value().front();
+    if (head_ == kNoPage) head_ = id;
+    // The new page's frame is formatted FIRST, before its
+    // predecessor is published naming it. Publication still
+    // lags one page — this page is not published here, only
+    // formatted — but the order makes every failure below
+    // leave the chain in a state the cleanup walk of 06
+    // section 5.3 handles: a formatted page with a null next
+    // pointer is the unpublished tail, and the walk ends
+    // there having marked every page of the partial chain.
+    auto guard = db_.pool.new_page(id, LatchMode::kWrite);
+    if (!guard) {
+        // Nothing was formatted and nothing links here: hand
+        // the allocation straight back. (mark_free is a set
+        // insert in the FSM, so this stays harmless even if a
+        // later walk reaches the page by another path.)
+        db_.mark_page_free(id);
+        if (pending_ == kNoPage) head_ = kNoPage;
+        return std::unexpected(guard.error());
+    }
+    // The cumulative length through this page (08 section
+    // 3.2): the bytes in the pages flushed before it plus this
+    // page's payload — final for this page the moment it is
+    // full, whatever the stream's eventual total.
+    const std::uint64_t cumulative = flushed_ + staging_.size();
+    OverflowPage::init(guard.value().bytes(), kChainKindValue, kNoPage,
+                       cumulative, staging_, /*previous_batch_head=*/0,
+                       /*streamed=*/true);
+    // The frame must survive eviction unpublished: it is the
+    // only copy of these bytes until finish (or the next
+    // flush) publishes a successor-pointing predecessor — and
+    // its own publication is still to come. Dirty is what
+    // makes write-back preserve it; its page LSN is 0, a stamp
+    // no record owns, exactly as 08 section 3.2 prescribes.
+    guard.value().mark_dirty();
+    db_.note_page_kind(id, DbInner::PageKind::kOverflow,
+                       DbInner::PageState::kInUse);
+    // Publication lags one page: allocating this page is what
+    // makes the pending page final — its next pointer names
+    // this page, and it is published now.
+    if (pending_ != kNoPage) {
+        auto published = publish_pending(sink, id);
+        if (!published) {
+            // The stream is aborting. The new page is a
+            // formatted unpublished tail (above); make sure
+            // the pending page names it, so the abort cleanup
+            // walk reaches and frees it. publish_pending sets
+            // the pointer before the sink call that can fail,
+            // so this is normally already true — but if its
+            // own fetch failed first, the pointer was never
+            // written; set it here, and if even that fetch
+            // fails, free the tail on the spot (an unlinked
+            // page is one the walk cannot reach).
+            auto link = db_.pool.fetch(pending_, LatchMode::kWrite);
+            if (link) {
+                OverflowPage(link.value().bytes()).set_next_page(id);
+            } else {
+                db_.mark_page_free(id);
+            }
+            return published;
+        }
+    }
+    flushed_ += staging_.size();
+    staging_.clear();
+    pending_ = id;
+    return {};
+}
+
+std::expected<void, ErrorState> ChainWriter::publish_pending(
+    PageChangeSink& sink, PageId next) {
+    auto guard = db_.pool.fetch(pending_, LatchMode::kWrite);
+    if (!guard) return std::unexpected(guard.error());
+    OverflowPage(guard.value().bytes()).set_next_page(next);
+    auto published = sink.page_created(guard.value());
+    if (!published) return std::unexpected(published.error());
+    db_.note_page_kind(pending_, DbInner::PageKind::kOverflow,
+                       DbInner::PageState::kInUse);
+    pending_ = kNoPage;
+    return {};
+}
+
+std::expected<PageId, ErrorState> ChainWriter::finish(
+    PageChangeSink& sink) {
+    if (finished_) return head_;
+    if (!staging_.empty()) {
+        auto flushed = flush_page(sink);
+        if (!flushed) return std::unexpected(flushed.error());
+    }
+    if (pending_ != kNoPage) {
+        // The tail: published with the null next pointer its
+        // frame already carries.
+        auto published = publish_pending(sink, kNoPage);
+        if (!published) return std::unexpected(published.error());
+    }
+    finished_ = true;
+    return head_;
+}
+
+// ------------------------------------------------------------------
+// ChainReader (design-mvcc/08 sections 4.2 and 5.2)
+// ------------------------------------------------------------------
+
+std::expected<void, ErrorState> ChainReader::load_page() {
+    const PageId id = loaded_ ? next_ : head_;
+    auto guard = db_.pool.fetch(id, LatchMode::kRead);
+    if (!guard) return std::unexpected(guard.error());
+    if (!OverflowPage::is_overflow_image(guard.value().bytes())) {
+        return corrupt();
+    }
+    const OverflowPage page(guard.value().bytes());
+    if (page.kind() != kind_) return corrupt();
+    // The total-length field, by the page's own convention
+    // (06 section 2.1, 08 section 3.2) — the same check
+    // read_chain applies.
+    const std::uint64_t expected_total =
+        page.streamed()
+            ? std::min(total_, (page_index_ + 1) * kOverflowPayloadSize)
+            : total_;
+    if (page.total_length() != expected_total) return corrupt();
+    const std::uint64_t page_count =
+        (total_ + kOverflowPayloadSize - 1) / kOverflowPayloadSize;
+    const bool last = page_index_ + 1 == page_count;
+    const std::uint64_t expected_payload =
+        last ? total_ - page_index_ * kOverflowPayloadSize
+             : kOverflowPayloadSize;
+    if (page.payload_length() != expected_payload) return corrupt();
+    if (last ? page.next_page() != kNoPage : page.next_page() == kNoPage) {
+        return corrupt();
+    }
+    const auto payload = page.payload();
+    payload_.assign(payload.begin(), payload.end());
+    current_ = id;
+    next_ = page.next_page();
+    page_offset_ = 0;
+    loaded_ = true;
+    return {};
+}
+
+std::expected<std::size_t, ErrorState> ChainReader::read(
+    std::span<std::byte> dst) {
+    std::size_t copied = 0;
+    while (copied < dst.size() && served_ < total_) {
+        if (!loaded_ || page_offset_ == payload_.size()) {
+            if (loaded_) ++page_index_;
+            auto loaded = load_page();
+            if (!loaded) return std::unexpected(loaded.error());
+        }
+        const std::size_t take =
+            std::min(dst.size() - copied, payload_.size() - page_offset_);
+        std::copy(payload_.begin() +
+                      static_cast<std::ptrdiff_t>(page_offset_),
+                  payload_.begin() +
+                      static_cast<std::ptrdiff_t>(page_offset_ + take),
+                  dst.begin() + static_cast<std::ptrdiff_t>(copied));
+        page_offset_ += take;
+        copied += take;
+        served_ += take;
+    }
+    return copied;
 }
 
 }  // namespace jomodb

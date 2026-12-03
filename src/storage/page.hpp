@@ -309,10 +309,13 @@ class TreePage {
 // its final content and never modified afterwards, so this codec
 // has an init and field readers but no mutators beyond the page
 // LSN stamp the publication path shares with tree pages. The
-// one exception is the previous-batch head of a version chain's
+// exceptions are the previous-batch head of a version chain's
 // first page (design-mvcc/06 section 2.2): the severing and
 // batch-copy paths rewrite that one field, always as a logged
-// system PageRewrite of the whole page.
+// system PageRewrite of the whole page — and the next pointer
+// of a streamed chain's page (design-mvcc/08 section 3.2),
+// written once, before the page's publication, by the chain
+// writer that is assembling it.
 // ------------------------------------------------------------------
 
 class OverflowPage {
@@ -331,11 +334,18 @@ class OverflowPage {
     // chain's FIRST page (the caller passes 0 for every other
     // page and kind). The checksum field is left zero; the
     // buffer pool's write-back seals it, as for tree pages.
+    // `streamed` sets flags bit 1 (design-mvcc/06 section 2.1,
+    // design-mvcc/08 section 3.2): the page belongs to a value
+    // chain a stream_put is assembling incrementally, and its
+    // `total_length` argument is then the CUMULATIVE length —
+    // the bytes stored up to and including this page — not the
+    // whole string's length.
     static void init(std::span<std::byte, kPageSize> image,
                      std::uint16_t kind, PageId next_page,
                      std::uint64_t total_length,
                      std::span<const std::byte> payload,
-                     PageId previous_batch_head = 0);
+                     PageId previous_batch_head = 0,
+                     bool streamed = false);
 
     // The checksum covers the whole page with the checksum field
     // (at offset 60) treated as zero (design-mvcc/06 section 2.1).
@@ -353,7 +363,19 @@ class OverflowPage {
     Lsn page_lsn() const;
     void set_page_lsn(Lsn lsn);
     PageId next_page() const;
+    // The streamed-chain writer's one post-format field write
+    // (design-mvcc/08 section 3.2): a page's next pointer is set
+    // at the moment its successor is allocated, immediately
+    // before the page's publication — after publication the
+    // page is never modified, like every overflow page.
+    void set_next_page(PageId next);
     std::uint64_t total_length() const;
+    // Flags bit 1 (design-mvcc/06 section 2.1): this page
+    // belongs to a streamed chain, so its total-length field
+    // holds the cumulative length through this page rather
+    // than the whole string's length. Every reader that
+    // consults the total-length field consults this bit first.
+    bool streamed() const;
     // The previous-batch head (offset 32): the next older
     // batch's head PageID on a version chain's first page, 0
     // for "no older batch" and on every other page.

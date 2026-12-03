@@ -141,8 +141,8 @@ VersionStore::walk_batches(Tree& tree, PageId batch_head,
     return WalkResult{WalkOutcome::kAbsent, {}};  // chain exhausted
 }
 
-std::expected<std::optional<std::vector<std::byte>>, ErrorState>
-VersionStore::get(TxId self, std::uint64_t snapshot, std::string_view key) {
+std::expected<std::optional<ValueData>, ErrorState> VersionStore::resolve(
+    TxId self, std::uint64_t snapshot, std::string_view key) {
     Tree tree(inner_);
     // The operation ticket is taken here, before the descent,
     // and held until any batch streaming ends (01 section
@@ -171,7 +171,15 @@ VersionStore::get(TxId self, std::uint64_t snapshot, std::string_view key) {
         result = streamed.value();
     }
     if (result->outcome != WalkOutcome::kVisible) return std::nullopt;
-    const ValueData& visible = result->value;
+    return result->value;
+}
+
+std::expected<std::optional<std::vector<std::byte>>, ErrorState>
+VersionStore::get(TxId self, std::uint64_t snapshot, std::string_view key) {
+    auto resolved = resolve(self, snapshot, key);
+    if (!resolved) return std::unexpected(resolved.error());
+    if (!resolved.value()) return std::nullopt;
+    const ValueData& visible = resolved.value().value();
     if (visible.chain_head == 0) return visible.stored;
     // The visible version's value lives in its overflow chain:
     // materialise it now, after the leaf latch's evaluation
@@ -179,9 +187,52 @@ VersionStore::get(TxId self, std::uint64_t snapshot, std::string_view key) {
     // Get returns the full value by API design (design-mvcc/06
     // section 5.5) — this is the one place a whole value is
     // assembled.
+    Tree tree(inner_);
     return tree.chains().read_chain(visible.chain_head,
                                     visible.total_length,
                                     kChainKindValue);
+}
+
+std::expected<std::optional<VersionStore::VisibleEntry>, ErrorState>
+VersionStore::scan_first_visible(TxId self, std::uint64_t snapshot,
+                                 std::string_view lower, bool exclude_lower,
+                                 std::string_view end) {
+    Tree tree(inner_);
+    // The scan_range visitor's resolution, stopped at the
+    // first visible key: representations are evaluated under
+    // the leaves' latches (the evaluation point), with an
+    // undecided key's batches streamed inside the visit under
+    // the scan's own operation ticket, exactly as scan_range
+    // does (01 section 5.2).
+    std::optional<VisibleEntry> hit;
+    std::optional<ErrorState> stream_error;
+    auto done = tree.scan_chains(
+        lower, end,
+        [&](std::string_view key,
+            const std::vector<Tree::VersionInfo>& chain) {
+            if (exclude_lower && key == lower) return true;
+            WalkResult result = walk_segment(chain, self, snapshot);
+            if (result.outcome == WalkOutcome::kUndecided &&
+                !chain.empty() &&
+                chain.back().version_chain_head != 0) {
+                auto streamed = walk_batches(
+                    tree, chain.back().version_chain_head, self, snapshot);
+                if (!streamed) {
+                    stream_error = streamed.error();
+                    return false;  // stop the scan: propagate below
+                }
+                result = streamed.value();
+            }
+            if (result.outcome == WalkOutcome::kVisible) {
+                hit = VisibleEntry{std::string(key),
+                                   std::move(result.value)};
+                return false;  // positioned: stop the scan
+            }
+            return true;
+        });
+    if (!done) return std::unexpected(done.error());
+    if (stream_error) return std::unexpected(stream_error.value());
+    return hit;
 }
 
 std::expected<std::vector<Entry>, ErrorState> VersionStore::scan_range(

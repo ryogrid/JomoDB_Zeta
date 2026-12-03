@@ -109,9 +109,12 @@ class OverflowChains {
     // (kChainKindValue / kChainKindKey — a page of the other
     // kind is a deviation, per 06 section 2's page format)
     // whose total-length field is `total_length` (the byte
-    // count the chain itself holds), payload lengths must sum
-    // to exactly that, and the walk must end at a null next
-    // pointer after exactly
+    // count the chain itself holds) — or, on a page whose
+    // streamed bit is set (design-mvcc/08 section 3.2), the
+    // cumulative length through that page,
+    // min(total_length, (i+1) * kOverflowPayloadSize) — payload
+    // lengths must sum to exactly that, and the walk must end
+    // at a null next pointer after exactly
     // ceil(total_length / kOverflowPayloadSize) pages. Any
     // deviation is Corrupt — a chain is write-once, so a
     // malformed one means the file is damaged, never that the
@@ -152,9 +155,15 @@ class OverflowChains {
     // failing, at the first page that is not a well-formed
     // overflow page, which is how the never-published tail of
     // a partially written chain presents — and marks each one
-    // Free in the page-kind bookkeeping. Idempotent: freeing
-    // the same chain twice, or a head of 0, is a no-op success.
-    // The pages' bytes are not touched (no WAL, no write).
+    // Free in the page-kind bookkeeping. The walk's page bound
+    // comes from the head page: ceil(its total length / page
+    // payload) for a chain written whole, or — for a streamed
+    // chain (flags bit 1), whose head declares only its own
+    // cumulative length — the file's page count (06 section
+    // 5.3's "Enumerating a chain from its head"). Idempotent:
+    // freeing the same chain twice, or a head of 0, is a no-op
+    // success. The pages' bytes are not touched (no WAL, no
+    // write).
     std::expected<void, ErrorState> free_chain(PageId head);
 
     // Writes `records` (newest first, non-empty) as one spill
@@ -185,6 +194,103 @@ class OverflowChains {
 
   private:
     DbInner& db_;
+};
+
+// The incremental chain writer of design-mvcc/08 section 3: a
+// stream_put assembles its value chain page by page as the
+// bytes arrive, instead of in one write_chain call. Pages are
+// allocated ONE at a time (the total is not known when the
+// stream starts, so the batch allocation of write_chain is
+// impossible), formatted with the streamed bit (flags bit 1)
+// and the cumulative-length convention, and published through
+// the caller's sink by the first-publication PageImage rule —
+// with publication lagging one page: a page's next pointer is
+// set when its successor is allocated, and that is when the
+// page is published; finish() publishes the tail. The writer
+// retains one page of staging and the head/tail PageIDs —
+// never the value (08 section 2.2). The caller registers
+// head() in its created_chains when it first becomes nonzero
+// (08 section 3.3), so a half-written chain is abort-cleanup
+// property from its first page on.
+class ChainWriter {
+  public:
+    explicit ChainWriter(DbInner& db) : db_(db) {}
+
+    // Appends bytes to the chain, flushing (and publishing
+    // the predecessor of) each page as it fills. The sink is
+    // passed per call because the transaction layer builds a
+    // fresh capture sink for each stream call.
+    std::expected<void, ErrorState> append(
+        PageChangeSink& sink, std::span<const std::byte> bytes);
+    // Flushes the final partial page (if any) and publishes
+    // the tail page with a null next pointer; returns the
+    // chain's head (kNoPage when nothing was ever appended).
+    std::expected<PageId, ErrorState> finish(PageChangeSink& sink);
+    PageId head() const { return head_; }
+    // Bytes appended so far (the chain's total length once
+    // finish() has run).
+    std::uint64_t total() const { return total_; }
+
+  private:
+    // Writes the staging buffer's page frame and makes it the
+    // pending (flushed, unpublished) page, publishing the
+    // previous pending page with its next pointer set to the
+    // freshly allocated page.
+    std::expected<void, ErrorState> flush_page(PageChangeSink& sink);
+    // Publishes the pending page through the sink with its
+    // next pointer set to `next` (0 for the tail, at finish).
+    std::expected<void, ErrorState> publish_pending(PageChangeSink& sink,
+                                                    PageId next);
+
+    DbInner& db_;
+    std::vector<std::byte> staging_;
+    PageId head_ = kNoPage;
+    PageId pending_ = kNoPage;  // flushed, not yet published
+    std::uint64_t flushed_ = 0;  // bytes in flushed pages (incl. pending)
+    std::uint64_t total_ = 0;    // bytes appended
+    bool finished_ = false;
+};
+
+// The streaming strict reader over one chain (design-mvcc/08
+// sections 4.2 and 5.2): serves the chain's bytes in order
+// through a forward-only cursor, one page at a time — fetch a
+// page, copy its payload out, unpin — with read_chain's
+// strictness applied per page as it is reached: kind, the
+// total-length field (by the cumulative formula when the
+// page's streamed bit is set, by equality otherwise), the
+// payload length the page's position implies, and the next
+// pointer's nullness exactly on the last page. Any deviation
+// is Corrupt, and the walk is bounded by
+// ceil(total / kOverflowPayloadSize) pages (06 section 7).
+class ChainReader {
+  public:
+    ChainReader(DbInner& db, PageId head, std::uint64_t total_length,
+                std::uint16_t kind)
+        : db_(db), head_(head), total_(total_length), kind_(kind) {}
+
+    // Copies the next bytes of the chain into `dst` and
+    // returns how many were copied: dst.size(), or fewer at
+    // the chain's end; 0 once the chain is exhausted.
+    std::expected<std::size_t, ErrorState> read(std::span<std::byte> dst);
+    std::uint64_t size() const { return total_; }
+    std::uint64_t position() const { return served_; }
+
+  private:
+    // Fetches and validates the page at the cursor's page
+    // index, copying its payload into payload_.
+    std::expected<void, ErrorState> load_page();
+
+    DbInner& db_;
+    PageId head_;
+    std::uint64_t total_;
+    std::uint16_t kind_;
+    std::uint64_t served_ = 0;
+    std::uint64_t page_index_ = 0;  // page payload_ holds
+    PageId current_ = kNoPage;      // page payload_ was copied from
+    PageId next_ = kNoPage;         // successor named by that page
+    std::vector<std::byte> payload_;
+    std::size_t page_offset_ = 0;  // read position within payload_
+    bool loaded_ = false;
 };
 
 }  // namespace jomodb

@@ -41,6 +41,36 @@ class VersionStore {
     std::expected<std::optional<std::vector<std::byte>>, ErrorState> get(
         TxId self, std::uint64_t snapshot, std::string_view key);
 
+    // The same resolution as get(), stopped at the visible
+    // version's REPRESENTATION (design-mvcc/06 section 3.1):
+    // the walk of 01 section 5.1 exactly as get performs it,
+    // but the caller receives the stored bytes / chain head
+    // and serves the value from there itself. This is the
+    // binding a stream_get opens with (design-mvcc/08
+    // section 4.1): resolution happens once, at open, and the
+    // representation is copied out from under the leaf latch
+    // before the stream exists.
+    std::expected<std::optional<ValueData>, ErrorState> resolve(
+        TxId self, std::uint64_t snapshot, std::string_view key);
+
+    // One step of a streaming scan (design-mvcc/08 section
+    // 5.1): the first entry of [lower, end) — a key equal to
+    // `lower` skipped when `exclude_lower` — whose snapshot
+    // resolution is visible, with the key materialised (the
+    // tree's scan hands keys over whole, as in scan_range)
+    // and the visible version's representation. nullopt when
+    // the range holds no further visible entry. The cursor a
+    // ScanStream keeps is a key, so each step re-descends
+    // from `lower` exactly as this does.
+    struct VisibleEntry {
+        std::string key;
+        ValueData value;
+    };
+    std::expected<std::optional<VisibleEntry>, ErrorState>
+    scan_first_visible(TxId self, std::uint64_t snapshot,
+                       std::string_view lower, bool exclude_lower,
+                       std::string_view end);
+
     // The snapshot content of [start, end) (01 section 5.2's
     // ScanRange): each key's visible version, in key order.
     // Repeatable within the transaction and free of phantoms —

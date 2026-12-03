@@ -510,6 +510,9 @@ constexpr std::size_t kOvOffChecksum = 60;
 constexpr std::size_t kOvOffPayload = 64;
 
 constexpr std::uint8_t kOvFlagInitialized = 1;
+// Flags bit 1: a streamed chain page (design-mvcc/06 section
+// 2.1, design-mvcc/08 section 3.2).
+constexpr std::uint8_t kOvFlagStreamed = 2;
 
 std::uint32_t overflow_checksum(
     std::span<const std::byte, kPageSize> img) {
@@ -528,13 +531,14 @@ void OverflowPage::init(std::span<std::byte, kPageSize> image,
                         std::uint16_t kind, PageId next_page,
                         std::uint64_t total_length,
                         std::span<const std::byte> payload,
-                        PageId previous_batch_head) {
+                        PageId previous_batch_head, bool streamed) {
     assert(kind == kChainKindValue || kind == kChainKindKey ||
            kind == kChainKindVersion);
     assert(payload.size() <= kOverflowPayloadSize);
     std::fill(image.begin(), image.end(), std::byte{0});
     image[kOffType] = static_cast<std::byte>(kOverflowPageType);
-    image[kOffFlags] = static_cast<std::byte>(kOvFlagInitialized);
+    image[kOffFlags] = static_cast<std::byte>(
+        kOvFlagInitialized | (streamed ? kOvFlagStreamed : 0));
     store_u16(image, kOvOffKind, kind);
     store_u16(image, kOvOffPayloadLength,
               static_cast<std::uint16_t>(payload.size()));
@@ -572,6 +576,15 @@ void OverflowPage::set_page_lsn(Lsn lsn) {
 
 PageId OverflowPage::next_page() const {
     return load_u64(image_, kOvOffNextPage);
+}
+
+void OverflowPage::set_next_page(PageId next) {
+    store_u64(image_, kOvOffNextPage, next);
+}
+
+bool OverflowPage::streamed() const {
+    return (std::to_integer<unsigned>(image_[kOffFlags]) &
+            kOvFlagStreamed) != 0;
 }
 
 std::uint64_t OverflowPage::total_length() const {

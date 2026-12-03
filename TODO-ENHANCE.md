@@ -105,3 +105,24 @@ instruction — its first incarnation pointed at the openrouter-lene line).
 - [x] README.md updated (concise; new features, config)
 - [x] Full gates: ctest all green on Linux; new suites for Phases 1–3
 - [x] Final independent review of the whole branch diff
+
+## Streaming API (design-mvcc/08, commissioned 2026-12-04)
+
+- [x] Design doc `design-mvcc/08-streaming-api.md`, independently
+      reviewed and revised; cross-references in 00/01/06/07
+- [x] Public API: `Tx::stream_put` / `stream_get` /
+      `stream_scan_range`, `PutStream` / `GetStream` /
+      `ScanStream`, one open stream per transaction
+- [x] Streamed overflow chains: flags bit 1, cumulative
+      total-length fields, one-page publication lag, no new
+      WAL record type; `free_chain` / vacuum `enumerate_chain`
+      page-count bound for bit-1 chains
+- [x] Chain-resident staged entries; `finish()` deferral
+      behind an unapplied staged entry; commit-path
+      installation in operation order
+- [x] Scan streams: locator + re-descent cursor, frozen
+      at-open overlay, operation ticket held for the stream's
+      life, in-range write refusal
+- [x] Test suite `tests/stream_test.cpp` covering 08 section
+      8 items 1–17; full ctest green in Debug and ASan/UBSan
+      builds

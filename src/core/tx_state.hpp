@@ -203,6 +203,21 @@ struct TxState {
         // entry applies (the bytes then live in pages/WAL).
         std::vector<std::byte> value;
         std::optional<SpillReference> value_ref;
+        // The third payload home (design-mvcc/08 section 2.4):
+        // chain-resident. A stream_put whose finish() deferred
+        // behind an earlier unapplied entry leaves its value in
+        // the overflow chain the stream already wrote; the entry
+        // names that chain (head + total length) instead of
+        // staged bytes or a spill reference. Mutually exclusive
+        // with `value` / `value_ref` as the payload's home. The
+        // chain is in the transaction's created_chains (the
+        // stream registered it at its first page), so an abort
+        // before commit frees it by the ordinary rule, and
+        // commit-time application installs the cell naming it
+        // directly — no re-read, no second chain. Cleared when
+        // the entry applies, like the other homes.
+        std::optional<PageId> value_chain_head;
+        std::uint64_t value_chain_length = 0;  // with value_chain_head
         // FNV-1a hash of the key bytes: the overlay index's
         // bucket key. The index stores no key bytes itself, so a
         // spilled key is retained exactly once (in its file).
@@ -242,6 +257,32 @@ struct TxState {
     // (or by destruction for a transaction that never began
     // cleanly).
     MemoryCharge bookkeeping_charge;
+
+    // ---- The one-stream slot (design-mvcc/08 section 1.2)
+    // --------------------------------------------------------
+    // At most one stream is open on a transaction at any
+    // moment — any kind, any key. The slot records the open
+    // stream's kind and what the transaction layer's own checks
+    // need without the stream object: a put stream's key (the
+    // same-key exclusion for put/delete_) and a scan stream's
+    // range bounds (the in-range write refusal of 08 section
+    // 5.1). `owner` points at the stream's state object (a
+    // PutStreamState / GetStreamState / ScanStreamState of
+    // core/stream_state.hpp): the terminal transitions use it
+    // to discard the stream (abort, rollback) or close it
+    // (commit with a read stream open) without the stream
+    // object's cooperation. Claimed only when an open succeeds;
+    // released by finish()/close()/destruction, or by the
+    // discard at the terminal transition.
+    struct StreamSlot {
+        enum class Kind { kNone, kPut, kGet, kScan };
+        Kind kind = Kind::kNone;
+        std::string key;         // kPut: the stream's key
+        std::string scan_start;  // kScan: the bounds as given
+        std::string scan_end;    // (empty = unbounded, as in scan_range)
+        void* owner = nullptr;   // the stream state object
+    };
+    StreamSlot stream_slot;
 };
 
 // The abort procedure (06 section 3, in ARIES form): append the

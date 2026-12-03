@@ -1248,6 +1248,7 @@ reports `TxNotActive` from every operation.
 | `stream_put` open | `Io` / `BufferFull` (lock path's storage failures) | aborts |
 | `stream_get` open | `NotFound` (no visible version, or a staged delete) | none; transaction continues |
 | `stream_scan_range` open | `KeyTooLarge` (oversized bound) | none |
+| `stream_scan_range` open | `Io` / `Corrupt` / `BufferFull` (building the frozen overlay) | aborts |
 | `stream_scan_range` open | — (an empty range is a stream whose first `next()` is false) | — |
 | `put` / `delete_` on an open put stream's key | `InvalidArgument` | none; the stream stays open |
 | `put` / `delete_` on an in-range key while a scan stream is open | `InvalidArgument` | none; the scan is unaffected |

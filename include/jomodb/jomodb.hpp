@@ -87,11 +87,130 @@ struct Options {
 
 struct DbInner;
 struct TxState;
+struct PutStreamState;
+struct GetStreamState;
+struct ScanStreamState;
 
 // One entry of a `Tx::scan_range` result: an owned key/value copy.
 struct Entry {
     std::string key;
     std::vector<std::byte> value;
+};
+
+// A streamed write of one key's value, opened by
+// Tx::stream_put (design-mvcc/08 section 2). Move-only. The
+// value is published by the owning transaction's commit,
+// exactly as a put's is; the stream itself only assembles it.
+// Destroying a stream that was never finished aborts the
+// owning transaction.
+class PutStream {
+  public:
+    PutStream(PutStream&& other) noexcept;
+    PutStream& operator=(PutStream&& other) noexcept;
+    PutStream(const PutStream&) = delete;
+    PutStream& operator=(const PutStream&) = delete;
+    ~PutStream();  // aborts the transaction if unfinished
+
+    // Appends `chunk` to the value. The whole span is
+    // consumed or the call fails; there are no partial
+    // writes. An empty span is a no-op success.
+    std::expected<void, ErrorState> write(
+        std::span<const std::byte> chunk);
+    // Ends the value and installs it as the transaction's
+    // write of the key, as a put at this point in the
+    // operation order would. After a successful finish the
+    // stream is spent: further calls report TxNotActive.
+    std::expected<void, ErrorState> finish();
+    // Bytes accepted by write() so far.
+    std::uint64_t bytes_written() const;
+
+  private:
+    friend class Tx;
+    PutStream(std::shared_ptr<DbInner> inner,
+              std::unique_ptr<PutStreamState> state);
+
+    std::shared_ptr<DbInner> inner_;  // keeps DbInner alive
+    std::unique_ptr<PutStreamState> state_;
+};
+
+// A streamed read of the value visible to the owning
+// transaction, opened by Tx::stream_get (design-mvcc/08
+// section 4). Move-only, sequential only. Destroying or
+// closing it at any point is harmless and leaves nothing
+// behind.
+class GetStream {
+  public:
+    GetStream(GetStream&& other) noexcept;
+    GetStream& operator=(GetStream&& other) noexcept;
+    GetStream(const GetStream&) = delete;
+    GetStream& operator=(const GetStream&) = delete;
+    ~GetStream();  // closes, silently
+
+    // The visible version's total value length, fixed when
+    // the stream opened.
+    std::uint64_t size() const;
+    // Copies the next bytes of the value into `dst` and
+    // returns how many were copied: dst.size(), or fewer at
+    // the end of the value; 0 means the value is exhausted.
+    // There is no way to move backwards.
+    std::expected<std::size_t, ErrorState> read(
+        std::span<std::byte> dst);
+    // Releases the transaction's stream slot early.
+    // Idempotent; destruction does the same.
+    void close();
+
+  private:
+    friend class Tx;
+    GetStream(std::shared_ptr<DbInner> inner,
+              std::unique_ptr<GetStreamState> state);
+
+    std::shared_ptr<DbInner> inner_;  // keeps DbInner alive
+    std::unique_ptr<GetStreamState> state_;
+};
+
+// A streamed scan over a key range, opened by
+// Tx::stream_scan_range (design-mvcc/08 section 5). Move-only.
+// The stream is positioned on one entry at a time; that
+// entry's key and value are themselves read sequentially, in
+// chunks.
+class ScanStream {
+  public:
+    ScanStream(ScanStream&& other) noexcept;
+    ScanStream& operator=(ScanStream&& other) noexcept;
+    ScanStream(const ScanStream&) = delete;
+    ScanStream& operator=(const ScanStream&) = delete;
+    ~ScanStream();  // closes, silently
+
+    // Advances to the next entry of the range; true when the
+    // stream is now positioned on an entry, false at the end
+    // of the range. Advancing discards the previous entry:
+    // the key/value readers then serve the new entry from
+    // its first byte.
+    std::expected<bool, ErrorState> next();
+    // The current entry's key length / value length. Fail
+    // with InvalidArgument when there is no current entry
+    // (before the first next(), or after it returned false).
+    std::expected<std::uint64_t, ErrorState> key_size();
+    std::expected<std::uint64_t, ErrorState> value_size();
+    // Sequential reads of the current entry's key and value,
+    // with read()'s contract in GetStream: bytes copied,
+    // fewer at the string's end, 0 when exhausted. The two
+    // readers are independent; each entry starts both at 0.
+    std::expected<std::size_t, ErrorState> read_key(
+        std::span<std::byte> dst);
+    std::expected<std::size_t, ErrorState> read_value(
+        std::span<std::byte> dst);
+    // Releases the transaction's stream slot early.
+    // Idempotent; destruction does the same.
+    void close();
+
+  private:
+    friend class Tx;
+    ScanStream(std::shared_ptr<DbInner> inner,
+               std::unique_ptr<ScanStreamState> state);
+
+    std::shared_ptr<DbInner> inner_;  // keeps DbInner alive
+    std::unique_ptr<ScanStreamState> state_;
 };
 
 // A transaction (06-transactions-and-locking.md, 07-public-api.md
@@ -127,6 +246,26 @@ class Tx {
     // first key (decision D6).
     std::expected<std::vector<Entry>, ErrorState> scan_range(std::string_view start,
                                           std::string_view end);
+    // Opens a streamed write of `key`'s value (design-mvcc/08
+    // section 2). Takes the key's exclusive lock, waiting as
+    // put does; a deadlock-victim or timeout outcome aborts
+    // the transaction and returns Error::TxAborted, as put; a
+    // wait interrupted by Db shutdown returns
+    // Error::DbClosed, as put.
+    std::expected<PutStream, ErrorState> stream_put(
+        std::string_view key);
+    // Opens a streamed read of the value visible to this
+    // transaction (design-mvcc/08 section 4), or
+    // Error::NotFound when no version is visible; the
+    // transaction continues either way, as with get.
+    std::expected<GetStream, ErrorState> stream_get(
+        std::string_view key);
+    // Opens a streamed scan over [start, end) with
+    // scan_range's bound conventions (design-mvcc/08
+    // section 5); an oversized bound fails with
+    // Error::KeyTooLarge, as in scan_range.
+    std::expected<ScanStream, ErrorState> stream_scan_range(
+        std::string_view start, std::string_view end);
     // Appends the Commit record and flushes the WAL past it — the
     // durability point — then releases all locks.
     std::expected<void, ErrorState> commit();
