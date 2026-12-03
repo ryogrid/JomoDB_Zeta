@@ -132,13 +132,13 @@ checksum and page-LSN handling stay uniform:
 | Offset | Size | Field | Notes |
 |---|---|---|---|
 | 0 | 1 | page type | 3 = overflow |
-| 1 | 1 | flags | bit 0: page is initialized (always 1 in a written page) |
+| 1 | 1 | flags | bit 0: page is initialized (always 1 in a written page); bit 1: streamed chain (section 2.2) — set only on a value chain written incrementally by a `stream_put` (`08-streaming-api.md` section 3.2) |
 | 2 | 2 | chain kind | 1 = value chain, 2 = key chain, 3 = version chain (`01-mvcc-2pl.md` section 3.4) |
 | 4 | 2 | payload length | bytes of payload in this page, 0..4032 |
 | 6 | 2 | reserved | zero |
 | 8 | 8 | page LSN | as in tree pages: LSN of the record that wrote this page (section 5.1) |
 | 16 | 8 | next page | PageID of the next overflow page of this chain; 0 = last page |
-| 24 | 8 | total length | length of the whole byte string; identical in every page of the chain. For a version chain: the batch's total record-stream bytes |
+| 24 | 8 | total length | length of the whole byte string; identical in every page of the chain. For a version chain: the batch's total record-stream bytes. For a streamed chain (flags bit 1): on page *i* the field holds instead the cumulative length `min(total, (i+1) × 4032)` — the bytes stored up to and including this page — so the last page's field is the total itself (`08-streaming-api.md` section 3.2) |
 | 32 | 8 | previous batch head | version chains only, and only on a batch's first page: PageID of the next older batch's head; 0 = no older batch. Zero for every other chain kind and on non-first pages |
 | 40 | 20 | reserved | zero |
 | 60 | 4 | checksum | CRC-32C of the whole page with this field zeroed |
@@ -163,6 +163,14 @@ version (`01`), a key's bytes never change, and separator
 strings are never edited in place (section 4.3). A chain is
 therefore created whole, referenced, read, and eventually freed
 whole (section 5.3); it is never updated, split, or compacted.
+The streamed chain (section 2.1, flags bit 1) varies only the
+timing of the writes, not their once-ness: its pages are still
+each written exactly once with final content, but at their
+individual publications, spread over the creating stream's
+life — the refinement at the end of this section states the
+rule in its general form (**no published overflow page is ever
+modified**), of which the whole-chain case above is the
+instance where publication is simultaneous.
 
 One field is excepted, for version chains only: the
 **previous-batch head of a batch's first page** (section 2.1)
@@ -184,6 +192,25 @@ readers stream pages that cannot change under them, and the
 only synchronisation question — *may this chain still be
 read?* — is answered by MVCC visibility, not by latches
 (section 5.3).
+
+One refinement, for streamed chains only (flags bit 1,
+section 2.1): a value chain written by a `stream_put`
+(`08-streaming-api.md`) is assembled incrementally, so its
+pages are **published one at a time** — each when its
+successor is allocated, the last at the stream's
+`finish()` — and a page's content is final at its
+publication, not at its allocation. Before publication a
+page is private to the creating transaction: it is
+formatted and filled in its buffer-pool frame, and no
+cell and no published page names it except its
+predecessor's next pointer, which is set only as part of
+publishing the predecessor. The write-once rule above
+therefore reads, for every chain: **no published overflow
+page is ever modified** (the batch previous-batch field
+excepted). No reader can reach an unpublished page, so
+the refinement is invisible outside the creating
+transaction; chains written whole are published complete,
+exactly as above, and never carry bit 1.
 
 ### 2.3 Who owns a chain
 
@@ -615,6 +642,19 @@ by vacuum or by an undo batch copy under transaction ID 0
 no FPI before it, and it is the only post-publication write
 any overflow page ever receives.
 
+A streamed value chain (`08-streaming-api.md` section 3)
+is published under the same rule, spread over the
+stream's life: each page's first-publication `PageImage`
+is appended under the streaming transaction, in fill
+order, as the page becomes final (section 2.2's
+refinement). The footprint of a streamed chain is
+therefore identical in kind to a whole-written one's —
+one `PageImage` per page, nothing else — and `03` section
+2.7's account of incomplete chains covers a stream's
+partial chain without new words: it is a chain no
+committed version references, reclaimed by abort cleanup
+and the FSM rebuild.
+
 Three consequences worth stating:
 
 - **No multi-GB record exists.** The largest record in the log
@@ -762,6 +802,31 @@ continues) or observes the severed 0 and stops (the correct
 answer, since everything beyond the severing point was
 collectable, hence invisible to every live snapshot).
 
+**Enumerating a chain from its head.** Every freeing above —
+and vacuum's enumeration, which is the same walk split from
+its marking (section 5.4) — walks the chain from its head
+PageID alone, so the walk's page bound must come from the
+head page. For a chain written whole that is
+`ceil(total length / 4032)`, from the head's total-length
+field, exactly as section 7 states. For a **streamed chain**
+(flags bit 1, section 2.1) the head's field holds only the
+cumulative length of its own page, so that derivation would
+bound the walk at one page and leak the rest of the chain;
+the bound is instead the **file's page count** — an absolute
+ceiling no chain in the file can exceed, so a cyclic walk
+still terminates — and the walk ends on the first of a next
+pointer of 0, a page that is not an overflow image, or the
+bound. Those terminations are also what let the walk absorb
+a partial streamed chain: its unpublished tail is reached
+through its predecessor's published next pointer and ends
+the walk (its own next pointer is 0, or it was never written
+back and is not an overflow image at all), and the tail page
+itself, if the walk does not reach it, is the FSM rebuild's
+to reclaim (section 5.4). Walks that take the total from a
+referencing cell or descriptor — the strict reader of
+section 2.1 and every read path — are unaffected: their
+bound stays `ceil(total / 4032)`.
+
 Freeing itself is not WAL-logged, consistently with the FSM
 being derived state (`05` section 7): the durable facts (the
 cell is gone; the version is collected) are logged, and chain
@@ -889,7 +954,7 @@ here.
 | I/O error while writing a chain (including disk full, as an OS error) | `Error::Io`; the sticky-error policy of `03` section 1 poisons the Db, as for any WAL/page write failure |
 | Allocation reaches the end of the addressable file mid-chain | Treated as an I/O-class failure of the allocation (`Error::Io`); the partial chain is freed by the ensuing rollback |
 | Checksum failure reading an overflow page at runtime | `Error::Corrupt` — the page is not trusted, and (unlike recovery, section 5.1) the runtime has no mandate to repair pages in place |
-| Chain structure inconsistent (payload lengths do not sum to the total length; next pointer names a non-overflow page; walk exceeds the page count implied by the total length) | `Error::Corrupt`. The walk is bounded by `ceil(total length / 4032)` pages, so a cyclic chain is detected by the bound, never looped on forever |
+| Chain structure inconsistent (payload lengths do not sum to the total length; next pointer names a non-overflow page; walk exceeds the page count implied by the total length) | `Error::Corrupt`. The walk is bounded by `ceil(total length / 4032)` pages when the total comes from the referencing descriptor; a walk that starts from a chain head alone uses the head's declared total — or, for a streamed chain (flags bit 1), whose head declares only its cumulative length, the file's page count (section 5.3) — so a cyclic chain is detected by the bound, never looped on forever |
 | `Get` of a value larger than available memory | The storage layer streams correctly; assembling the API result can fail in the allocator (`std::bad_alloc`). This is a property of the API shape (section 6.2), not a storage error, and no enumerator is invented for it |
 | Crash at any point of a large write | Section 5.2: loser cleanup or winner completeness; no partial value is ever visible |
 
@@ -979,8 +1044,13 @@ Open decisions for the owner:
   2.1), and section 3.4's remaining role is the one it always
   had — the newest-version clause keeps spilled records at
   their 32-byte fixed part. No per-key version bound remains.
-- **OD-E — Streaming reads.** The API materializes results
-  (section 6.2). A future streaming or chunked `Get` would
-  change the public header and is out of this round's scope;
-  the storage layer's one-frame streaming (section 6.1) is
-  already the shape such an API would need.
+- **OD-E — Streaming reads and writes. DECIDED (owner,
+  2026-12-04): the streaming API is added.** The API
+  materializes results (section 6.2); the streaming
+  operations that complement it — `Tx::stream_put`,
+  `Tx::stream_get`, `Tx::stream_scan_range` — are
+  specified in `08-streaming-api.md`, built on this
+  document's one-frame streaming (section 6.1) and chain
+  machinery, with the one format refinement of
+  section 2.2 (publication finality for streamed chains).
+  The materializing operations keep their shape.

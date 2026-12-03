@@ -58,6 +58,13 @@ than implied.
   a small fixed per-transaction amount. Container capacity
   overallocation is not counted; the accounting is approximate
   by design (section 3.3).
+- **Stream state.** An open stream's fixed state
+  (`08-streaming-api.md`): a put stream's inline prefix buffer
+  (1,024 bytes) and payload assembly buffer (4,032 bytes), a
+  read or scan stream's cursor and copied-out representation —
+  bounded by construction, independent of the payload's length,
+  and charged here, as bookkeeping. The payload bytes
+  themselves are not charged; see the not-charged list.
 - **Scan state.** While a `ScanRange` call runs: its cursor
   state (the current key copy and position) and the result
   entries accumulated inside the call, each charged at its key
@@ -80,6 +87,16 @@ memory at all):
   `frame_count` × 4 KiB, a separate configuration the host
   already controls. The pool is shared infrastructure, not the
   property of any transaction.
+- **Streamed payload bytes.** The bytes a `stream_put` has
+  accepted live in overflow chain pages — buffer-pool frames
+  while in flight, the DB file once written back — never in
+  retained transaction memory, so they are not charged at any
+  length (`08-streaming-api.md` section 6.1). A streamed value
+  consequently never enters the staged-payload path of
+  section 5 and never spills: there is nothing held to spill.
+  The bytes a `write` call passes through are a transient
+  operation copy, charged scoped for the call's duration as
+  above.
 - **The WAL.** The log manager's buffer and record assembly are
   fixed-size allocations bounded by the segment and record rules
   of `03`; the WAL's memory does not grow with transaction

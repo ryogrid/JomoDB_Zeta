@@ -17,6 +17,7 @@ The detailed designs live in the sibling documents:
 | `05-vacuum-and-fsm.md` | Free space map, vacuum algorithm and scheduling inputs |
 | `06-overflow-storage.md` | Overflow chains for oversized keys and values |
 | `07-memory-limit-and-spill.md` | Transaction memory budget (soft limit) and the spill file |
+| `08-streaming-api.md` | The streaming public API: `stream_put`, `stream_get`, `stream_scan_range` |
 
 ## 1. What changes and what does not
 
@@ -26,7 +27,11 @@ The detailed designs live in the sibling documents:
   same contract: `Db::open` / `Db::open_with_options` / `Db::begin` /
   `Db::shutdown`, `Tx::put` / `get` / `delete_` / `scan_range` /
   `commit` / `rollback`, the `Error` taxonomy, and
-  `std::expected<T, ErrorState>` returns. Existing host programs and the
+  `std::expected<T, ErrorState>` returns. (One deliberate
+  addition postdates this round: the streaming operations
+  `Tx::stream_put` / `stream_get` / `stream_scan_range` of
+  `08-streaming-api.md`, added by the owner's decision of
+  2026-12-04. They extend the list; nothing on it changes.) Existing host programs and the
   REPL (`jomodb-cli`) keep working without modification. Two
   points about the header itself, stated plainly. First, its size
   constants change value — the owner's decision of 2026-12-03:

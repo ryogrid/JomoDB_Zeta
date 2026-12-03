@@ -652,6 +652,17 @@ lookup against it.
   `Error::NotFound` and the transaction continues (unchanged);
   otherwise set the head version's deleter field to `T` and log
   the page change. No cell is inserted or removed by a delete.
+- **The streaming operations** (`08-streaming-api.md`) — no new
+  visibility or lock rules. `stream_put` acquires the key's
+  exclusive lock at open, as `Put` does, and its `finish()` is
+  a `Put` of the assembled value at that point in the operation
+  order, under 5.3's table. `stream_get` is `Get` with its
+  5.1 walk performed once, at open. `stream_scan_range` is
+  `ScanRange` with the walk performed per entry against the
+  snapshot and the staged overlay as of the stream's open.
+  What is specific to them — the one-stream rule, streamed
+  chain assembly, their error discipline — is specified in
+  `08`, not here.
 
 ### 5.3 The writer's view of the chain head
 
