@@ -88,6 +88,7 @@ struct Reader {
         return true;
     }
     bool done() const { return pos == bytes.size(); }
+    std::size_t remaining() const { return bytes.size() - pos; }
 };
 
 // The span list shared by Update and CLR bodies (03 sections 2.3
@@ -294,6 +295,12 @@ std::expected<DecodedRecord, ErrorState> decode_log_record(
                 !reader.u32(att_count)) {
                 return std::unexpected(ErrorState{Error::Corrupt});
             }
+            // A count read from the stream must fit in the
+            // bytes actually present (an ATT entry takes 25)
+            // before it sizes an allocation.
+            if (att_count > reader.remaining() / 25) {
+                return std::unexpected(ErrorState{Error::Corrupt});
+            }
             record.att.clear();
             record.att.reserve(att_count);
             for (std::uint32_t i = 0; i < att_count; ++i) {
@@ -308,6 +315,9 @@ std::expected<DecodedRecord, ErrorState> decode_log_record(
                 record.att.push_back(entry);
             }
             if (!reader.u32(dpt_count)) {
+                return std::unexpected(ErrorState{Error::Corrupt});
+            }
+            if (dpt_count > reader.remaining() / 16) {
                 return std::unexpected(ErrorState{Error::Corrupt});
             }
             record.dpt.clear();
@@ -339,6 +349,9 @@ std::expected<DecodedRecord, ErrorState> decode_log_record(
                 record.chunk_index >= record.chunk_count ||
                 (final_flag == 1) !=
                     (record.chunk_index + 1 == record.chunk_count)) {
+                return std::unexpected(ErrorState{Error::Corrupt});
+            }
+            if (entry_count > reader.remaining() / 6) {
                 return std::unexpected(ErrorState{Error::Corrupt});
             }
             record.final_chunk = final_flag == 1;

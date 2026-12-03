@@ -912,6 +912,20 @@ std::expected<void, ErrorState> DbInner::republish_meta() {
 }
 
 std::expected<void, ErrorState> DbInner::write_meta_locked() {
+    // The meta page names state the WAL defines — the root page,
+    // the page count, the checkpoint and FSM snapshot LSNs — so
+    // every byte appended so far must be durable before the
+    // publish is: a crash in between would leave a durable meta
+    // page pointing into log bytes that never reached the disk,
+    // a state recovery cannot rebuild from (03 section 6.3).
+    // Checkpoint publishes arrive here already flushed (section
+    // 4.1 step 4), so this is a no-op for them; the allocation
+    // and root-change publishes of section 6.3 point 1 rely on
+    // it. A failure leaves the in-memory meta unpublished, which
+    // is exactly the rollback the callers already perform for a
+    // failed meta write.
+    auto flushed = log.flush_up_to(log.next_lsn());
+    if (!flushed) return flushed;
     // Keep the persisted counter fresh from the live one, so a
     // reopen resumes past every ID handed out so far (the log
     // scan at open is the other, dominant term of the seed).

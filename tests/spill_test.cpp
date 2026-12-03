@@ -426,6 +426,107 @@ void abort_after_spill() {
 }
 
 // ------------------------------------------------------------------
+// Recovery erases a batch-resident loser: a transaction whose
+// commit fails in phase 1 (damaged spill file, the vacuum
+// suite's construction) leaves its "k" version in the chain,
+// published aborted and un-undone; later committed updates
+// spill that record into a batch; the next open's recovery
+// undo must remove it there — by batch copy (04 section 6.3)
+// — not just versions that sit in the leaf.
+// ------------------------------------------------------------------
+void recovery_erases_batch_resident_loser() {
+    const std::string base = scratch_path("batchloser");
+    cleanup(base);
+    const std::string conf = base + ".test.conf";
+    write_text_file(conf,
+                    "memory.transaction_limit_bytes = 1000000\n"
+                    "vacuum.interval_seconds = 0\n"
+                    "vacuum.dead_percent_threshold = 0\n"
+                    "vacuum.delete_threshold = 0\n");
+    TxId loser = 0;
+    {
+        auto db = Db::open_with_options(base,
+                                        Options{.config_path = conf});
+        CHECK(db.has_value());
+        if (!db) return;
+        Db& d = db.value();
+        commit_put(d, "k", bytes_of("base...."));
+        const std::vector<std::byte> big(2'000'000, std::byte(0x5A));
+        auto tx = d.begin();
+        CHECK(tx.has_value());
+        if (!tx) return;
+        // The small update is memory-staged and applied at call
+        // time; the oversized one spill-stages and defers to
+        // commit phase 1.
+        CHECK(tx.value().put("k", bytes_of("planted!")).has_value());
+        CHECK(tx.value().put("big", big).has_value());
+        std::string spill;
+        const std::filesystem::path dir =
+            std::filesystem::path(base).parent_path();
+        const std::string prefix =
+            std::filesystem::path(base).filename().string() + ".spill.";
+        for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+            const std::string name = entry.path().filename().string();
+            if (name.starts_with(prefix)) {
+                spill = entry.path().string();
+                loser = static_cast<TxId>(
+                    std::stoull(name.substr(prefix.size())));
+            }
+        }
+        CHECK(!spill.empty());
+        CHECK(loser != 0);
+        if (!spill.empty()) {
+            CHECK(::truncate(spill.c_str(), 0) == 0);
+        }
+        auto committed = tx.value().commit();
+        CHECK(!committed.has_value());
+        if (!committed) {
+            CHECK(committed.error().error == Error::Io);
+        }
+        // The loser's version is invisible already; only its
+        // aborted status keeps it so.
+        auto seed = committed_get(d, "k");
+        CHECK(seed && as_string(*seed) == "base....");
+        // Later committed updates push the loser's record down
+        // the chain and into spill batches.
+        for (int i = 0; i < 150; ++i) {
+            commit_put(d, "k", bytes_of(value_of(100 + i)));
+        }
+        CHECK(d.shutdown().has_value());
+    }
+    {
+        // The reopen's recovery undo is what removes the
+        // record; afterwards no trace of the loser remains
+        // anywhere in the logical chain, and the newest
+        // committed value is the head.
+        auto db = Db::open(base);
+        CHECK(db.has_value());
+        if (!db) return;
+        auto got = committed_get(db.value(), "k");
+        CHECK(got && as_string(*got) == value_of(249));
+        CHECK(committed_not_found(db.value(), "big"));
+        CHECK(db.value().shutdown().has_value());
+    }
+    {
+        auto inner = open_inner(base);
+        DbInner& in = *inner;
+        bool loser_seen = false;
+        for (const auto& info : chain_of(in, "k")) {
+            if (info.creator == loser) loser_seen = true;
+        }
+        for (const auto& batch : batches_of(in, "k")) {
+            for (const auto& record : batch.records) {
+                if (record.creator == loser) loser_seen = true;
+            }
+        }
+        CHECK(!loser_seen);
+        check_tree_clean(in);
+        CHECK(in.shutdown().has_value());
+    }
+    cleanup(base);
+}
+
+// ------------------------------------------------------------------
 // Vacuum whole-batch rounding under a pinned snapshot
 // ------------------------------------------------------------------
 void vacuum_whole_batch_rounding() {
@@ -802,6 +903,7 @@ void fsm_batch_figures() {
 int main() {
     spill_and_snapshot_reads();
     abort_after_spill();
+    recovery_erases_batch_resident_loser();
     vacuum_whole_batch_rounding();
     crash_mid_spill();
     spill_with_splits();

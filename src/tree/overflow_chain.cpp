@@ -213,6 +213,14 @@ std::expected<PageId, ErrorState> OverflowChains::write_chain_streaming(
 std::expected<std::vector<std::byte>, ErrorState> OverflowChains::read_chain(
     PageId head, std::uint64_t total_length, std::uint16_t kind) const {
     if (head == kNoPage || total_length == 0) return corrupt();
+    // The declared total comes from an on-disk descriptor: a
+    // corrupt one must not size the allocation below before a
+    // single page is validated. A chain's pages all live in
+    // this database file, so no chain can declare more payload
+    // than the whole file could hold.
+    if (total_length > db_.page_count() * kOverflowPayloadSize) {
+        return corrupt();
+    }
     const std::uint64_t page_count =
         (total_length + kOverflowPayloadSize - 1) / kOverflowPayloadSize;
     std::vector<std::byte> out;
@@ -435,6 +443,12 @@ std::expected<BatchContents, ErrorState> OverflowChains::read_batch(
         if (first) {
             total = page.total_length();
             if (total == 0) return corrupt();
+            // As in read_chain: the batch's declared total
+            // comes from disk and must be plausible for this
+            // file before it sizes anything.
+            if (total > db_.page_count() * kOverflowPayloadSize) {
+                return corrupt();
+            }
             out.previous_batch_head = page.previous_batch_head();
             bytes.reserve(static_cast<std::size_t>(total));
             first = false;

@@ -324,6 +324,51 @@ void hot_key_updates_unbounded() {
     cleanup(base);
 }
 
+// Interposed delete (01 sections 2 and 5.1): a transaction
+// whose snapshot predates the current head deletes the key —
+// the delete is applied to the newest version standing, whose
+// creator committed after the deleter's snapshot. The deleter's
+// own reads must still see the key as absent: the walk's
+// deleter-reject (deleter == reader) stops at that head and
+// never falls back to the version the snapshot can see.
+// (Regression: the walk once evaluated the creator test first
+// and skipped the interposed head, returning the pre-snapshot
+// value to the deleter's Get and ScanRange; found by
+// fuzz_ops_test seed 3.)
+void interposed_delete_hides_key() {
+    const std::string base = scratch_path("interposed");
+    cleanup(base);
+    auto db = Db::open(base);
+    CHECK(db.has_value());
+    if (!db) return;
+    commit_put(db.value(), "K", "v0");
+    auto reader = db.value().begin();  // snapshot: K = v0
+    CHECK(reader.has_value());
+    if (!reader) return;
+    commit_put(db.value(), "K", "v1");  // new head, after snapshot
+    CHECK(reader.value().delete_("K").has_value());
+    auto got = reader.value().get("K");
+    CHECK(!got && got.error().error == Error::NotFound);
+    auto entries = reader.value().scan_range("", "");
+    CHECK(entries.has_value());
+    if (entries) {
+        bool seen = false;
+        for (const auto& e : entries.value()) seen |= e.key == "K";
+        CHECK(!seen);
+    }
+    CHECK(reader.value().commit().has_value());
+    // And the delete itself stands for later transactions.
+    auto fresh = db.value().begin();
+    CHECK(fresh.has_value());
+    if (fresh) {
+        auto got2 = fresh.value().get("K");
+        CHECK(!got2 && got2.error().error == Error::NotFound);
+        CHECK(fresh.value().commit().has_value());
+    }
+    CHECK(db.value().shutdown().has_value());
+    cleanup(base);
+}
+
 }  // namespace
 
 int main() {
@@ -332,6 +377,7 @@ int main() {
     status_table_outcomes();
     oldest_snapshot_registry();
     hot_key_updates_unbounded();
+    interposed_delete_hides_key();
     if (failures == 0) {
         std::printf("mvcc_test: all checks passed\n");
         return 0;

@@ -196,8 +196,21 @@ std::uint16_t TreePage::high_key_length() const {
 }
 
 std::span<const std::byte> TreePage::high_key() const {
-    return std::span<const std::byte>(image_)
-        .subspan(kHeaderSize, high_key_length());
+    // The stored length is an on-page field: a damaged page can
+    // claim more bytes than the page holds. Clamp to the page —
+    // a well-formed page's high key always fits, so the clamp is
+    // a no-op there, and a damaged page yields a truncated (but
+    // in-bounds) span instead of an out-of-page view. The same
+    // defensive clamping is applied throughout the cell parsing
+    // below (slot_offset, cell_size_at, cell_content, leaf_cell,
+    // internal_cell): the parsers run on pages whose damage the
+    // open path deliberately tolerates (03 section 3.2), so no
+    // on-page count, offset, or length may be trusted past the
+    // page end.
+    const std::size_t stored = std::min<std::size_t>(
+        high_key_length(), kPageSize - kHeaderSize);
+    return std::span<const std::byte>(image_).subspan(kHeaderSize,
+                                                      stored);
 }
 
 std::uint64_t TreePage::high_key_total_length() const {
@@ -234,36 +247,68 @@ bool TreePage::fits(std::size_t cell_content_size) const {
 }
 
 std::uint16_t TreePage::slot_offset(std::size_t slot) const {
-    return load_u16(image_, slots_begin() + kSlotSize * slot);
+    // The slot array's position derives from on-page fields (the
+    // high-key length and, through the caller's loop bound, the
+    // cell count); on a damaged page the entry can fall outside
+    // the page. Report offset 0 then — parsing proceeds on
+    // in-bounds bytes (the header, misread as a cell) and the
+    // damage surfaces through the ordinary value checks, never
+    // through an out-of-page read.
+    const std::size_t pos = slots_begin() + kSlotSize * slot;
+    if (pos + kSlotSize > kPageSize) return 0;
+    return load_u16(image_, pos);
 }
 
 void TreePage::write_slot(std::size_t slot, std::uint16_t offset) {
-    store_u16(image_, slots_begin() + kSlotSize * slot, offset);
+    const std::size_t pos = slots_begin() + kSlotSize * slot;
+    if (pos + kSlotSize > kPageSize) return;
+    store_u16(image_, pos, offset);
 }
 
 std::size_t TreePage::cell_size_at(std::uint16_t offset) const {
+    // The offset comes from the slot array and the length fields
+    // from the cell itself — both are on-page data. A cell whose
+    // fixed part does not fit at its offset, or whose declared
+    // stored bytes run past the page end, is damaged: report
+    // only what genuinely remains in the page.
+    if (offset >= kPageSize) return 0;
+    const std::size_t remaining = kPageSize - offset;
     if (type() == PageType::kLeaf) {
+        if (remaining < kLeafCellOverhead) return 0;
         const std::uint64_t k = load_u64(image_, offset + kLeafOffKeyLength);
         const PageId k_head = load_u64(image_, offset + kLeafOffKeyChainHead);
         const std::uint64_t v =
             load_u64(image_, offset + kLeafOffValueLength);
         const PageId v_head =
             load_u64(image_, offset + kLeafOffValueChainHead);
-        return kLeafCellOverhead + leaf_stored_key_size(k, k_head) +
-               leaf_stored_value_size(v, v_head);
+        const std::size_t size =
+            kLeafCellOverhead +
+            std::min(leaf_stored_key_size(k, k_head), kPageSize) +
+            std::min(leaf_stored_value_size(v, v_head), kPageSize);
+        return std::min(size, remaining);
     }
+    if (remaining < kInternalCellOverhead) return 0;
     const std::uint64_t total = load_u64(image_, offset + kIntOffTotalLength);
-    return kInternalCellOverhead + internal_stored_size(total);
+    return std::min(kInternalCellOverhead + internal_stored_size(total),
+                    remaining);
 }
 
 std::span<const std::byte> TreePage::cell_content(std::size_t slot) const {
     const std::uint16_t off = slot_offset(slot);
+    // slot_offset and cell_size_at are both page-bounded, so the
+    // subspan is always inside the page.
     return std::span<const std::byte>(image_).subspan(off, cell_size_at(off));
 }
 
 TreePage::LeafCell TreePage::leaf_cell(std::size_t slot) const {
     const std::span<const std::byte> content = cell_content(slot);
     LeafCell cell;
+    if (content.size() < kLeafCellOverhead) {
+        // The cell's fixed part does not fit in the page (damaged
+        // slot offset or length fields): decode as an empty cell
+        // rather than reading past the content.
+        return cell;
+    }
     cell.key_length = load_u64(content, kLeafOffKeyLength);
     cell.key_chain_head = load_u64(content, kLeafOffKeyChainHead);
     cell.value_length = load_u64(content, kLeafOffValueLength);
@@ -271,10 +316,18 @@ TreePage::LeafCell TreePage::leaf_cell(std::size_t slot) const {
     cell.creator = load_u64(content, kLeafOffCreator);
     cell.deleter = load_u64(content, kLeafOffDeleter);
     cell.version_chain_head = load_u64(content, kLeafOffVersionChainHead);
+    // The stored sizes derive from the declared total lengths:
+    // on a damaged page they can exceed the bytes the cell
+    // actually has in the page. Clamp both spans to the content
+    // (a well-formed cell never triggers the clamp) so the
+    // returned views always stay inside the page.
+    const std::size_t avail = content.size() - kLeafCellOverhead;
     const std::size_t stored_key =
-        leaf_stored_key_size(cell.key_length, cell.key_chain_head);
-    const std::size_t stored_value =
-        leaf_stored_value_size(cell.value_length, cell.value_chain_head);
+        std::min(leaf_stored_key_size(cell.key_length, cell.key_chain_head),
+                 avail);
+    const std::size_t stored_value = std::min(
+        leaf_stored_value_size(cell.value_length, cell.value_chain_head),
+        avail - stored_key);
     cell.key = content.subspan(kLeafCellOverhead, stored_key);
     cell.value = content.subspan(kLeafCellOverhead + stored_key,
                                  stored_value);
@@ -284,11 +337,18 @@ TreePage::LeafCell TreePage::leaf_cell(std::size_t slot) const {
 TreePage::InternalCell TreePage::internal_cell(std::size_t slot) const {
     const std::span<const std::byte> content = cell_content(slot);
     InternalCell cell;
+    if (content.size() < kInternalCellOverhead) {
+        // As in leaf_cell: a fixed part that does not fit means
+        // a damaged page; decode as an empty cell.
+        return cell;
+    }
     cell.key_length = load_u64(content, kIntOffTotalLength);
     cell.key_chain_head = load_u64(content, kIntOffChainHead);
     cell.child = load_u64(content, kIntOffChild);
-    cell.key = content.subspan(kInternalCellOverhead,
-                               internal_stored_size(cell.key_length));
+    cell.key = content.subspan(
+        kInternalCellOverhead,
+        std::min(internal_stored_size(cell.key_length),
+                 content.size() - kInternalCellOverhead));
     return cell;
 }
 
@@ -299,8 +359,20 @@ bool TreePage::insert_cell(std::size_t pos,
         if (!fits(content.size())) return false;
         compact();
     }
+    if (content.size() > content_start()) {
+        // The content cannot start below offset 0; on a damaged
+        // page (a content_start field smaller than the cell)
+        // refuse the insert rather than computing a wrapped
+        // start and copying out of page.
+        return false;
+    }
     const std::uint16_t new_start = static_cast<std::uint16_t>(
         content_start() - content.size());
+    if (new_start < slots_begin() + kSlotSize * cell_count()) {
+        // The new content would overwrite the slot array: the
+        // page's layout fields disagree (damage), refuse.
+        return false;
+    }
     std::copy(content.begin(), content.end(),
               image_.begin() + static_cast<std::ptrdiff_t>(new_start));
     for (std::size_t i = cell_count(); i > pos; --i) {
@@ -351,12 +423,28 @@ bool TreePage::insert_leaf_cell(std::size_t pos,
 
 void TreePage::set_leaf_deleter(std::size_t slot, TxId deleter) {
     assert(slot < cell_count());
-    store_u64(image_, slot_offset(slot) + kLeafOffDeleter, deleter);
+    // Refuse when the slot ENTRY itself lies outside the page:
+    // slot_offset() reports its 0 sentinel then, and writing at
+    // 0 + field offset would land in the page header. A slot
+    // entry that is in the page but whose offset points at
+    // damaged content is the separate case the bounds check
+    // below covers.
+    const std::size_t entry = slots_begin() + kSlotSize * slot;
+    if (entry + kSlotSize > kPageSize) return;  // damaged page
+    const std::size_t at = slot_offset(slot) + kLeafOffDeleter;
+    if (at + sizeof(std::uint64_t) > kPageSize) return;  // damaged page
+    store_u64(image_, at, deleter);
 }
 
 void TreePage::set_leaf_version_chain_head(std::size_t slot, PageId head) {
     assert(slot < cell_count());
-    store_u64(image_, slot_offset(slot) + kLeafOffVersionChainHead, head);
+    // As in set_leaf_deleter: an out-of-page slot entry means
+    // slot_offset() is the 0 sentinel, not a real cell offset.
+    const std::size_t entry = slots_begin() + kSlotSize * slot;
+    if (entry + kSlotSize > kPageSize) return;  // damaged page
+    const std::size_t at = slot_offset(slot) + kLeafOffVersionChainHead;
+    if (at + sizeof(std::uint64_t) > kPageSize) return;  // damaged page
+    store_u64(image_, at, head);
 }
 
 bool TreePage::insert_internal_cell(std::size_t pos,
@@ -379,7 +467,14 @@ bool TreePage::insert_internal_cell(std::size_t pos,
 bool TreePage::set_leftmost_child(PageId child) {
     if (cell_count() > 0) {
         // The pseudo-cell's content size is fixed; overwrite in place.
-        store_u64(image_, slot_offset(0) + kIntOffChild, child);
+        // Refuse when slot 0's ENTRY itself lies outside the
+        // page (slot_offset() would report its 0 sentinel and
+        // the write would land in the page header).
+        const std::size_t entry = slots_begin();
+        if (entry + kSlotSize > kPageSize) return false;
+        const std::size_t at = slot_offset(0) + kIntOffChild;
+        if (at + sizeof(std::uint64_t) > kPageSize) return false;
+        store_u64(image_, at, child);
         return true;
     }
     std::array<std::byte, kInternalCellOverhead> content{};
@@ -492,8 +587,13 @@ void OverflowPage::set_previous_batch_head(PageId head) {
 }
 
 std::span<const std::byte> OverflowPage::payload() const {
-    return std::span<const std::byte>(image_)
-        .subspan(kOvOffPayload, payload_length());
+    // The payload length is an on-page field; clamp it to the
+    // payload area so a damaged page cannot produce a view past
+    // the page end (a well-formed page never triggers the clamp).
+    const std::size_t stored =
+        std::min<std::size_t>(payload_length(), kOverflowPayloadSize);
+    return std::span<const std::byte>(image_).subspan(kOvOffPayload,
+                                                      stored);
 }
 
 bool verify_page_checksum(std::span<const std::byte, kPageSize> image) {
@@ -515,15 +615,22 @@ void TreePage::compact() {
     const std::size_t count = cell_count();
     std::vector<std::uint16_t> new_offsets(count);
     PageImage scratch{};
-    std::uint16_t write = static_cast<std::uint16_t>(kPageSize);
+    std::size_t write = kPageSize;
     for (std::size_t i = 0; i < count; ++i) {
         const std::uint16_t off = slot_offset(i);
         const std::size_t size = cell_size_at(off);
-        write = static_cast<std::uint16_t>(write - size);
+        if (size > write) {
+            // The live cells claim more bytes than the page
+            // holds (damaged count/offset/length fields): leave
+            // the page untouched rather than wrapping the write
+            // cursor out of the scratch image.
+            return;
+        }
+        write -= size;
         std::copy(image_.begin() + off,
                   image_.begin() + static_cast<std::ptrdiff_t>(off + size),
-                  scratch.begin() + write);
-        new_offsets[i] = write;
+                  scratch.begin() + static_cast<std::ptrdiff_t>(write));
+        new_offsets[i] = static_cast<std::uint16_t>(write);
     }
     std::copy(scratch.begin() + write, scratch.begin() + kPageSize,
               image_.begin() + write);

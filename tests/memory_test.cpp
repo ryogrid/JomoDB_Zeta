@@ -435,6 +435,180 @@ void limit_disabled() {
     cleanup(base);
 }
 
+// ------------------------------------------------------------------
+// Keys at or above the spill granularity (07 sections 5-6):
+// the key itself spill-stages as a key-only record, and the
+// staged-key operations stream it from the spill file —
+// equality (chunked, over the 8 KiB compare chunks), ordering
+// against scan bounds, pairwise staged comparison, and
+// materialisation into scan results.
+// ------------------------------------------------------------------
+void huge_key_spill_staging() {
+    const std::string base = scratch_path("hugekey");
+    cleanup(base);
+    Db db = create_db(base, Options{});
+    const std::string key_a(1'048'589, 'a');
+    const std::string key_b(1'048'589, 'b');  // same length as a
+    const std::string key_c(1'049'113, 'c');  // different length
+    const std::vector<std::byte> va = {std::byte('v'), std::byte('a')};
+    const std::vector<std::byte> va2 = {std::byte('v'), std::byte('A')};
+    const std::vector<std::byte> vb = {std::byte('v'), std::byte('b')};
+    const std::vector<std::byte> vc = {std::byte('v'), std::byte('c')};
+    {
+        auto tx = db.begin();
+        CHECK(tx.has_value());
+        CHECK(tx.value().put(key_a, va).has_value());
+        CHECK(tx.value().put(key_b, vb).has_value());
+        CHECK(tx.value().put(key_c, vc).has_value());
+        // All three keys spill-staged (key-only records).
+        CHECK(exists(spill_path(base, 1)));
+        // Own reads stream the staged keys from the spill file.
+        CHECK(get_bytes(tx.value(), key_a) == va);
+        CHECK(get_bytes(tx.value(), key_b) == vb);
+        // A bounded scan orders the spilled keys against its
+        // bounds by streaming comparison: only key_a falls in
+        // ["a", "b").
+        auto ranged = tx.value().scan_range("a", "b");
+        CHECK(ranged.has_value());
+        if (ranged) {
+            CHECK(ranged.value().size() == 1);
+            if (ranged.value().size() == 1) {
+                CHECK(ranged.value()[0].key.size() == key_a.size());
+                CHECK(ranged.value()[0].value == va);
+            }
+        }
+        // A second put to key_a: the scan overlay compares the
+        // staged entries pairwise (both keys spilled, equal and
+        // unequal), and the newest entry wins.
+        CHECK(tx.value().put(key_a, va2).has_value());
+        CHECK(get_bytes(tx.value(), key_a) == va2);
+        auto all = tx.value().scan_range("", "");
+        CHECK(all.has_value());
+        if (all) {
+            CHECK(all.value().size() == 3);
+            for (const auto& entry : all.value()) {
+                if (entry.key.size() == key_a.size() &&
+                    entry.key[0] == 'a') {
+                    CHECK(entry.value == va2);
+                }
+            }
+        }
+        CHECK(tx.value().commit().has_value());
+    }
+    CHECK(!exists(spill_path(base, 1)));
+    CHECK(committed_get(db, key_a) == va2);
+    CHECK(committed_get(db, key_b) == vb);
+    CHECK(committed_get(db, key_c) == vc);
+    CHECK(db.shutdown().has_value());
+    cleanup(base);
+}
+
+// ------------------------------------------------------------------
+// A delete_ of an oversized key spill-stages its key-only
+// record too (07 section 5.2): the staged delete is found by
+// streaming comparison, and the key is gone after commit.
+// ------------------------------------------------------------------
+void huge_key_delete_spill() {
+    const std::string base = scratch_path("hugedel");
+    cleanup(base);
+    Db db = create_db(base, Options{});
+    const std::string key_d(1'048'600, 'd');
+    const std::vector<std::byte> vd = {std::byte('v'), std::byte('d')};
+    {
+        auto tx = db.begin();
+        CHECK(tx.has_value());
+        CHECK(tx.value().put(key_d, vd).has_value());
+        CHECK(tx.value().commit().has_value());
+    }
+    CHECK(committed_get(db, key_d) == vd);
+    {
+        auto tx = db.begin();
+        CHECK(tx.has_value());
+        CHECK(tx.value().delete_(key_d).has_value());
+        // TxIds so far: 1 = the seed put, 2 = the verification
+        // read above, 3 = this delete.
+        CHECK(exists(spill_path(base, 3)));
+        CHECK(get_bytes(tx.value(), key_d) == std::nullopt);
+        CHECK(tx.value().commit().has_value());
+    }
+    CHECK(committed_get(db, key_d) == std::nullopt);
+    CHECK(db.shutdown().has_value());
+    cleanup(base);
+}
+
+// ------------------------------------------------------------------
+// Key and value both at the granularity, under a limit too
+// small to admit the value: one Put-payload record serves both
+// references (07 section 6.3), and commit's deferred
+// application reads both back whole.
+// ------------------------------------------------------------------
+void key_and_value_both_spill() {
+    const std::string base = scratch_path("bothspill");
+    cleanup(base);
+    Db db = create_db(base, options_with_limit(base, 1024));
+    const std::string key_e(1'048'590, 'e');
+    const auto big = pattern(1'048'576, 77);
+    {
+        auto tx = db.begin();
+        CHECK(tx.has_value());
+        CHECK(tx.value().put(key_e, big).has_value());
+        CHECK(exists(spill_path(base, 1)));
+        CHECK(get_bytes(tx.value(), key_e) == big);
+        CHECK(tx.value().commit().has_value());
+    }
+    CHECK(committed_get(db, key_e) == big);
+    CHECK(db.shutdown().has_value());
+    cleanup(base);
+}
+
+// ------------------------------------------------------------------
+// A spill record damaged under the transaction (07 section
+// 6.3's sanity check): the next staged read reports an I/O
+// failure — never database corruption — and the transaction
+// rolls back, unlinking the file.
+// ------------------------------------------------------------------
+void corrupt_spill_record_header() {
+    const std::string base = scratch_path("corruptspill");
+    cleanup(base);
+    Db db = create_db(base, Options{});
+    const std::string key_f(1'048'591, 'f');
+    const std::vector<std::byte> vf = {std::byte('v'), std::byte('f')};
+    auto tx = db.begin();
+    CHECK(tx.has_value());
+    if (!tx) return;
+    CHECK(tx.value().put(key_f, vf).has_value());
+    const std::string spill = spill_path(base, 1);
+    CHECK(exists(spill));
+    {
+        // The first record starts right after the 24-byte file
+        // header; its first field is the key length. Flip its
+        // low byte: the reference no longer describes the
+        // record it lands on.
+        std::fstream io(spill,
+                        std::ios::binary | std::ios::in | std::ios::out);
+        CHECK(io.good());
+        io.seekg(24);
+        char byte = 0;
+        io.get(byte);
+        io.seekp(24);
+        io.put(static_cast<char>(byte ^ 0xFF));
+        io.flush();
+        CHECK(io.good());
+    }
+    auto got = tx.value().get(key_f);
+    CHECK(!got);
+    if (!got) CHECK(got.error().error == Error::Io);
+    // The I/O error already terminated the transaction (07
+    // section 9.2): a rollback now reports TxNotActive, and the
+    // terminal transition unlinked the spill file.
+    auto rolled = tx.value().rollback();
+    CHECK(!rolled);
+    if (!rolled) CHECK(rolled.error().error == Error::TxNotActive);
+    CHECK(!exists(spill));
+    CHECK(db.shutdown().has_value());
+    cleanup(base);
+}
+
 }  // namespace
 
 int main() {
@@ -445,6 +619,10 @@ int main() {
     abort_discards_spilled();
     open_time_cleanup();
     limit_disabled();
+    huge_key_spill_staging();
+    huge_key_delete_spill();
+    key_and_value_both_spill();
+    corrupt_spill_record_header();
     if (failures == 0) {
         std::printf("memory_test: all checks passed\n");
         return 0;

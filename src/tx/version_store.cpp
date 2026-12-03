@@ -65,6 +65,21 @@ VersionStore::WalkResult VersionStore::walk_segment(
     const std::vector<Version>& segment, TxId self,
     std::uint64_t snapshot) const {
     for (const Version& version : segment) {
+        // Self-delete, evaluated before the creator test: when
+        // the reader itself deleted this version, the key is
+        // absent for the reader and the walk stops (01 section
+        // 5.1) — even when the version's creator is not visible
+        // to the reader's snapshot. That is exactly the
+        // interposed head of section 2: the delete was applied
+        // to the newest version standing, not to the newest
+        // version the snapshot can see, so the reader must not
+        // fall back to an older version its snapshot does see.
+        // (The deleter != 0 guard keeps the self == 0
+        // inspection reader — recovery's and the checker's —
+        // from reading every unmarked version as self-deleted.)
+        if (version.deleter != 0 && version.deleter == self) {
+            return WalkResult{WalkOutcome::kAbsent, {}};
+        }
         // Creator test (01 section 5.1): own version, or a
         // creator committed at or before the snapshot. Anything
         // else — active, aborted, committed later — is not
@@ -76,15 +91,10 @@ VersionStore::WalkResult VersionStore::walk_segment(
         // Deleter test: no mark, or a mark that does not apply
         // to this snapshot (the deleter is still active, aborted,
         // or committed after the snapshot) — the version stands.
+        // (The deleter == self case is the hoisted check above.)
         if (version.deleter == 0) {
             return WalkResult{WalkOutcome::kVisible,
                               representation_of(version)};
-        }
-        if (version.deleter == self) {
-            // The reader deleted the key itself: absent until it
-            // writes the key again, and the walk stops (01
-            // section 5.1).
-            return WalkResult{WalkOutcome::kAbsent, {}};
         }
         if (committed_by(inner_, version.deleter, snapshot)) {
             // Deleted as of the snapshot: absent, and the walk

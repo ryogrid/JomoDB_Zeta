@@ -13,6 +13,18 @@ endif()
 
 add_compile_options(-Wall -Wextra)
 
+# Code coverage (task F2): opt-in gcov instrumentation for
+# measuring how much of the library the test suite exercises.
+# OFF by default and the normal build is completely unaffected;
+# when ON, every target below is compiled and linked with
+# --coverage. Driven by tools/coverage.sh, which also summarizes
+# the results per file.
+option(JOMODB_COVERAGE "Build with gcov coverage instrumentation" OFF)
+if(JOMODB_COVERAGE)
+  add_compile_options(--coverage)
+  add_link_options(--coverage)
+endif()
+
 add_library(jomodb
   src/core/jomodb.cpp
   src/storage/file.cpp
@@ -107,12 +119,19 @@ add_test(NAME log_concurrency COMMAND jomodb-concurrency-test logmt)
 # restart, crash during recovery, the 03 section 6.5 meta
 # ladder, torn pages with/without a PageImage). All see src/
 # for the internal headers they exercise.
-foreach(test_name wal_fuzz boundary shutdown restart checkpoint overflow memory fsm scheduler vacuum spill)
+foreach(test_name wal_fuzz boundary shutdown restart checkpoint overflow memory fsm scheduler vacuum spill fuzz_ops fuzz_bytes)
   add_executable(jomodb-${test_name}-test tests/${test_name}_test.cpp)
   target_include_directories(jomodb-${test_name}-test PRIVATE src)
   target_link_libraries(jomodb-${test_name}-test PRIVATE jomodb)
   add_test(NAME ${test_name} COMMAND jomodb-${test_name}-test)
 endforeach()
+
+# Whole-database fuzzing (task F1): the operation-sequence model
+# fuzzer and the byte-level robustness fuzzer. Both are seeded
+# and deterministic; their campaigns are sized for a few minutes
+# of Debug ctest time, and the timeout keeps a hang (itself a
+# finding) from blocking the suite forever.
+set_tests_properties(fuzz_ops fuzz_bytes PROPERTIES TIMEOUT 900)
 
 # End-to-end REPL test (Phase 5): a pure driver that forks and
 # execs the jomodb-cli binary (found as a sibling of the test
