@@ -456,6 +456,19 @@ candidates from the FSM, so no cursor state needs to survive — the
 FSM *is* the progress record. A round that finds nothing to do
 still counts as a round for the interval timer.
 
+One implementation reading of the threshold above is worth
+pinning down: `vacuum.dead_percent_threshold` does double duty.
+As defined in this section it is the round *trigger* — the
+database-wide garbage share that makes a round due. The
+implementation also applies the same percent per page, as the
+*candidacy gate* that ranks a leaf into the round's rewrite
+list (its aggregate garbage against its own used bytes). The
+gate sets priority only, never coverage: a round's discovery
+sweep examines every remaining in-tree leaf regardless of the
+gate, so a leaf under the per-page percent is still collected
+in the round that reaches it — the gate decides what is
+rewritten first, not what is collectable.
+
 **Ordering with checkpoints.** When both are due, the scheduler
 runs vacuum *first*, then the checkpoint (the same rule is stated
 in `00-overview.md` section 6.1): the checkpoint then persists

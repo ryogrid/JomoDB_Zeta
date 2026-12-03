@@ -14,12 +14,14 @@
 //     so the snapshots the protocol then takes are empty and the
 //     redo point is the EndCheckpoint's own LSN.
 //
-// One step of the design's protocol is vacuous in this phase:
-// step 4's FsmSnapshot chunk records carry the free space map,
-// which does not exist yet (05-vacuum-and-fsm.md is a later
-// phase). No chunks are appended and the meta page's FSM
-// snapshot LSN stays 0, exactly as the sharp checkpoints of the
-// previous phase behaved.
+// Step 4 carries the free space map (05-vacuum-and-fsm.md
+// section 7): before the End record, the writer appends the
+// FSM's entry array as chunked FsmSnapshot records (03 section
+// 2.6) and the meta page publish names the chunk set's first
+// LSN, so an open can reload the map instead of rebuilding it
+// from scratch — the reachability correction runs either way
+// and bounds the damage a stale or torn snapshot can do to a
+// wasted walk.
 //
 // The caller serialises checkpoints of one instance against
 // each other (DbInner's checkpoint mutex): the protocol's steps
@@ -38,15 +40,25 @@ struct DbInner;
 
 enum class CheckpointMode { kSharp, kFuzzy };
 
-// What one completed checkpoint established — returned for the
+// What one checkpoint run established — returned for the
 // text log line and for tests that pin the truncation behaviour.
 struct CheckpointOutcome {
     Lsn begin_lsn = 0;        // the BeginCheckpoint record
     Lsn end_lsn = 0;          // the EndCheckpoint record
     Lsn redo_start_lsn = 0;   // the redo point it certifies
     Lsn log_start_lsn = 0;    // the log start after truncation
+    Lsn fsm_snapshot_lsn = 0;  // first FsmSnapshot chunk (0: none)
     std::size_t att_entries = 0;  // transactions in the snapshot
     std::size_t dpt_pages = 0;    // dirty pages in the snapshot
+    // A fuzzy run abandoned under 00 section 6.4: the
+    // scheduler's stop flag was seen before the End record was
+    // appended, so the run stopped cleanly — no End record, no
+    // meta publish, no truncation; the durable Begin stands
+    // alone, which analysis already tolerates. Only begin_lsn
+    // is meaningful in an abandoned outcome. Sharp runs never
+    // abandon (creation / recovery end / shutdown must
+    // complete).
+    bool abandoned = false;
 };
 
 // Runs one checkpoint of `mode` over `inner`, following 03

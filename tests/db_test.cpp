@@ -262,7 +262,13 @@ void options_and_allocator() {
             CHECK(selection.newest_copy == MetaCopy::kB);
         }
     }
-    // Reopening sees the grown page count and can allocate further.
+    // Reopening sees the grown page count and can allocate
+    // further. Page 3 was allocated but never published — no
+    // log record names it and nothing references it — so the
+    // open-time FSM rebuild (design-mvcc/05 section 7) has
+    // reclaimed it as Free, and the first allocation reuses it
+    // (05 section 5.5: reuse before extension, page count
+    // unmoved); the next allocation extends again.
     {
         auto inner = DbInner::open_existing(base, Options{});
         CHECK(inner.has_value());
@@ -271,7 +277,12 @@ void options_and_allocator() {
             CHECK(db.page_count() == 4);
             auto page = db.allocate_page();
             CHECK(page.has_value());
-            CHECK(page.value() == 4);
+            CHECK(page.value() == 3);
+            CHECK(db.page_count() == 4);
+            auto extended = db.allocate_page();
+            CHECK(extended.has_value());
+            CHECK(extended.value() == 4);
+            CHECK(db.page_count() == 5);
             CHECK(db.shutdown().has_value());
         }
     }

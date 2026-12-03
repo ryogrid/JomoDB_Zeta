@@ -18,6 +18,7 @@ add_library(jomodb
   src/storage/file.cpp
   src/storage/page.cpp
   src/storage/meta_page.cpp
+  src/storage/free_space_map.cpp
   src/storage/disk_manager.cpp
   src/storage/buffer_pool.cpp
   src/core/db_inner.cpp
@@ -30,6 +31,8 @@ add_library(jomodb
   src/tx/version_store.cpp
   src/tx/spill_file.cpp
   src/recovery/recovery.cpp
+  src/scheduler/scheduler.cpp
+  src/scheduler/vacuum.cpp
   src/core/tx.cpp
   src/common/config.cpp
   src/common/text_log.cpp)
@@ -104,7 +107,7 @@ add_test(NAME log_concurrency COMMAND jomodb-concurrency-test logmt)
 # restart, crash during recovery, the 03 section 6.5 meta
 # ladder, torn pages with/without a PageImage). All see src/
 # for the internal headers they exercise.
-foreach(test_name wal_fuzz boundary shutdown restart checkpoint overflow memory)
+foreach(test_name wal_fuzz boundary shutdown restart checkpoint overflow memory fsm scheduler vacuum)
   add_executable(jomodb-${test_name}-test tests/${test_name}_test.cpp)
   target_include_directories(jomodb-${test_name}-test PRIVATE src)
   target_link_libraries(jomodb-${test_name}-test PRIVATE jomodb)

@@ -2,8 +2,8 @@
 // sections 4 and 5, 00 sections 4 and 5.3):
 //
 //   - the fuzzy checkpoint component runs while transactions
-//     run (driven here through the configuration's WAL threshold
-//     trigger, which is how the commit path invokes it), and a
+//     run (driven by the scheduler's WAL threshold trigger and
+//     by synchronous run_task_now calls, 00 section 6), and a
 //     crash afterwards recovers exactly the committed model,
 //     with analysis starting at the checkpoint's Begin record;
 //   - log truncation actually unlinks whole segments below the
@@ -27,10 +27,12 @@
 // Plain main() + checks, in the style of the other suites.
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <optional>
 #include <string>
@@ -154,6 +156,102 @@ bool exists(const std::string& path) {
     return ::access(path.c_str(), F_OK) == 0;
 }
 
+// Since the scheduler round (00 section 6), checkpoints run
+// on the scheduler thread, driven by its interval /
+// WAL-threshold triggers — no commit runs one synchronously
+// any more. Scenarios that used to rely on a checkpoint inside
+// every commit now WAIT for the scheduler's checkpoints
+// instead: every completed checkpoint writes exactly one
+// "[checkpoint] done" line to the text log (after its End
+// record is durable and the meta page published), so counting
+// those lines in the log file is a precise, race-free
+// completion signal.
+int count_occurrences(const std::string& text,
+                      const std::string& needle) {
+    int count = 0;
+    std::size_t pos = 0;
+    while ((pos = text.find(needle, pos)) != std::string::npos) {
+        ++count;
+        pos += needle.size();
+    }
+    return count;
+}
+
+int checkpoints_done(const std::string& log_path) {
+    return count_occurrences(read_text_file(log_path),
+                             "[checkpoint] done");
+}
+
+// Polls until at least `at_least` checkpoints have completed
+// (their done lines are in the text log) or the deadline
+// passes; returns the final count.
+int wait_checkpoints_done(const std::string& log_path, int at_least,
+                          int timeout_ms = 30000) {
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(timeout_ms);
+    int count = checkpoints_done(log_path);
+    while (count < at_least &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        count = checkpoints_done(log_path);
+    }
+    return count;
+}
+
+// Waits until a checkpoint completes after a fresh trigger:
+// the caller's `nudge` appends at least one record (arming the
+// threshold trigger), and the helper watches the done count,
+// repeating the nudge until a completion lands after one. A
+// plain snapshot-and-wait is NOT sufficient: the completion it
+// waits for may already have happened before the snapshot —
+// consuming every append so far into its base — after which
+// nothing appends and no further checkpoint is ever triggered.
+// A completion observed after a nudge, in contrast, is
+// guaranteed fresh: it either began after the nudge's appends
+// or was in flight across them and consumed them into its
+// snapshots.
+bool wait_next_checkpoint(const std::string& log_path,
+                          const std::function<void()>& nudge) {
+    const int before = checkpoints_done(log_path);
+    for (int attempt = 0; attempt < 50; ++attempt) {
+        nudge();
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::milliseconds(3000);
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (checkpoints_done(log_path) > before) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    }
+    return false;
+}
+
+// Waits until the done count has been stable for `quiet_ms`:
+// no checkpoint is then in flight (a run in flight completes
+// within a fraction of that window at these loads, writing its
+// done line and resetting the clock) and none will start (no
+// appends are being made, so the threshold trigger stays
+// quiet). File copies taken after this wait are consistent
+// snapshots: the meta page in the copy names exactly the last
+// checkpoint whose records the copied log holds.
+int wait_checkpoints_quiet(const std::string& log_path, int quiet_ms) {
+    int last = checkpoints_done(log_path);
+    auto last_change = std::chrono::steady_clock::now();
+    const auto overall =
+        last_change + std::chrono::milliseconds(30000);
+    while (std::chrono::steady_clock::now() < overall) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        const int count = checkpoints_done(log_path);
+        if (count != last) {
+            last = count;
+            last_change = std::chrono::steady_clock::now();
+        } else if (std::chrono::steady_clock::now() - last_change >=
+                   std::chrono::milliseconds(quiet_ms)) {
+            return last;
+        }
+    }
+    return last;
+}
+
 std::string segment_path(const std::string& base, int index) {
     char suffix[32];
     std::snprintf(suffix, sizeof suffix, ".wal.%010d", index);
@@ -270,12 +368,12 @@ void direct_checkpoint_entry() {
 
 // ----------------------------------------------------------------
 // Fuzzy checkpoints under concurrent write load. The config's
-// WAL threshold (1 byte) makes every commit run a checkpoint
-// through DbInner::maybe_checkpoint, so checkpoints constantly
-// snapshot ATT/DPT state while other threads transact. The
-// committed model must survive a crash (files copied while the
-// database is open), and analysis of the frozen copy must start
-// at the named checkpoint's Begin record.
+// WAL threshold (1 byte) keeps the scheduler's checkpoint task
+// firing while the writer threads transact, so checkpoints
+// constantly snapshot ATT/DPT state under load. The committed
+// model must survive a crash (files copied while the database
+// is open), and analysis of the frozen copy must start at the
+// named checkpoint's Begin record.
 // ----------------------------------------------------------------
 void fuzzy_checkpoint_under_load() {
     const std::string base = scratch_path("load");
@@ -283,9 +381,12 @@ void fuzzy_checkpoint_under_load() {
     cleanup(base);
     cleanup(copy);
     const std::string conf = base + ".test.conf";
+    const std::string log_path = base + ".log";
     write_text_file(conf,
                     "checkpoint.interval_seconds = 0\n"
-                    "checkpoint.wal_threshold_bytes = 1\n");
+                    "checkpoint.wal_threshold_bytes = 1\n"
+                    "log.file = " +
+                        log_path + "\n");
 
     constexpr int kThreads = 4;
     constexpr int kKeysPerThread = 20;
@@ -322,6 +423,20 @@ void fuzzy_checkpoint_under_load() {
             }
         }
         CHECK(scan_all(db.value()) == model);
+        // Wait until at least three runtime checkpoints have
+        // completed on top of the creation one (four done lines
+        // in all): the frozen copy then certainly holds several
+        // runtime checkpoints, and — pages being dirtied
+        // continuously throughout the load — at least one of
+        // them snapshotted a non-empty DPT.
+        CHECK(wait_checkpoints_done(log_path, 4) >= 4);
+        // Let the scheduler go quiet before freezing the
+        // files: a checkpoint completing mid-copy would leave
+        // the copy's meta page naming an older checkpoint than
+        // the newest one in the copied log, and the analysis
+        // assertion below (which pins the two together) would
+        // fail on the mismatch.
+        wait_checkpoints_quiet(log_path, 2000);
         // Freeze the files mid-session (no shutdown): the copy
         // is the crash state.
         copy_db_files(base, copy);
@@ -380,20 +495,23 @@ void fuzzy_checkpoint_under_load() {
 }
 
 // ----------------------------------------------------------------
-// Truncation unlinks segments. Small (16 KiB) segments and a
-// checkpoint after every commit: after a few hundred commits
-// the log's early segments are gone, the meta page's log start
-// has advanced to a segment boundary past them, and only a
-// small tail of segments is retained.
+// Truncation unlinks segments. Small (16 KiB) segments and the
+// scheduler's threshold trigger firing throughout: after a few
+// hundred commits the log's early segments are gone, the meta
+// page's log start has advanced to a segment boundary past
+// them, and only a small tail of segments is retained.
 // ----------------------------------------------------------------
 void truncation_unlinks_segments() {
     const std::string base = scratch_path("truncate");
     cleanup(base);
     const std::string conf = base + ".test.conf";
+    const std::string log_path = base + ".log";
     write_text_file(conf,
                     "wal.segment_size_bytes = 16384\n"
                     "checkpoint.interval_seconds = 0\n"
-                    "checkpoint.wal_threshold_bytes = 1\n");
+                    "checkpoint.wal_threshold_bytes = 1\n"
+                    "log.file = " +
+                        log_path + "\n");
     constexpr int kKeys = 16;
     constexpr int kCommits = 400;
     std::map<std::string, std::string> model;
@@ -409,6 +527,10 @@ void truncation_unlinks_segments() {
             model[key] = value + std::to_string(i);
         }
         CHECK(scan_all(db.value()) == model);
+        // Runtime checkpoints definitely ran (the creation
+        // checkpoint plus at least one threshold one) before
+        // the shutdown checkpoint finalises the state.
+        CHECK(wait_checkpoints_done(log_path, 2) >= 2);
         CHECK(db.value().shutdown().has_value());
     }
     // Segment 1 is gone, the retained run is short, and the meta
@@ -446,18 +568,22 @@ void truncation_unlinks_segments() {
 // ----------------------------------------------------------------
 // An in-flight transaction pins truncation (03 section 5.1):
 // while the long transaction is open, checkpoints keep running
-// (one per filler commit) but the segment holding its first
-// record is never unlinked; once it commits and more log
-// accumulates, the segment goes.
+// (the scheduler's threshold trigger; the test waits for their
+// completion lines at the assertion points) but the segment
+// holding its first record is never unlinked; once it commits
+// and more log accumulates, the segment goes.
 // ----------------------------------------------------------------
 void inflight_tx_pins_truncation() {
     const std::string base = scratch_path("pin");
     cleanup(base);
     const std::string conf = base + ".test.conf";
+    const std::string log_path = base + ".log";
     write_text_file(conf,
                     "wal.segment_size_bytes = 16384\n"
                     "checkpoint.interval_seconds = 0\n"
-                    "checkpoint.wal_threshold_bytes = 1\n");
+                    "checkpoint.wal_threshold_bytes = 1\n"
+                    "log.file = " +
+                        log_path + "\n");
     const std::string filler_value(48, 'f');
     auto db = Db::open_with_options(base, Options{.config_path = conf});
     CHECK(db.has_value());
@@ -476,12 +602,12 @@ void inflight_tx_pins_truncation() {
         const std::vector<int> indices = segment_indices(base);
         return indices.empty() ? 0 : indices.back();
     };
-    for (int i = 0; tail_index() < 4 && i < 300; ++i) filler(1);
+    for (int i = 0; tail_index() < 4 && i < 1000; ++i) filler(1);
     CHECK(tail_index() >= 4);
     // Advance to a fresh tail segment, so the long transaction's
     // first record deterministically lands in it.
     int fresh_index = 0;
-    for (int i = 0; i < 300; ++i) {
+    for (int i = 0; i < 1000; ++i) {
         const int before = tail_index();
         filler(1);
         if (tail_index() > before) {
@@ -500,12 +626,25 @@ void inflight_tx_pins_truncation() {
     CHECK(long_tx.value()
               .put("pinned", bytes_of("pinned-value"))
               .has_value());
+    const int done_before = checkpoints_done(log_path);
     filler(30);
+    // A checkpoint definitely completed while the transaction
+    // was in flight, and the segment still stands.
+    CHECK(wait_checkpoints_done(log_path, done_before + 1) >
+          done_before);
     CHECK(exists(pinned_segment));  // pinned by the ATT term
     // Commit it; with more log volume the pin is released and a
-    // later checkpoint unlinks the segment.
+    // later checkpoint unlinks the segment. The waits are for
+    // TWO fresh completions (each nudged by a filler commit):
+    // checkpoints are serialised, so the second one necessarily
+    // began after the first completed — after the commit — and
+    // its snapshots no longer carry the pin (the first
+    // completion could be a checkpoint that began before the
+    // commit and still snapshots the ATT with it).
     CHECK(long_tx.value().commit().has_value());
     filler(60);
+    CHECK(wait_next_checkpoint(log_path, [&] { filler(1); }));
+    CHECK(wait_next_checkpoint(log_path, [&] { filler(1); }));
     CHECK(!exists(pinned_segment));
     CHECK(committed_get(db.value(), "pinned") == "pinned-value");
     CHECK(db.value().shutdown().has_value());
@@ -514,10 +653,11 @@ void inflight_tx_pins_truncation() {
 
 // ----------------------------------------------------------------
 // The FPI reference point (03 section 3.1). Database A takes a
-// runtime checkpoint after every commit: a page stamped after
-// the creation checkpoint but before the runtime one earns a
-// fresh PageImage on its next modification — which can only
-// happen if the runtime checkpoint advanced
+// runtime checkpoint between its two commits (the test waits
+// for the scheduler's threshold checkpoint to complete): a
+// page stamped after the creation checkpoint but before the
+// runtime one earns a fresh PageImage on its next modification
+// — which can only happen if the runtime checkpoint advanced
 // last_checkpoint_end_lsn past the page's stamp. Database B
 // takes no runtime checkpoint: the same page, modified twice,
 // earns exactly one PageImage (its stamp after the first
@@ -528,16 +668,22 @@ void fpi_reference_point() {
     const std::string base_a = scratch_path("fpia");
     cleanup(base_a);
     const std::string conf = base_a + ".test.conf";
+    const std::string log_path = base_a + ".log";
     write_text_file(conf,
                     "checkpoint.interval_seconds = 0\n"
-                    "checkpoint.wal_threshold_bytes = 1\n");
+                    "checkpoint.wal_threshold_bytes = 1\n"
+                    "log.file = " +
+                        log_path + "\n");
     {
         auto db = Db::open_with_options(base_a,
                                         Options{.config_path = conf});
         CHECK(db.has_value());
         if (!db) return;
-        commit_kv(db.value(), "a", "1");  // FPI + Update; ckpt E1
-        commit_kv(db.value(), "b", "2");  // FPI again iff E1 moved
+        commit_kv(db.value(), "a", "1");  // FPI + Update
+        // A runtime checkpoint completes (threshold trigger):
+        // creation's done line plus this one's.
+        CHECK(wait_checkpoints_done(log_path, 2) >= 2);
+        commit_kv(db.value(), "b", "2");  // FPI again iff it moved
         CHECK(db.value().shutdown().has_value());
     }
     {
@@ -553,14 +699,18 @@ void fpi_reference_point() {
                 root_images.push_back(lsn);
             }
         }
-        // Creation, tx1's hook, tx2's hook, shutdown.
-        CHECK(end_checkpoints.size() >= 4);
+        // Creation, at least one runtime checkpoint, shutdown.
+        CHECK(end_checkpoints.size() >= 3);
         CHECK(root_images.size() == 2);
         if (end_checkpoints.size() >= 2 && root_images.size() == 2) {
             // The second image sits after the first runtime
             // checkpoint: it fired because the reference advanced
             // past the page's stamp (which itself postdates the
-            // creation checkpoint, end_checkpoints[0]).
+            // creation checkpoint, end_checkpoints[0]). The
+            // first runtime checkpoint — end_checkpoints[1] —
+            // completed before the second commit began (the
+            // test waited for its done line), so the ordering
+            // holds.
             CHECK(root_images[1] > end_checkpoints[1]);
             CHECK(root_images[0] > end_checkpoints[0]);
         }
@@ -722,9 +872,12 @@ void loser_spanning_two_checkpoints() {
     cleanup(base);
     cleanup(copy);
     const std::string conf = base + ".test.conf";
+    const std::string log_path = base + ".log";
     write_text_file(conf,
                     "checkpoint.interval_seconds = 0\n"
-                    "checkpoint.wal_threshold_bytes = 1\n");
+                    "checkpoint.wal_threshold_bytes = 1\n"
+                    "log.file = " +
+                        log_path + "\n");
     {
         auto db = Db::open_with_options(base, Options{.config_path = conf});
         CHECK(db.has_value());
@@ -734,20 +887,37 @@ void loser_spanning_two_checkpoints() {
         CHECK(loser.has_value());
         if (!loser) return;
         CHECK(loser.value().put("victim", bytes_of("v1")).has_value());
-        // A filler commit runs fuzzy checkpoint 1 (threshold 1):
-        // its ATT snapshot carries the loser, and it flushes the
-        // leaf page holding victim=v1.
+        // A filler commit, then fuzzy checkpoint 1 completes on
+        // the scheduler thread (the wait nudges the log until a
+        // completion lands after the nudge, so the completion
+        // it observes is one that finished after victim=v1 was
+        // written): its ATT snapshot carries the loser, and it
+        // flushes the leaf page holding victim=v1.
         commit_kv(db.value(), "filler", "a");
+        CHECK(wait_next_checkpoint(log_path, [&] {
+            commit_kv(db.value(), "nudge", "x");
+        }));
         // The same leaf page is re-dirtied in a new epoch: the
         // FPI trigger fires (the page's stamp predates checkpoint
         // 1's end), then the second write's Update.
         CHECK(loser.value().put("victim", bytes_of("v2")).has_value());
         // Fuzzy checkpoint 2: its DPT snapshot names only the new
         // epoch's recLSN for the page, so recovery's redo starts
-        // above the loser's first write.
+        // above the loser's first write. The wait is for TWO
+        // fresh completions after the filler: checkpoints are
+        // serialised, so the second necessarily began after the
+        // first completed — after v2 was written — and its
+        // snapshot is the one the frozen copy's meta names.
         commit_kv(db.value(), "filler", "b");
-        // Freeze the files mid-session (the loser is still
-        // open): the copy is the crash state.
+        CHECK(wait_next_checkpoint(log_path, [&] {
+            commit_kv(db.value(), "nudge", "x");
+        }));
+        CHECK(wait_next_checkpoint(log_path, [&] {
+            commit_kv(db.value(), "nudge", "x");
+        }));
+        // Freeze the files once the scheduler is quiet (the
+        // loser is still open): the copy is the crash state.
+        wait_checkpoints_quiet(log_path, 2000);
         copy_db_files(base, copy);
         CHECK(db.value().shutdown().has_value());
     }

@@ -95,16 +95,23 @@ std::expected<PageId, ErrorState> OverflowChains::write_chain(
     if (bytes.empty()) return corrupt();
     const std::size_t page_count =
         (bytes.size() + kOverflowPayloadSize - 1) / kOverflowPayloadSize;
-    auto first = db_.allocate_pages(page_count);
-    if (!first) return std::unexpected(first.error());
-    const PageId head = first.value();
+    auto allocated = db_.allocate_pages(page_count);
+    if (!allocated) return std::unexpected(allocated.error());
+    // The batch allocator's IDs are not necessarily consecutive
+    // (freed pages are reused before the file extends, 05
+    // section 5.5): the chain links each page to the next ID in
+    // the list, which is the only consecutiveness the format
+    // needs — every reader follows next pointers, never
+    // arithmetic.
+    const std::vector<PageId>& ids = allocated.value();
+    const PageId head = ids.front();
     if (head_out != nullptr) *head_out = head;
     for (std::size_t i = 0; i < page_count; ++i) {
-        const PageId id = head + i;
+        const PageId id = ids[i];
         const std::size_t begin = i * kOverflowPayloadSize;
         const std::size_t length =
             std::min(kOverflowPayloadSize, bytes.size() - begin);
-        const PageId next = (i + 1 < page_count) ? id + 1 : kNoPage;
+        const PageId next = (i + 1 < page_count) ? ids[i + 1] : kNoPage;
         auto guard = db_.pool.new_page(id, LatchMode::kWrite);
         if (!guard) return std::unexpected(guard.error());
         OverflowPage::init(guard.value().bytes(), kind, next, bytes.size(),
@@ -129,15 +136,17 @@ std::expected<PageId, ErrorState> OverflowChains::write_chain_copy(
     }
     const std::size_t page_count =
         (length + kOverflowPayloadSize - 1) / kOverflowPayloadSize;
-    auto first = db_.allocate_pages(page_count);
-    if (!first) return std::unexpected(first.error());
-    const PageId head = first.value();
+    auto allocated = db_.allocate_pages(page_count);
+    if (!allocated) return std::unexpected(allocated.error());
+    // Non-consecutive IDs, as in write_chain above.
+    const std::vector<PageId>& ids = allocated.value();
+    const PageId head = ids.front();
     if (head_out != nullptr) *head_out = head;
     DescriptorCursor cursor(db_, source);
     std::vector<std::byte> staging;
     staging.reserve(kOverflowPayloadSize);
     for (std::size_t i = 0; i < page_count; ++i) {
-        const PageId id = head + i;
+        const PageId id = ids[i];
         const std::size_t chunk =
             std::min(kOverflowPayloadSize, length - i * kOverflowPayloadSize);
         staging.clear();
@@ -146,7 +155,7 @@ std::expected<PageId, ErrorState> OverflowChains::write_chain_copy(
             if (!byte) return std::unexpected(byte.error());
             staging.push_back(byte.value());
         }
-        const PageId next = (i + 1 < page_count) ? id + 1 : kNoPage;
+        const PageId next = (i + 1 < page_count) ? ids[i + 1] : kNoPage;
         auto guard = db_.pool.new_page(id, LatchMode::kWrite);
         if (!guard) return std::unexpected(guard.error());
         OverflowPage::init(guard.value().bytes(), kind, next, length,
@@ -169,20 +178,25 @@ std::expected<PageId, ErrorState> OverflowChains::write_chain_streaming(
     if (total_length == 0) return corrupt();
     const std::uint64_t page_count =
         (total_length + kOverflowPayloadSize - 1) / kOverflowPayloadSize;
-    auto first = db_.allocate_pages(static_cast<std::size_t>(page_count));
-    if (!first) return std::unexpected(first.error());
-    const PageId head = first.value();
+    auto allocated =
+        db_.allocate_pages(static_cast<std::size_t>(page_count));
+    if (!allocated) return std::unexpected(allocated.error());
+    // Non-consecutive IDs, as in write_chain above.
+    const std::vector<PageId>& ids = allocated.value();
+    const PageId head = ids.front();
     if (head_out != nullptr) *head_out = head;
     std::vector<std::byte> staging;
     staging.resize(kOverflowPayloadSize);
     for (std::uint64_t i = 0; i < page_count; ++i) {
-        const PageId id = head + static_cast<PageId>(i);
+        const PageId id = ids[static_cast<std::size_t>(i)];
         const std::uint64_t begin = i * kOverflowPayloadSize;
         const std::size_t length = static_cast<std::size_t>(
             std::min<std::uint64_t>(kOverflowPayloadSize, total_length - begin));
         auto filled = reader(begin, std::span<std::byte>(staging.data(), length));
         if (!filled) return std::unexpected(filled.error());
-        const PageId next = (i + 1 < page_count) ? id + 1 : kNoPage;
+        const PageId next =
+            (i + 1 < page_count) ? ids[static_cast<std::size_t>(i + 1)]
+                                 : kNoPage;
         auto guard = db_.pool.new_page(id, LatchMode::kWrite);
         if (!guard) return std::unexpected(guard.error());
         OverflowPage::init(guard.value().bytes(), kind, next,

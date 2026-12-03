@@ -301,12 +301,24 @@ record at all — see the first bullet.) Three kinds exist:
   marker. The chunks of one snapshot are consecutive in the log,
   and the meta page records the LSN of the **first** chunk
   (section 6.2) as the snapshot's name. Completeness rule: restart
-  accepts the snapshot only if, starting at that LSN, the chunks
-  run consecutively with indices 0…count−1, their PageID ranges
-  are contiguous and together cover the meta page's page count,
-  and the final chunk carries the marker; any shortfall makes the
-  snapshot unusable and restart falls back to the FSM rebuild
-  (`05` section 7). A torn or truncated snapshot is therefore a
+  accepts the snapshot if the set is internally complete —
+  starting at that LSN, the chunks run consecutively with indices
+  0…count−1, the final chunk carries the marker, and their PageID
+  ranges are contiguous from the first tree page (page 2). The
+  set's coverage is NOT required to reach the meta page's page
+  count: under a fuzzy checkpoint the entry array is read at step
+  4 while the EndCheckpoint carries step 2's page count, and
+  allocation races both, so a set can legitimately cover fewer
+  pages than the meta page names (a set covering MORE than the
+  page count is rejected — no race explains that). Any internal
+  shortfall — a missing or reordered chunk, a gap in the ranges,
+  a missing final marker — makes the snapshot unusable and
+  restart falls back to the FSM rebuild (`05` section 7). An
+  accepted set is installed as the map's starting state and the
+  open-time reachability rebuild then corrects it as always:
+  entries for pages beyond the covered range, and any entry the
+  intervening allocations made stale, are re-derived from the
+  reachable pages. A torn or truncated snapshot is therefore a
   performance event, never a correctness one — the FSM is derived
   state.
 

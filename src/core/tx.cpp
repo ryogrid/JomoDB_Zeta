@@ -540,26 +540,32 @@ class CaptureSink final : public PageChangeSink {
     }
 
   private:
-    // Page-kind bookkeeping (design-mvcc/05 section 2,
-    // design-mvcc/06 section 5.4): every page this sink
-    // publishes is registered under its kind and state in
-    // DbInner's session table, the precursor Phase 3's FSM
-    // consumes. The kind is read off the published image's
+    // FSM registration (design-mvcc/05 sections 2–3): every
+    // page this sink publishes is registered in DbInner's free
+    // space map, as one combined step with dirtying the page —
+    // the design's update table (05 section 3) makes the
+    // modification and the entry update atomic with respect to
+    // readers of either. A tree page's entry is recomputed from
+    // the published image, figures and all, by
+    // DbInner::note_tree_page; an overflow page registers
+    // kind/state only, its figures being page-granular (05
+    // section 2). The kind is read off the published image's
     // type byte.
     void note_page_kind(PageGuard& guard) {
         const auto bytes = guard.bytes();
-        auto kind = DbInner::PageKind::kOverflow;
-        auto state = DbInner::PageState::kInUse;
-        if (!bytes.empty() &&
-            bytes[0] == static_cast<std::byte>(PageType::kLeaf)) {
-            kind = DbInner::PageKind::kTreeLeaf;
-            state = DbInner::PageState::kInTree;
-        } else if (!bytes.empty() &&
-                   bytes[0] == static_cast<std::byte>(PageType::kInternal)) {
-            kind = DbInner::PageKind::kTreeInternal;
-            state = DbInner::PageState::kInTree;
+        const bool is_tree =
+            !bytes.empty() &&
+            (bytes[0] == static_cast<std::byte>(PageType::kLeaf) ||
+             bytes[0] == static_cast<std::byte>(PageType::kInternal));
+        if (is_tree) {
+            PageImage image;
+            std::copy(bytes.begin(), bytes.end(), image.begin());
+            state_.db->note_tree_page(guard.page_id(), image);
+            return;
         }
-        state_.db->note_page_kind(guard.page_id(), kind, state);
+        state_.db->note_page_kind(guard.page_id(),
+                                  DbInner::PageKind::kOverflow,
+                                  DbInner::PageState::kInUse);
     }
 
     // Appends the FPI PageImage for `before` when the trigger of
@@ -623,6 +629,7 @@ class CaptureSink final : public PageChangeSink {
             // LSN like any modifying record's.
             TreePage(guard.bytes()).set_page_lsn(appended.value());
             guard.mark_dirty();
+            note_page_kind(guard);
             return {};
         }
         record.type =
@@ -646,6 +653,7 @@ class CaptureSink final : public PageChangeSink {
         }
         TreePage(guard.bytes()).set_page_lsn(appended.value());
         guard.mark_dirty();
+        note_page_kind(guard);
         return {};
     }
 
@@ -1679,6 +1687,24 @@ std::expected<void, ErrorState> Tx::commit() {
         // invisible, and check_usable's poisoned-Db rule keeps
         // any snapshot read from observing the limbo state.)
         state.db->publish_committed(state.id);
+        // Vacuum's delete-pressure bookkeeping (design-mvcc/05
+        // section 6): the scheduler's delete-count trigger arm
+        // measures the deletes committed since vacuum last ran.
+        // Counted here, at publication — the first moment the
+        // deletes are irrevocable — so a transaction that later
+        // aborts (or is still running) never arms the trigger
+        // for deletes that may yet be undone. One count per
+        // write-set entry of kind kDeleteMark: one per key this
+        // transaction marked deleted.
+        std::uint64_t delete_marks = 0;
+        for (const auto& entry : state.write_set) {
+            if (entry.kind == TxState::WriteEntry::Kind::kDeleteMark) {
+                ++delete_marks;
+            }
+        }
+        if (delete_marks > 0) {
+            state.db->note_committed_deletes(delete_marks);
+        }
         // Free the overflow chains this transaction's overwrites
         // detached (design-mvcc/06 section 5.3): publication is
         // the point after which no rollback can restore the
@@ -1715,11 +1741,11 @@ std::expected<void, ErrorState> Tx::commit() {
         clear_staged_charges(state);
         state.terminal_done.store(true);
         if (!end_appended) return fail_like<void>(end_appended);
-        // The commit is complete and this transaction holds
-        // nothing any more: the opportunistic checkpoint trigger
-        // (00 section 4.4) gets its chance to run a due
-        // checkpoint on this thread.
-        state.db->maybe_checkpoint();
+        // The commit is complete. No checkpoint trigger runs on
+        // this path any more: periodic checkpoints belong to
+        // the scheduler (00 section 6), whose workload arm the
+        // appends above have already notified through the
+        // append funnel (DbInner::append_log_record_locked).
         return {};
     }
     // A read-only commit is a no-op apart from lock release
@@ -1732,7 +1758,6 @@ std::expected<void, ErrorState> Tx::commit() {
     close_spill_file(state);
     clear_staged_charges(state);
     state.terminal_done.store(true);
-    state.db->maybe_checkpoint();
     return {};
 }
 
@@ -1740,9 +1765,9 @@ std::expected<void, ErrorState> Tx::rollback() {
     TxState& state = *state_;
     if (auto usable = check_usable(state); !usable) return usable;
     auto aborted = abort_transaction(state);
-    // A rollback appends as much WAL as a commit does; it gets
-    // the same opportunistic checkpoint trigger.
-    if (aborted) state.db->maybe_checkpoint();
+    // A rollback appends as much WAL as a commit does; the
+    // scheduler's workload notification in the append funnel
+    // covers it the same way (00 section 6.2).
     return aborted;
 }
 

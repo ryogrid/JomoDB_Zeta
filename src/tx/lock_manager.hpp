@@ -99,6 +99,21 @@ class LockManager {
     using EventFn = std::function<void(std::string_view message)>;
     void set_event_fn(EventFn fn) { event_fn_ = std::move(fn); }
 
+    // Test hook: enables/disables the on-wait targeted check
+    // (02 section 3, trigger 2). The check is a latency
+    // optimisation, not a correctness requirement — the
+    // periodic sweep is the mechanism of record — so a test
+    // that needs a deadlock to survive until the SWEEP
+    // resolves it turns the check off here; with it on, the
+    // request that closes a cycle resolves the cycle itself
+    // and no sweep-only resolution can ever be staged.
+    // DbInner never calls this (production keeps the check);
+    // unlike the setters above it may be flipped while waits
+    // are in flight, since it only gates whether a check runs.
+    void set_on_wait_check_enabled(bool enabled) {
+        on_wait_check_enabled_.store(enabled);
+    }
+
     // ---- The lock operations ------------------------------------
 
     // Acquires `mode` on `key` for `tx`, waiting if necessary
@@ -233,6 +248,10 @@ class LockManager {
     // stripe mutex, which is also where waiters re-check it.
     std::atomic<bool> interrupted_{false};
     std::atomic<std::uint64_t> lock_wait_timeout_ms_{5000};
+    // The on-wait targeted check's enable (see
+    // set_on_wait_check_enabled): atomic for the same reason
+    // as interrupted_ — read on acquire's path to the wait.
+    std::atomic<bool> on_wait_check_enabled_{true};
 
     // The drain counter behind wait_for_waits_to_drain(): how
     // many acquire calls are between entering and leaving their

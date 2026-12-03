@@ -237,6 +237,50 @@ class Tree {
     std::expected<void, ErrorState> erase(std::string_view key, TxId self,
                                           PageChangeSink& sink);
 
+    // ---- Vacuum's structural primitive (design-mvcc/05
+    // section 5.4) ---------------------------------------------
+    // The outcome of unlink_empty_leaf: whether the splice
+    // happened, and the overflow chain heads the splice
+    // orphaned — the erased separator's key chain, and the
+    // unlinked leaf's high-key chain WHEN NO PREDECESSOR
+    // ADOPTED IT (a predecessor takes over the leaf's high key
+    // and its chain with its extended range; only the tree's
+    // leftmost leaf leaves its high-key chain behind). The
+    // caller (vacuum) frees the orphans only after the splice's
+    // records are logged, per 06 section 5.4's
+    // reference-removal-first order; the tree itself frees
+    // nothing here.
+    struct UnlinkResult {
+        bool unlinked = false;
+        PageId separator_chain_head = kNoPage;
+        PageId high_key_chain_head = kNoPage;
+    };
+    // Unlinks the empty leaf `leaf` from the tree: the
+    // preceding leaf's right link is spliced past it (when a
+    // preceding leaf exists — an unlinked leftmost leaf has
+    // none) and the parent drops the child, either by erasing
+    // the separator slot that bounded the leaf or, for a
+    // leftmost child, by promoting its right sibling to
+    // leftmost and erasing that sibling's separator slot. The
+    // changed pages (parent, and the preceding leaf when it
+    // changes) are reported through `sink` as structural
+    // changes, so the caller logs them in its own (tx-0)
+    // context; closing the nested top action with a dummy CLR
+    // is also the caller's, as is quarantining the freed page.
+    // The leaf is unlinked only when, re-verified under the
+    // write latches, it is still an empty leaf named by the
+    // parent the search found, the preceding leaf still points
+    // at it, and the parent keeps at least one child
+    // afterwards; any mismatch (or the leaf being the root, or
+    // no longer empty) yields unlinked=false, not an error —
+    // the caller simply retries on a later round. Latch order
+    // is parent, preceding leaf, leaf: the order 05 section
+    // 5.3 names (no other tree path latches two leaves while
+    // holding their parent, and descents never latch a parent
+    // below a leaf, so the order cannot cycle).
+    std::expected<UnlinkResult, ErrorState> unlink_empty_leaf(
+        PageId leaf, PageChangeSink& sink);
+
     // Cell sequences as owned data, used by the split machinery
     // (public only so the implementation's file-local helpers can
     // name them; not part of the tree's operation surface). A

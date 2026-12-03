@@ -95,10 +95,10 @@ instruction — its first incarnation pointed at the openrouter-lene line).
 
 ## Phase 3 — FSM, vacuum, scheduler
 
-- [ ] Free space map per D6 (in-memory + persisted)
-- [ ] Vacuum per D6 (version garbage collection bounded by oldest
+- [x] Free space map per D6 (in-memory + persisted)
+- [x] Vacuum per D6 (version garbage collection bounded by oldest
       active snapshot)
-- [ ] Background scheduler running checkpoint and vacuum per D1/D6
+- [x] Background scheduler running checkpoint and vacuum per D1/D6
 
 ## Phase 4 — finish
 

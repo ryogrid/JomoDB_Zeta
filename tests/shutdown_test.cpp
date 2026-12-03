@@ -457,8 +457,20 @@ void checkpoint_record_in_wal() {
     CHECK(last.record.tx_id == 0);
     CHECK(last.record.prev_lsn == 0);
     CHECK(last_offset + last.total_length == wal.size());
-    // The record before it is its BeginCheckpoint.
-    const auto& [begin_offset, begin] = records[records.size() - 2];
+    // The records immediately before it are the checkpoint's
+    // FsmSnapshot chunks (03 section 2.6: step 4 emits them
+    // between the Begin and the End, and the meta page names
+    // the first chunk's LSN — checked below), and before them
+    // its BeginCheckpoint.
+    std::size_t chunk_records = 0;
+    std::size_t begin_index = records.size() - 2;
+    while (records[begin_index].second.record.type ==
+           LogRecordType::kFsmSnapshot) {
+        ++chunk_records;
+        --begin_index;
+    }
+    CHECK(chunk_records >= 1);
+    const auto& [begin_offset, begin] = records[begin_index];
     CHECK(begin.record.type == LogRecordType::kBeginCheckpoint);
     CHECK(last.record.begin_checkpoint_lsn == begin_offset);
     CHECK(last.record.redo_start_lsn == last_offset);
@@ -468,6 +480,9 @@ void checkpoint_record_in_wal() {
     // clean-shutdown certificate.
     const MetaPage meta = read_meta(base);
     CHECK(meta.last_checkpoint_lsn == last_offset);
+    // ... and it names the snapshot chunk set: the first
+    // chunk's offset, immediately after the Begin.
+    CHECK(meta.fsm_snapshot_lsn == records[begin_index + 1].first);
     CHECK(meta.clean_shutdown);
     CHECK(meta.log_end_at_shutdown == wal.size());
     // The project's own analysis accepts the log unchanged and

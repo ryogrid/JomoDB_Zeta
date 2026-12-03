@@ -560,6 +560,15 @@ std::expected<PageGuard, ErrorState> Tree::locate(std::span<const std::byte> key
 
 std::expected<void, ErrorState> Tree::visit_chain(std::string_view key,
                                                   const ChainVisitor& visit) {
+    // Every public tree operation holds an operation-epoch
+    // ticket for its whole duration (design-mvcc/05 section
+    // 5.3): while any ticket taken before a vacuum splice is
+    // outstanding, the spliced-out page stays Quarantined and
+    // its PageID cannot be reused under this operation's feet.
+    // The ticket is RAII — returned on every exit path — and
+    // operations nest freely (scan_latest over scan_chains
+    // simply holds two).
+    auto op_ticket = inner_.begin_op_ticket();
     auto valid = validate_key(key, /*allow_empty=*/false);
     if (!valid) return valid;
     if (inner_.is_closed()) {
@@ -582,6 +591,7 @@ std::expected<void, ErrorState> Tree::visit_chain(std::string_view key,
 
 std::expected<Tree::HeadState, ErrorState> Tree::head_state(
     std::string_view key) {
+    auto op_ticket = inner_.begin_op_ticket();
     auto valid = validate_key(key, /*allow_empty=*/false);
     if (!valid) return fail_like<HeadState>(valid);
     if (inner_.is_closed()) {
@@ -678,6 +688,7 @@ std::expected<void, ErrorState> Tree::rewrite_here(
 std::expected<void, ErrorState> Tree::insert_version(
     std::string_view key, const ValueData& value, PageId key_chain_head,
     TxId creator, PageChangeSink& sink) {
+    auto op_ticket = inner_.begin_op_ticket();
     auto valid = validate_key(key, /*allow_empty=*/false);
     if (!valid) return valid;
     if (inner_.is_closed()) return std::unexpected(ErrorState{Error::DbClosed});
@@ -724,6 +735,7 @@ std::expected<void, ErrorState> Tree::insert_version(
 std::expected<void, ErrorState> Tree::rewrite_version_value(
     std::string_view key, TxId creator, const ValueData& value,
     PageChangeSink& sink) {
+    auto op_ticket = inner_.begin_op_ticket();
     auto valid = validate_key(key, /*allow_empty=*/false);
     if (!valid) return valid;
     if (inner_.is_closed()) return std::unexpected(ErrorState{Error::DbClosed});
@@ -754,6 +766,7 @@ std::expected<void, ErrorState> Tree::rewrite_version_value(
 
 std::expected<void, ErrorState> Tree::mark_head_deleted(
     std::string_view key, TxId deleter, PageChangeSink& sink) {
+    auto op_ticket = inner_.begin_op_ticket();
     auto valid = validate_key(key, /*allow_empty=*/false);
     if (!valid) return valid;
     if (inner_.is_closed()) return std::unexpected(ErrorState{Error::DbClosed});
@@ -777,6 +790,7 @@ std::expected<void, ErrorState> Tree::mark_head_deleted(
 std::expected<bool, ErrorState> Tree::erase_version(std::string_view key,
                                                     TxId creator,
                                                     PageChangeSink& sink) {
+    auto op_ticket = inner_.begin_op_ticket();
     auto valid = validate_key(key, /*allow_empty=*/false);
     if (!valid) return fail_like<bool>(valid);
     if (inner_.is_closed()) return std::unexpected(ErrorState{Error::DbClosed});
@@ -807,6 +821,7 @@ std::expected<bool, ErrorState> Tree::erase_version(std::string_view key,
 std::expected<bool, ErrorState> Tree::clear_deleter(std::string_view key,
                                                     TxId deleter,
                                                     PageChangeSink& sink) {
+    auto op_ticket = inner_.begin_op_ticket();
     auto valid = validate_key(key, /*allow_empty=*/false);
     if (!valid) return fail_like<bool>(valid);
     if (inner_.is_closed()) return std::unexpected(ErrorState{Error::DbClosed});
@@ -841,6 +856,7 @@ std::expected<bool, ErrorState> Tree::clear_deleter(std::string_view key,
 std::expected<void, ErrorState> Tree::put(std::string_view key,
                        std::span<const std::byte> value, TxId self,
                        PageChangeSink& sink) {
+    auto op_ticket = inner_.begin_op_ticket();
     auto valid = validate_key(key, /*allow_empty=*/false);
     if (!valid) return valid;
     if (inner_.is_closed()) return std::unexpected(ErrorState{Error::DbClosed});
@@ -952,6 +968,7 @@ std::expected<void, ErrorState> Tree::put(std::string_view key,
 
 std::expected<void, ErrorState> Tree::erase(std::string_view key, TxId self,
                                             PageChangeSink& sink) {
+    auto op_ticket = inner_.begin_op_ticket();
     auto valid = validate_key(key, /*allow_empty=*/false);
     if (!valid) return valid;
     if (inner_.is_closed()) return std::unexpected(ErrorState{Error::DbClosed});
@@ -976,6 +993,7 @@ std::expected<void, ErrorState> Tree::erase(std::string_view key, TxId self,
 
 std::expected<std::vector<std::byte>, ErrorState> Tree::get_latest(
     std::string_view key) {
+    auto op_ticket = inner_.begin_op_ticket();
     std::optional<VersionInfo> head;
     auto visited = visit_chain(
         key, [&](const std::vector<VersionInfo>& chain) {
@@ -1495,12 +1513,285 @@ std::expected<bool, ErrorState> Tree::install_root(const SepData& separator,
 }
 
 // ------------------------------------------------------------------
+// Empty-leaf unlink (design-mvcc/05 section 5.4)
+// ------------------------------------------------------------------
+
+std::expected<Tree::UnlinkResult, ErrorState> Tree::unlink_empty_leaf(
+    PageId leaf_id, PageChangeSink& sink) {
+    auto op_ticket = inner_.begin_op_ticket();
+    UnlinkResult result;
+    if (inner_.is_closed()) {
+        return std::unexpected(ErrorState{Error::DbClosed});
+    }
+    if (leaf_id == inner_.root_page_id()) {
+        return result;  // the root is never unlinked (05 section 5.4)
+    }
+
+    // Phase 1 — find the parent by structural search. Vacuum
+    // addresses the leaf by PageID, not by key, so the search
+    // cannot descend by key the way locate() does: it walks the
+    // internal pages depth-first, comparing child PageIDs. The
+    // descent path is recorded as (page, child slot) frames so
+    // phase 2 can find the preceding leaf when the leaf is its
+    // parent's leftmost child. Everything concluded here is
+    // re-verified under the write latches in phase 3; this
+    // phase only narrows down where to look.
+    struct Frame {
+        PageId page;
+        std::size_t slot;
+    };
+    std::vector<Frame> path;
+    PageId parent_id = kNoPage;
+    std::size_t leaf_slot = 0;
+    {
+        std::function<std::expected<bool, ErrorState>(PageId)> search =
+            [&](PageId page_id) -> std::expected<bool, ErrorState> {
+            auto fetched = inner_.pool.fetch(page_id, LatchMode::kRead);
+            if (!fetched) return fail_like<bool>(fetched);
+            PageGuard guard = std::move(fetched).value();
+            TreePage view(guard.bytes());
+            if (view.type() != PageType::kInternal) return false;
+            const std::size_t count = view.cell_count();
+            for (std::size_t slot = 0; slot < count; ++slot) {
+                if (view.internal_cell(slot).child == leaf_id) {
+                    parent_id = page_id;
+                    leaf_slot = slot;
+                    return true;
+                }
+            }
+            for (std::size_t slot = 0; slot < count; ++slot) {
+                const PageId child = view.internal_cell(slot).child;
+                auto child_fetch =
+                    inner_.pool.fetch(child, LatchMode::kRead);
+                if (!child_fetch) return fail_like<bool>(child_fetch);
+                TreePage child_view(child_fetch.value().bytes());
+                if (child_view.type() != PageType::kInternal) continue;
+                path.push_back(Frame{page_id, slot});
+                auto found = search(child);
+                if (!found) return found;
+                if (found.value()) return true;
+                path.pop_back();
+            }
+            return false;
+        };
+        auto found = search(inner_.root_page_id());
+        if (!found) return fail_like<UnlinkResult>(found);
+        if (!found.value()) return result;  // not in the tree any more
+    }
+
+    // Phase 2 — the preceding leaf in right-link order: the
+    // rightmost leaf of the subtree just left of the leaf's.
+    // When the leaf is its parent's leftmost child, that
+    // subtree hangs off the deepest ancestor whose descent slot
+    // is not 0; when every slot on the path is 0 the leaf is
+    // the tree's leftmost leaf and has no predecessor (nothing
+    // points at it, so nothing needs splicing).
+    auto rightmost_leaf = [this](PageId subtree_root)
+        -> std::expected<PageId, ErrorState> {
+        PageId current = subtree_root;
+        for (;;) {
+            auto fetched = inner_.pool.fetch(current, LatchMode::kRead);
+            if (!fetched) return fail_like<PageId>(fetched);
+            TreePage view(fetched.value().bytes());
+            if (view.type() == PageType::kLeaf) return current;
+            current =
+                view.internal_cell(view.cell_count() - 1).child;
+        }
+    };
+    std::optional<PageId> predecessor;
+    if (leaf_slot > 0) {
+        auto parent_fetch =
+            inner_.pool.fetch(parent_id, LatchMode::kRead);
+        if (!parent_fetch) return fail_like<UnlinkResult>(parent_fetch);
+        TreePage parent_view(parent_fetch.value().bytes());
+        auto found = rightmost_leaf(
+            parent_view.internal_cell(leaf_slot - 1).child);
+        if (!found) return fail_like<UnlinkResult>(found);
+        predecessor = found.value();
+    } else {
+        for (auto it = path.rbegin(); it != path.rend(); ++it) {
+            if (it->slot == 0) continue;
+            auto ancestor_fetch =
+                inner_.pool.fetch(it->page, LatchMode::kRead);
+            if (!ancestor_fetch) {
+                return fail_like<UnlinkResult>(ancestor_fetch);
+            }
+            TreePage ancestor_view(ancestor_fetch.value().bytes());
+            auto found = rightmost_leaf(
+                ancestor_view.internal_cell(it->slot - 1).child);
+            if (!found) return fail_like<UnlinkResult>(found);
+            predecessor = found.value();
+            break;
+        }
+    }
+
+    // Phase 3 — latch in the order 05 section 5.3 names
+    // (parent, preceding leaf, leaf), re-verify, splice.
+    auto parent_fetch = inner_.pool.fetch(parent_id, LatchMode::kWrite);
+    if (!parent_fetch) return fail_like<UnlinkResult>(parent_fetch);
+    PageGuard parent_guard = std::move(parent_fetch).value();
+    std::optional<PageGuard> pred_guard;
+    if (predecessor) {
+        auto pred_fetch =
+            inner_.pool.fetch(*predecessor, LatchMode::kWrite);
+        if (!pred_fetch) return fail_like<UnlinkResult>(pred_fetch);
+        pred_guard = std::move(pred_fetch).value();
+    }
+    auto leaf_fetch = inner_.pool.fetch(leaf_id, LatchMode::kWrite);
+    if (!leaf_fetch) return fail_like<UnlinkResult>(leaf_fetch);
+    PageGuard leaf_guard = std::move(leaf_fetch).value();
+
+    TreePage parent_view(parent_guard.bytes());
+    TreePage leaf_view(leaf_guard.bytes());
+    // Any mismatch against the search's conclusions — the leaf
+    // refilled, the parent changed shape, the preceding leaf no
+    // longer points here — abandons the unlink for this round;
+    // vacuum retries on a later one. None of these is an error.
+    if (parent_view.type() != PageType::kInternal) return result;
+    if (leaf_view.type() != PageType::kLeaf ||
+        leaf_view.cell_count() != 0) {
+        return result;
+    }
+    std::optional<std::size_t> slot_now;
+    for (std::size_t slot = 0; slot < parent_view.cell_count();
+         ++slot) {
+        if (parent_view.internal_cell(slot).child == leaf_id) {
+            slot_now = slot;
+            break;
+        }
+    }
+    if (!slot_now) return result;
+    // The parent keeps at least one child: a parent left
+    // childless would have to be unlinked itself, and 05
+    // section 5.4 leaves shrunken internal pages in place
+    // instead (no merge, no root collapse).
+    if (parent_view.cell_count() < 2) return result;
+    std::optional<TreePage> pred_view;
+    if (pred_guard) {
+        pred_view.emplace(pred_guard->bytes());
+        // Exactly one leaf's right link names the leaf — its
+        // immediate predecessor — so this equality is the exact
+        // re-verification that the page latched is the one the
+        // splice must rewrite.
+        if (pred_view->type() != PageType::kLeaf ||
+            pred_view->right_link() != leaf_id) {
+            return result;
+        }
+    } else if (*slot_now != 0) {
+        // The search found no predecessor, but under the
+        // latches the leaf is not its parent's leftmost child:
+        // the tree changed shape in between. Retry next round.
+        return result;
+    }
+
+    PageImage parent_before;
+    {
+        const auto bytes = parent_guard.bytes();
+        std::copy(bytes.begin(), bytes.end(), parent_before.begin());
+    }
+    std::optional<PageImage> pred_before;
+    if (pred_guard) {
+        pred_before = PageImage{};
+        const auto bytes = pred_guard->bytes();
+        std::copy(bytes.begin(), bytes.end(), pred_before->begin());
+    }
+
+    const PageId leaf_right = leaf_view.right_link();
+    // The predecessor's new image, built BEFORE anything is
+    // mutated: the splice extends its key range over the
+    // leaf's, so it adopts the leaf's high key (the tree's
+    // invariant: a page's high key is its successor's low
+    // bound) as well as its right link. The stored high key
+    // sits ahead of the slot array, so adopting one of a
+    // different stored length means rebuilding the page — the
+    // same full-image rebuild the split machinery performs —
+    // rather than patching fields. The leaf's high-key chain
+    // is adopted with the descriptor (its reference transfers;
+    // it is NOT orphaned), so it is reported in the result
+    // only when there is no predecessor to adopt it. If the
+    // rebuilt page cannot hold the predecessor's cells under
+    // the adopted high key (a predecessor filled to the last
+    // byte under a shorter old high key), the unlink is
+    // abandoned for this round: nothing has been mutated yet.
+    std::optional<PageImage> pred_after;
+    if (pred_view) {
+        pred_after = PageImage{};
+        TreePage::init(
+            std::span<std::byte, kPageSize>(pred_after.value()),
+            PageType::kLeaf, /*level=*/0,
+            leaf_view.high_key_descriptor());
+        TreePage rebuilt{
+            std::span<std::byte, kPageSize>(pred_after.value())};
+        rebuilt.set_right_link(leaf_right);
+        bool fits = true;
+        for (std::size_t i = 0; i < pred_view->cell_count(); ++i) {
+            const TreePage::LeafCell cell = pred_view->leaf_cell(i);
+            TreePage::LeafCellData data;
+            data.key = cell.key;
+            data.value = cell.value;
+            data.key_length = cell.key_length;
+            data.value_length = cell.value_length;
+            data.key_chain_head = cell.key_chain_head;
+            data.value_chain_head = cell.value_chain_head;
+            data.creator = cell.creator;
+            data.deleter = cell.deleter;
+            if (!rebuilt.insert_leaf_cell(i, data)) {
+                fits = false;
+                break;
+            }
+        }
+        if (!fits) return result;
+    } else {
+        result.high_key_chain_head = leaf_view.high_key_chain_head();
+    }
+    if (*slot_now == 0) {
+        // Leftmost child: the right sibling is promoted to
+        // leftmost (slot 0's pseudo-cell) and its separator
+        // slot is erased — that separator bounded the sibling,
+        // which is now bounded by the parent's own low side.
+        const TreePage::InternalCell sibling =
+            parent_view.internal_cell(1);
+        result.separator_chain_head = sibling.key_chain_head;
+        if (!parent_view.set_leftmost_child(sibling.child)) {
+            return std::unexpected(ErrorState{Error::Corrupt});
+        }
+        parent_view.erase_cell(1);
+    } else {
+        // The separator in the leaf's own slot bounded the
+        // leaf; erasing the slot removes separator and child
+        // pointer together.
+        const TreePage::InternalCell cell =
+            parent_view.internal_cell(*slot_now);
+        result.separator_chain_head = cell.key_chain_head;
+        parent_view.erase_cell(*slot_now);
+    }
+    // Install the predecessor's rebuilt image, then report the
+    // changed pages through the sink, predecessor first: the
+    // caller's (tx-0) logging turns each into its FPI (when
+    // due) plus an Update record, the physiological form every
+    // structural change takes.
+    if (pred_guard) {
+        auto bytes = pred_guard->bytes();
+        std::copy(pred_after->begin(), pred_after->end(), bytes.begin());
+        auto reported = sink.structural_page_changed(
+            *pred_guard, pred_before.value());
+        if (!reported) return fail_like<UnlinkResult>(reported);
+    }
+    auto reported =
+        sink.structural_page_changed(parent_guard, parent_before);
+    if (!reported) return fail_like<UnlinkResult>(reported);
+    result.unlinked = true;
+    return result;
+}
+
+// ------------------------------------------------------------------
 // Range scan over chains (03 section 8, design-mvcc/01 section 5.2)
 // ------------------------------------------------------------------
 
 std::expected<bool, ErrorState> Tree::scan_chains(std::string_view start,
                                     std::string_view end,
                                     const ScanChainsVisitor& visit) {
+    auto op_ticket = inner_.begin_op_ticket();
     auto valid_start = validate_key(start, /*allow_empty=*/true);
     if (!valid_start) return fail_like<bool>(valid_start);
     auto valid_end = validate_key(end, /*allow_empty=*/true);
@@ -1604,6 +1895,7 @@ std::expected<bool, ErrorState> Tree::scan_chains(std::string_view start,
 
 std::expected<std::vector<Tree::Entry>, ErrorState> Tree::scan_latest(
     std::string_view start, std::string_view end) {
+    auto op_ticket = inner_.begin_op_ticket();
     std::vector<Entry> out;
     std::optional<ErrorState> materialise_error;
     auto done = scan_chains(

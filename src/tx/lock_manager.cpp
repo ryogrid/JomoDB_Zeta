@@ -183,8 +183,9 @@ LockResult LockManager::acquire(TxId tx, std::string_view key,
     // involves this transaction; resolving it here avoids
     // waiting up to one sweep interval. The check may flag this
     // very waiter as the victim — the wait loop below sees the
-    // flag before its first wait.
-    run_detection(tx);
+    // flag before its first wait. (Skipped entirely when a test
+    // has disabled the check to stage a sweep-only resolution.)
+    if (on_wait_check_enabled_.load()) run_detection(tx);
 
     bool timed_out = false;
     LockResult outcome = LockResult::kGranted;

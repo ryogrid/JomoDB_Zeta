@@ -3,12 +3,16 @@
 #include <algorithm>
 #include <chrono>
 #include <limits>
+#include <map>
+#include <set>
 #include <utility>
 #include <vector>
 
 #include <fcntl.h>
 
 #include "recovery/recovery.hpp"
+#include "scheduler/vacuum.hpp"
+#include "storage/meta_page.hpp"
 #include "tx/spill_file.hpp"
 #include "wal/checkpoint.hpp"
 #include "wal/log_manager.hpp"
@@ -106,6 +110,84 @@ std::expected<T, ErrorState> fail_like(const std::expected<U, ErrorState>& r) {
     return std::unexpected(r.error());
 }
 
+// The translations between the page-kind bookkeeping vocabulary
+// (DbInner::PageKind / PageState, kept for its existing callers)
+// and the FSM's own enums (storage/free_space_map.hpp), which
+// the bookkeeping is now backed by. The FSM's finer states fold
+// back as the header's comment describes: Empty and Quarantined
+// read as kInTree, and a kNone kind — a page the FSM knows
+// nothing about — reads as the bookkeeping's own default,
+// kOverflow.
+FsmKind to_fsm_kind(DbInner::PageKind kind) {
+    switch (kind) {
+        case DbInner::PageKind::kTreeLeaf: return FsmKind::kTreeLeaf;
+        case DbInner::PageKind::kTreeInternal:
+            return FsmKind::kTreeInternal;
+        case DbInner::PageKind::kOverflow: return FsmKind::kOverflow;
+    }
+    return FsmKind::kNone;
+}
+
+FsmState to_fsm_state(DbInner::PageState state) {
+    switch (state) {
+        case DbInner::PageState::kInTree: return FsmState::kInTree;
+        case DbInner::PageState::kInUse: return FsmState::kInUse;
+        case DbInner::PageState::kFree: return FsmState::kFree;
+    }
+    return FsmState::kNone;
+}
+
+DbInner::PageKind to_page_kind(FsmKind kind) {
+    switch (kind) {
+        case FsmKind::kTreeLeaf: return DbInner::PageKind::kTreeLeaf;
+        case FsmKind::kTreeInternal:
+            return DbInner::PageKind::kTreeInternal;
+        case FsmKind::kOverflow:
+        case FsmKind::kNone: return DbInner::PageKind::kOverflow;
+    }
+    return DbInner::PageKind::kOverflow;
+}
+
+DbInner::PageState to_page_state(FsmState state) {
+    switch (state) {
+        case FsmState::kInTree:
+        case FsmState::kEmpty:
+        case FsmState::kQuarantined:
+        case FsmState::kNone: return DbInner::PageState::kInTree;
+        case FsmState::kInUse: return DbInner::PageState::kInUse;
+        case FsmState::kFree: return DbInner::PageState::kFree;
+    }
+    return DbInner::PageState::kInTree;
+}
+
+// The transaction-status resolver the FSM's entry computation
+// runs against: DbInner's status table, restated in the FSM's
+// own terms (01 section 4.3 — an ID with no entry resolves
+// kUnknown, committed at sequence 0).
+FsmStatusResolver fsm_resolver_for(const DbInner& inner) {
+    return [&inner](TxId tx) {
+        const TxStatus status = inner.status_of(tx);
+        FsmTxResolution resolution;
+        switch (status.kind) {
+            case TxStatus::Kind::kActive:
+                resolution.outcome = FsmTxResolution::Outcome::kActive;
+                break;
+            case TxStatus::Kind::kCommitted:
+                resolution.outcome =
+                    FsmTxResolution::Outcome::kCommitted;
+                resolution.commit_sequence = status.commit_sequence;
+                break;
+            case TxStatus::Kind::kAborted:
+                resolution.outcome = FsmTxResolution::Outcome::kAborted;
+                break;
+            case TxStatus::Kind::kUnknown:
+                resolution.outcome = FsmTxResolution::Outcome::kUnknown;
+                break;
+        }
+        return resolution;
+    };
+}
+
 }  // namespace
 
 DbInner::DbInner(DiskManager&& disk_manager, std::size_t frame_count,
@@ -132,18 +214,20 @@ DbInner::DbInner(DiskManager&& disk_manager, std::size_t frame_count,
       config_source_(std::move(loaded_config.source)),
       text_log_(text_log_settings(loaded_config.config)),
       memory_budget_(loaded_config.config.memory_transaction_limit_bytes),
+      scheduler_(
+          text_log_,
+          std::chrono::seconds(
+              loaded_config.config.scheduler_backoff_max_seconds)),
+      checkpoint_wal_base_(log_start),
       meta_(meta),
       meta_copy_(meta_copy),
       root_id_(meta.root_page_id),
       next_tx_id_(tx_id_seed) {
-    // The checkpoint interval is measured from the open (00
-    // section 4.4's trigger is a steady-state cadence, and a
-    // database that was just recovered has a fresh checkpoint
-    // from recovery itself).
-    last_checkpoint_ms_.store(
-        std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now().time_since_epoch())
-            .count());
+    // The FSM starts as one blank entry per page of the file;
+    // open_existing installs the loaded snapshot and then the
+    // reachability correction over it, and create() registers
+    // its root before the initial checkpoint snapshots the map.
+    fsm_.reset(meta.page_count);
 
     // Lock manager wiring (design-mvcc/02): the per-request wait
     // budget from the configuration; the victim-selection work
@@ -194,6 +278,29 @@ std::expected<Lsn, ErrorState> DbInner::append_log_record_locked(
     const std::vector<std::byte> encoded = encode_log_record(record);
     auto appended = log.append(encoded);
     if (appended) note_att_locked(record, appended.value());
+    // The scheduler's workload notification (00 section 6.2):
+    // every append funnels through here, so this is the single
+    // integer compare the design assigns to the append path.
+    // The scheduler is woken only when the appended volume
+    // since the last completed checkpoint crosses the
+    // configured threshold — and only once per crossing: the
+    // watermark suppresses re-notification until a checkpoint
+    // completes (advancing the base) and a fresh threshold's
+    // worth has accumulated past it. The scheduler re-evaluates
+    // the predicate itself at the wakeup; this is only the
+    // wakeup, so a surplus or a missed edge costs latency, not
+    // correctness.
+    const std::uint64_t threshold =
+        config_.checkpoint_wal_threshold_bytes;
+    if (appended && threshold > 0) {
+        const Lsn end = appended.value() + encoded.size();
+        if (end > wal_notified_lsn_ &&
+            end - checkpoint_wal_base_.load() >= threshold &&
+            wal_appended_since_checkpoint() >= threshold) {
+            wal_notified_lsn_ = end;
+            scheduler_.notify();
+        }
+    }
     return appended;
 }
 
@@ -260,11 +367,13 @@ std::expected<Lsn, ErrorState> DbInner::append_end_checkpoint(
 }
 
 std::expected<void, ErrorState> DbInner::publish_checkpoint_meta(
-    Lsn end_lsn, Lsn redo_start, Lsn log_start_candidate) {
+    Lsn end_lsn, Lsn redo_start, Lsn log_start_candidate,
+    Lsn fsm_snapshot_lsn) {
     std::lock_guard<std::mutex> lock(allocator_mutex_);
     meta_.last_checkpoint_lsn = end_lsn;
     meta_.redo_start_lsn = redo_start;
     meta_.log_start_lsn = log_start_candidate;
+    meta_.fsm_snapshot_lsn = fsm_snapshot_lsn;
     meta_.clean_shutdown = false;
     meta_.log_end_at_shutdown = 0;
     return write_meta_locked();
@@ -328,6 +437,22 @@ std::expected<std::shared_ptr<DbInner>, ErrorState> DbInner::create(
     if (const auto sticky = inner->log.sticky_error()) {
         return std::unexpected(*sticky);
     }
+    // The root's FSM entry is registered BEFORE the initial
+    // checkpoint, so the checkpoint's FsmSnapshot already
+    // carries it (design-mvcc/05 section 7): a created
+    // database's root is its only page, an empty leaf, and the
+    // entry is computed from its image like any other.
+    {
+        auto root = inner->pool.fetch(inner->root_page_id(),
+                                      LatchMode::kRead);
+        if (!root) {
+            return std::unexpected(root.error());
+        }
+        PageImage image;
+        const auto bytes = root.value().bytes();
+        std::copy(bytes.begin(), bytes.end(), image.begin());
+        inner->note_tree_page(inner->root_page_id(), image);
+    }
     // The initial checkpoint: a created database is born with a
     // completed checkpoint as its restart point (Begin/End records
     // at the head of the log, meta page published with their LSN),
@@ -338,11 +463,13 @@ std::expected<std::shared_ptr<DbInner>, ErrorState> DbInner::create(
     if (!checkpoint) {
         return std::unexpected(checkpoint.error());
     }
-    // Page-kind bookkeeping (design-mvcc/05 section 2): a created
-    // database's root is its only page, a leaf.
-    inner->note_page_kind(inner->root_page_id(), PageKind::kTreeLeaf,
-                          PageState::kInTree);
     inner->log_open_line();
+    // The scheduler starts last (00 section 6.1): its tasks
+    // assume a fully open database.
+    inner->start_scheduler();
+    // The real vacuum task replaces the placeholder
+    // registration start_scheduler() installed (05 section 6).
+    register_vacuum_task(*inner);
     return inner;
 }
 
@@ -499,6 +626,21 @@ std::expected<std::shared_ptr<DbInner>, ErrorState> DbInner::open_existing(
         return std::unexpected(ErrorState{Error::Corrupt});
     }
 
+    // The FSM snapshot the meta page names (05 section 7), read
+    // now, while the reader is at hand: the chunk set at
+    // meta.fsm_snapshot_lsn, validated against the completeness
+    // rule of 03 section 2.6 by the loader. Any shortfall leaves
+    // `fsm_snapshot` empty — the open-time correction below then
+    // runs as the pure rebuild, and no harm is done beyond the
+    // walk's cost. (The ladder path zeroed the field above, so a
+    // reconstructed meta page never names a snapshot.)
+    std::optional<std::vector<FsmEntry>> fsm_snapshot;
+    if (meta.fsm_snapshot_lsn != 0) {
+        fsm_snapshot = load_fsm_snapshot(reader.value(),
+                                         meta.fsm_snapshot_lsn,
+                                         meta.page_count);
+    }
+
     // Analysis (04 section 2–3): from the meta page's checkpoint,
     // never a blind rescan of the whole log when a checkpoint
     // exists. Also finds the valid prefix end the log manager
@@ -527,6 +669,14 @@ std::expected<std::shared_ptr<DbInner>, ErrorState> DbInner::open_existing(
     // it (03 section 3.1).
     inner->note_checkpoint_end(meta.last_checkpoint_lsn);
 
+    // The loaded FSM snapshot goes in BEFORE recovery runs, so
+    // recovery's own registrations (its sink's page publications,
+    // its loser-chain frees) land in the map the correction pass
+    // below then rebuilds over.
+    if (fsm_snapshot) {
+        inner->fsm().install(std::move(fsm_snapshot).value());
+    }
+
     if (!analysis.value().fast_path) {
         auto recovered =
             run_recovery(*inner, reader.value(), analysis.value());
@@ -545,17 +695,35 @@ std::expected<std::shared_ptr<DbInner>, ErrorState> DbInner::open_existing(
         }
     }
 
+    // The open-time FSM correction (05 section 7): rebuild the
+    // entry array by reachability from the root, over whatever
+    // the snapshot load installed. It runs on the fast path too
+    // — there it is the only validation the map gets before
+    // allocation starts trusting its Free entries.
+    auto fsm_corrected = inner->rebuild_fsm(fsm_snapshot.has_value());
+    if (!fsm_corrected) {
+        return std::unexpected(fsm_corrected.error());
+    }
+    // Quarantined pages the loaded state carried over the
+    // restart rejoin the epoch machinery with release point 0
+    // (see seed_quarantine_from_fsm in db_inner.hpp).
+    inner->seed_quarantine_from_fsm();
+
     // The root page is the one page every session needs: verify
     // it survived (or was repaired by redo) before handing the
     // database out. A checksum failure here is a torn page no
-    // PageImage covers — Error::Corrupt (03 section 3.2). On the
-    // fast path this single read is the only page the open
-    // touches.
+    // PageImage covers — Error::Corrupt (03 section 3.2).
     auto root = inner->pool.fetch(meta.root_page_id, LatchMode::kRead);
     if (!root) {
         return std::unexpected(root.error());
     }
     inner->log_open_line();
+    // The scheduler starts last (00 section 6.1): its tasks
+    // assume a fully open, recovered database.
+    inner->start_scheduler();
+    // The real vacuum task replaces the placeholder
+    // registration start_scheduler() installed (05 section 6).
+    register_vacuum_task(*inner);
     return inner;
 }
 
@@ -569,10 +737,9 @@ std::expected<void, ErrorState> DbInner::take_checkpoint(bool clean_shutdown) {
     std::lock_guard<std::mutex> serialize(checkpoint_mutex_);
     auto outcome = jomodb::run_checkpoint(*this, CheckpointMode::kSharp, "sharp");
     if (!outcome) return std::unexpected(outcome.error());
-    last_checkpoint_ms_.store(
-        std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now().time_since_epoch())
-            .count());
+    // The workload counter of 00 section 6.2 restarts at every
+    // completed checkpoint, this one included.
+    checkpoint_wal_base_.store(log.next_lsn());
     if (clean_shutdown) {
         // The second publish of 03 section 6.3: the flag and the
         // log end it certifies, written only after the checkpoint
@@ -587,86 +754,123 @@ std::expected<void, ErrorState> DbInner::take_checkpoint(bool clean_shutdown) {
 }
 
 std::expected<CheckpointOutcome, ErrorState> DbInner::run_checkpoint() {
+    return run_checkpoint("manual");
+}
+
+std::expected<CheckpointOutcome, ErrorState> DbInner::run_checkpoint(
+    std::string_view trigger) {
     std::lock_guard<std::mutex> serialize(checkpoint_mutex_);
     auto outcome =
-        jomodb::run_checkpoint(*this, CheckpointMode::kFuzzy, "manual");
-    if (outcome) {
-        last_checkpoint_ms_.store(
-            std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now().time_since_epoch())
-                .count());
+        jomodb::run_checkpoint(*this, CheckpointMode::kFuzzy, trigger);
+    if (outcome && !outcome.value().abandoned) {
+        // The workload counter of 00 section 6.2 restarts at
+        // every completed checkpoint, this one included. An
+        // abandoned run (00 section 6.4) completed nothing, so
+        // the counter — and the WAL bytes it measures — carries
+        // over to the next completed checkpoint.
+        checkpoint_wal_base_.store(log.next_lsn());
     }
     return outcome;
 }
 
-void DbInner::maybe_checkpoint() {
-    // Never on a closing or closed database (shutdown runs its
-    // own final checkpoint), and never recursively: the caller
-    // is a commit/rollback path, and the checkpoint itself never
-    // commits, but the try-lock also keeps a committer from
-    // queueing behind a checkpoint another thread is running.
-    if (is_closing() || is_closed()) return;
+void DbInner::start_scheduler() {
     const internal::Config& cfg = config_;
-    const bool interval_set = cfg.checkpoint_interval_seconds > 0;
-    const bool threshold_set = cfg.checkpoint_wal_threshold_bytes > 0;
-    if (!interval_set && !threshold_set) return;
-    const auto now_ms =
-        std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now().time_since_epoch())
-            .count();
-    const bool interval_due =
-        interval_set &&
-        now_ms - last_checkpoint_ms_.load() >=
-            static_cast<std::int64_t>(cfg.checkpoint_interval_seconds) *
-                1000;
-    const bool threshold_due =
-        threshold_set &&
-        log.next_lsn() - last_checkpoint_end_lsn() >=
-            cfg.checkpoint_wal_threshold_bytes;
-    if (!interval_due && !threshold_due) return;
-    std::unique_lock<std::mutex> serialize(checkpoint_mutex_,
-                                           std::try_to_lock);
-    if (!serialize.owns_lock()) return;  // one is already running
-    // Re-check BOTH arms under the lock: the checkpoint that was
-    // running (or one that finished since the check above, via
-    // any entry point) may have made this one unnecessary. The
-    // interval arm reads the clock and last_checkpoint_ms_
-    // afresh here, exactly as the threshold arm re-reads the
-    // log position: a checkpoint that completed a moment ago
-    // must suppress an immediate redundant interval checkpoint,
-    // not merely one that was still running.
-    const auto locked_now_ms =
-        std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now().time_since_epoch())
-            .count();
-    const bool interval_due_now =
-        interval_set &&
-        locked_now_ms - last_checkpoint_ms_.load() >=
-            static_cast<std::int64_t>(cfg.checkpoint_interval_seconds) *
-                1000;
-    const bool threshold_due_now =
-        threshold_set &&
-        log.next_lsn() - last_checkpoint_end_lsn() >=
-            cfg.checkpoint_wal_threshold_bytes;
-    if (!interval_due_now && !threshold_due_now) return;
-    auto outcome = jomodb::run_checkpoint(
-        *this, CheckpointMode::kFuzzy,
-        interval_due_now ? "interval" : "wal_threshold");
-    // The attempt resets the interval clock either way: a
-    // checkpoint that keeps failing must not be retried by every
-    // commit (backoff policy proper is the scheduler's, 00
-    // section 6.3); the WAL threshold re-arms only on success,
-    // through note_checkpoint_end.
-    last_checkpoint_ms_.store(locked_now_ms);
-    if (!outcome) {
-        // Swallowed by design (see the header): the commit that
-        // noticed the trigger already succeeded. The component
-        // logged the failure at ERROR; this WARN marks that the
-        // opportunistic path is the one that hit it.
-        text_log_.warn("checkpoint",
-                       "opportunistic checkpoint failed; will retry "
-                       "on a later trigger");
+
+    // The poison predicate of 00 section 6.3: once the log
+    // manager's sticky I/O error is latched, WAL-dependent
+    // tasks cannot succeed and the scheduler suspends them.
+    scheduler_.set_wal_poison_check(
+        [this] { return log.sticky_error().has_value(); });
+
+    // The checkpoint task (00 sections 6.1 and 6.2): two
+    // triggers — the time interval, and the workload predicate
+    // over the bytes appended since the last completed
+    // checkpoint. The workload arm is registered only when its
+    // threshold is enabled; the append path's metered
+    // notification (append_log_record_locked) is what wakes
+    // the scheduler promptly when the predicate turns true.
+    TaskSpec checkpoint;
+    checkpoint.name = "checkpoint";
+    checkpoint.interval =
+        std::chrono::seconds(cfg.checkpoint_interval_seconds);
+    checkpoint.priority = 1;  // after vacuum (00 section 6.1)
+    checkpoint.wal_dependent = true;
+    if (cfg.checkpoint_wal_threshold_bytes > 0) {
+        checkpoint.workload_due = [this] {
+            return wal_appended_since_checkpoint() >=
+                   config_.checkpoint_wal_threshold_bytes;
+        };
     }
+    checkpoint.run = [this](TaskTrigger trigger)
+        -> std::expected<TaskOutcome, ErrorState> {
+        const char* trigger_name =
+            trigger == TaskTrigger::kInterval     ? "interval"
+            : trigger == TaskTrigger::kWorkload   ? "wal_threshold"
+                                                  : "manual";
+        const Lsn log_start_before = log.log_start_lsn();
+        auto outcome = run_checkpoint(trigger_name);
+        if (!outcome) return std::unexpected(outcome.error());
+        // An abandoned run (00 section 6.4 — the stop flag cut
+        // it before the End record) is neither work nor
+        // failure: the scheduler is stopping anyway, and the
+        // run reports idle so no backoff or error line follows
+        // it out.
+        if (outcome.value().abandoned) return TaskOutcome::kIdle;
+        // Idle, in 00 section 6.3's words, when nothing was
+        // dirty and nothing could be truncated; anything else
+        // is work done.
+        const bool idle = outcome.value().dpt_pages == 0 &&
+                          outcome.value().log_start_lsn ==
+                              log_start_before;
+        return idle ? TaskOutcome::kIdle : TaskOutcome::kDidWork;
+    };
+    scheduler_.register_task(std::move(checkpoint));
+
+    // The vacuum task's slot (00 section 6.1, 05 section 6):
+    // registered now so the schedule, the backoff state, and
+    // run_task_now("vacuum") all exist, with a body that
+    // reports nothing-to-do. The vacuum implementation of 05
+    // replaces this registration BY NAME through
+    // scheduler().register_task — same name "vacuum", same
+    // priority 0 (it runs before the checkpoint task, so a
+    // checkpoint persists vacuum's compacted pages), its real
+    // body, and its garbage-share / delete-count workload
+    // predicate over the FSM — without touching this function
+    // or the scheduler.
+    TaskSpec vacuum;
+    vacuum.name = "vacuum";
+    vacuum.interval = std::chrono::seconds(cfg.vacuum_interval_seconds);
+    vacuum.priority = 0;
+    vacuum.wal_dependent = true;
+    vacuum.run = [](TaskTrigger)
+        -> std::expected<TaskOutcome, ErrorState> {
+        return TaskOutcome::kIdle;
+    };
+    scheduler_.register_task(std::move(vacuum));
+
+    // The deadlock sweep (02 sections 3 and 5.3): no workload
+    // trigger — wait-for cycles are not visible in any cheap
+    // counter — so the cadence is the configured interval
+    // alone. Not WAL-dependent: it keeps running on a poisoned
+    // database (00 section 6.3), aborting transactions that can
+    // no longer make progress anyway.
+    TaskSpec deadlock;
+    deadlock.name = "deadlock";
+    deadlock.interval =
+        std::chrono::milliseconds(cfg.deadlock_detection_interval_ms);
+    deadlock.priority = 2;
+    deadlock.wal_dependent = false;
+    deadlock.run = [this](TaskTrigger)
+        -> std::expected<TaskOutcome, ErrorState> {
+        return locks.detect_deadlocks() > 0 ? TaskOutcome::kDidWork
+                                            : TaskOutcome::kIdle;
+    };
+    scheduler_.register_task(std::move(deadlock));
+
+    // Spawns the thread iff some task can trigger (00 section
+    // 6.1); a configuration that disables every interval and
+    // threshold runs threadless.
+    scheduler_.start();
 }
 
 void DbInner::log_open_line() {
@@ -800,6 +1004,158 @@ std::uint64_t DbInner::oldest_active_snapshot() const {
     return commit_sequence();
 }
 
+std::unordered_set<TxId> DbInner::aborted_tx_ids() const {
+    std::lock_guard<std::mutex> lock(status_mutex_);
+    std::unordered_set<TxId> ids;
+    for (const auto& [id, entry] : status_table_) {
+        if (entry.kind == TxStatus::Kind::kAborted) ids.insert(id);
+    }
+    return ids;
+}
+
+void DbInner::drop_status_outcomes_below(
+    std::uint64_t horizon,
+    const std::unordered_set<TxId>& aborted_at_round_start,
+    bool complete_pass) {
+    std::lock_guard<std::mutex> lock(status_mutex_);
+    for (auto it = status_table_.begin(); it != status_table_.end();) {
+        const StatusEntry& entry = it->second;
+        // 01 section 4.3, rule 3 (see the declaration for the
+        // full argument): a committed outcome at or below the
+        // horizon drops on the horizon argument alone; an
+        // aborted outcome drops only for an ID the round-start
+        // snapshot named, and only when the round's collection
+        // pass ran complete — the pass is what physically
+        // retires the versions and deleter marks of the one
+        // abort path that publishes without undo (commit phase
+        // 1's I/O failure, 07 section 7.3). Active entries
+        // stay: their transactions are still running.
+        const bool droppable =
+            (entry.kind == TxStatus::Kind::kCommitted &&
+             entry.commit_sequence <= horizon) ||
+            (entry.kind == TxStatus::Kind::kAborted && complete_pass &&
+             aborted_at_round_start.contains(it->first));
+        if (droppable) {
+            it = status_table_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+// ------------------------------------------------------------------
+// Operation epochs and quarantine (design-mvcc/05 sections
+// 5.3/5.4; see db_inner.hpp for the mechanism)
+// ------------------------------------------------------------------
+
+DbInner::OpTicket DbInner::begin_op_ticket() {
+    const std::uint64_t number = op_tickets_issued_.fetch_add(1) + 1;
+    std::lock_guard<std::mutex> lock(op_ticket_mutex_);
+    active_op_tickets_.push_back(number);
+    return OpTicket(this, number);
+}
+
+void DbInner::OpTicket::release() {
+    if (inner_ != nullptr) {
+        inner_->end_op_ticket(number_);
+        inner_ = nullptr;
+    }
+}
+
+void DbInner::end_op_ticket(std::uint64_t number) {
+    std::lock_guard<std::mutex> lock(op_ticket_mutex_);
+    const auto it = std::find(active_op_tickets_.begin(),
+                              active_op_tickets_.end(), number);
+    if (it != active_op_tickets_.end()) active_op_tickets_.erase(it);
+}
+
+std::uint64_t DbInner::oldest_active_op_ticket() const {
+    std::lock_guard<std::mutex> lock(op_ticket_mutex_);
+    if (active_op_tickets_.empty()) {
+        // The design's formula (05 section 5.3): with nothing
+        // in flight the oldest active ticket reads as the
+        // current counter value, so a quarantined page is
+        // released only once at least one operation has been
+        // issued (and has drained) past its splice — a hair
+        // more conservative than the bare in-flight set
+        // requires, and exactly what the design prescribes.
+        return op_tickets_issued_.load();
+    }
+    return *std::min_element(active_op_tickets_.begin(),
+                             active_op_tickets_.end());
+}
+
+void DbInner::note_page_quarantined(PageId id,
+                                    std::uint64_t release_after) {
+    {
+        std::lock_guard<std::mutex> lock(quarantine_mutex_);
+        quarantine_[id] = release_after;
+    }
+    // The FSM half: the page leaves the tree's accounting with
+    // zeroed figures (it holds nothing) in the Quarantined
+    // state — in no free set, claimable by nobody, until
+    // release_quarantined_pages moves it to Free.
+    FsmEntry entry;
+    if (const auto current = fsm_.entry(id)) entry = current.value();
+    entry.free_bytes = 0;
+    entry.garbage_bytes = 0;
+    entry.state = FsmState::kQuarantined;
+    fsm_.set_entry(id, entry);
+}
+
+std::size_t DbInner::release_quarantined_pages() {
+    const std::uint64_t oldest = oldest_active_op_ticket();
+    std::vector<PageId> ready;
+    {
+        std::lock_guard<std::mutex> lock(quarantine_mutex_);
+        for (auto it = quarantine_.begin(); it != quarantine_.end();) {
+            // The release rule: strictly past the recorded
+            // point — every operation that held a ticket at the
+            // splice (numbered <= release_after) has returned
+            // its ticket exactly when the oldest active ticket
+            // is greater than release_after.
+            if (it->second < oldest) {
+                ready.push_back(it->first);
+                it = quarantine_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    // The FSM updates happen outside the quarantine mutex (the
+    // map entry is already gone, so no second releaser can pick
+    // the same page up).
+    for (const PageId id : ready) {
+        FsmEntry entry;
+        if (const auto current = fsm_.entry(id)) {
+            entry = current.value();
+        }
+        entry.free_bytes = 0;
+        entry.garbage_bytes = 0;
+        entry.state = FsmState::kFree;
+        fsm_.set_entry(id, entry);
+    }
+    return ready.size();
+}
+
+void DbInner::seed_quarantine_from_fsm() {
+    // Only entries the open-time FSM correction preserved as
+    // Quarantined can appear here (a complete reachability
+    // walk reclassifies an unlinked page as Free outright —
+    // sound, because no operation survives a restart). Their
+    // recorded release points did not survive, so they are
+    // seeded with 0: releasable at the first release pass,
+    // which is again exactly the post-restart truth.
+    const std::vector<FsmEntry> entries = fsm_.entries();
+    std::lock_guard<std::mutex> lock(quarantine_mutex_);
+    for (PageId id = 0; id < entries.size(); ++id) {
+        if (entries[static_cast<std::size_t>(id)].state ==
+            FsmState::kQuarantined) {
+            quarantine_[id] = 0;
+        }
+    }
+}
+
 void DbInner::force_rollback_all() {
     std::vector<TxState*> snapshot;
     {
@@ -818,11 +1174,27 @@ void DbInner::force_rollback_all() {
 
 std::expected<PageId, ErrorState> DbInner::allocate_page() {
     if (closed_.load()) return std::unexpected(ErrorState{Error::DbClosed});
+    // A quarantined tree page whose operation epoch has passed
+    // rejoins the free set before the allocator consults it
+    // (05 section 5.3) — done here, ahead of the allocator
+    // mutex, so the release pass never nests its mutexes
+    // inside the allocator's.
+    release_quarantined_pages();
     std::lock_guard<std::mutex> lock(allocator_mutex_);
     // Re-check under the mutex: close() may have run between the
     // fast-path check above and taking the allocator lock, and
     // allocating into a closing database must not slip through.
     if (closed_.load()) return std::unexpected(ErrorState{Error::DbClosed});
+    // Reuse before extension (05 section 5.5): the FSM claims
+    // the lowest Free page out of its free set in the same
+    // critical section that hands it out, so the page can never
+    // be allocated twice. A reused page costs no meta write —
+    // the file already has the page; the claim state kInTree is
+    // the tree allocator's (the publication that follows
+    // recomputes the full entry from the image).
+    if (auto reused = fsm_.take_free(FsmState::kInTree)) {
+        return reused.value();
+    }
     const PageId id = meta_.page_count;
     meta_.page_count += 1;
     auto written = write_meta_locked();
@@ -830,45 +1202,303 @@ std::expected<PageId, ErrorState> DbInner::allocate_page() {
         meta_.page_count -= 1;  // the allocation did not happen
         return std::unexpected(written.error());
     }
+    // Order per 05 section 5.5: meta page, then the FSM entry —
+    // a crash between them leaves the FSM one page short, which
+    // the open-time rebuild repairs (the page is unreached,
+    // hence Free).
+    fsm_.set_entry(id, FsmEntry{});
     return id;
 }
 
-std::expected<PageId, ErrorState> DbInner::allocate_pages(
+std::expected<std::vector<PageId>, ErrorState> DbInner::allocate_pages(
     std::size_t count) {
     if (closed_.load()) return std::unexpected(ErrorState{Error::DbClosed});
+    // Quarantine release before the free set is measured (05
+    // section 5.3), as in allocate_page().
+    release_quarantined_pages();
     std::lock_guard<std::mutex> lock(allocator_mutex_);
     if (closed_.load()) return std::unexpected(ErrorState{Error::DbClosed});
-    const PageId first = meta_.page_count;
-    meta_.page_count += count;
-    auto written = write_meta_locked();
-    if (!written) {
-        meta_.page_count = first;  // the allocation did not happen
-        return std::unexpected(written.error());
+    // Extend FIRST, claim second: the extension is the only step
+    // that can fail (the meta write), and it must happen before
+    // any Free page is claimed, so a failure leaves the FSM
+    // untouched and the rollback is the page count alone. The
+    // extension covers only the shortfall past the free set.
+    const std::size_t free_available = fsm_.free_page_count();
+    const std::size_t extend =
+        count > free_available ? count - free_available : 0;
+    const PageId first_new = meta_.page_count;
+    if (extend > 0) {
+        meta_.page_count += extend;
+        auto written = write_meta_locked();
+        if (!written) {
+            meta_.page_count = first_new;  // nothing was claimed
+            return std::unexpected(written.error());
+        }
+        for (std::size_t i = 0; i < extend; ++i) {
+            fsm_.set_entry(first_new + i,
+                           FsmEntry{0, 0, FsmKind::kOverflow,
+                                    FsmState::kInUse});
+        }
     }
-    return first;
+    std::vector<PageId> ids;
+    ids.reserve(count);
+    for (std::size_t i = 0; i < count - extend; ++i) {
+        // The free set provably holds this many pages (the count
+        // was read under this same allocator mutex, and claims
+        // serialise on it), so the claim cannot come up empty.
+        ids.push_back(fsm_.take_free(FsmState::kInUse).value());
+    }
+    for (std::size_t i = 0; i < extend; ++i) {
+        ids.push_back(first_new + i);
+    }
+    return ids;
 }
 
 void DbInner::note_page_kind(PageId id, PageKind kind, PageState state) {
-    std::lock_guard<std::mutex> lock(page_kinds_mutex_);
-    page_kinds_[id] = PageKindEntry{kind, state};
+    fsm_.note_kind_state(id, to_fsm_kind(kind), to_fsm_state(state));
+}
+
+void DbInner::note_tree_page(PageId id, const PageImage& image) {
+    // The figures are computed from the image the caller holds
+    // — outside the FSM's mutex, which is taken only for the
+    // store (the map is a leaf lock; see free_space_map.hpp).
+    const FsmEntry entry = compute_tree_page_entry(
+        image, fsm_resolver_for(*this), oldest_active_snapshot());
+    fsm_.set_entry(id, entry);
 }
 
 void DbInner::mark_page_free(PageId id) {
-    std::lock_guard<std::mutex> lock(page_kinds_mutex_);
-    auto [it, inserted] = page_kinds_.try_emplace(id);
-    // An unrecorded page being freed is an overflow page (chain
-    // freeing is the only caller); the recorded kind of a known
-    // page is preserved either way. Freeing is idempotent
-    // (design-mvcc/06 section 5.3): a Free page stays Free.
-    if (inserted) it->second.kind = PageKind::kOverflow;
-    it->second.state = PageState::kFree;
+    fsm_.mark_free(id);
 }
 
 std::optional<DbInner::PageKindEntry> DbInner::page_kind(PageId id) const {
-    std::lock_guard<std::mutex> lock(page_kinds_mutex_);
-    const auto it = page_kinds_.find(id);
-    if (it == page_kinds_.end()) return std::nullopt;
-    return it->second;
+    const auto entry = fsm_.entry(id);
+    if (!entry) return std::nullopt;
+    if (entry->kind == FsmKind::kNone &&
+        entry->state == FsmState::kNone) {
+        return std::nullopt;  // a page the FSM knows nothing about
+    }
+    return PageKindEntry{to_page_kind(entry->kind),
+                         to_page_state(entry->state)};
+}
+
+std::expected<void, ErrorState> DbInner::rebuild_fsm(
+    bool snapshot_loaded) {
+    // The walk's resolution context is the open's own: the
+    // status table is empty (every recovered version reads as
+    // committed at 0) and no snapshot is live (the horizon is
+    // 0) — the same resolver the runtime path uses, so the
+    // figures agree by construction.
+    const FsmStatusResolver resolver = fsm_resolver_for(*this);
+    const std::uint64_t horizon = oldest_active_snapshot();
+    const std::uint64_t count = page_count();
+
+    // Pass 1: the tree walk (05 section 7), mirroring recovery's
+    // chain-head collection (recovery.cpp): from the root,
+    // follow right links and internal children, reading every
+    // page's image, and gather every chain head a retained page
+    // references — leaf key and value chains, internal
+    // separator key chains, and the high-key chains of both.
+    // A tree page that cannot be read fails the walk in
+    // rebuild mode (05 section 7's torn-page rule, Error::Corrupt
+    // out of the pool); in correction mode it is kept at its
+    // snapshot entry and merely makes the walk incomplete, as
+    // the fetch site below explains.
+    std::set<PageId> tree_pages;
+    std::map<PageId, PageImage> tree_images;
+    std::set<PageId> chain_heads;
+    // Pages the walk could not read (correction mode only —
+    // see the fetch below), and whether the walk is complete.
+    // An incomplete walk proves nothing about the pages it
+    // could not reach, and the compose step honours that.
+    std::set<PageId> unreadable;
+    bool walk_failed = false;
+    {
+        std::set<PageId> visited;
+        std::vector<PageId> pending{root_page_id()};
+        while (!pending.empty()) {
+            const PageId id = pending.back();
+            pending.pop_back();
+            if (!visited.insert(id).second) continue;
+            auto guard = pool.fetch(id, LatchMode::kRead);
+            if (!guard) {
+                if (!snapshot_loaded) {
+                    // The pure rebuild IS the section 7 scan:
+                    // a torn page met by it fails the open.
+                    return std::unexpected(guard.error());
+                }
+                // Correction mode: a torn tree page does not
+                // fail the open — the damage surfaces at access
+                // (03 section 3.2), the root excepted, and
+                // open_existing verifies the root itself after
+                // this pass. The page keeps its snapshot entry,
+                // the walk does not descend through it, and the
+                // walk is incomplete from here on.
+                unreadable.insert(id);
+                walk_failed = true;
+                continue;
+            }
+            PageImage image;
+            const auto bytes = guard.value().bytes();
+            std::copy(bytes.begin(), bytes.end(), image.begin());
+            if (OverflowPage::is_overflow_image(image)) {
+                continue;  // defensive, as in recovery's walk
+            }
+            tree_pages.insert(id);
+            tree_images.emplace(id, image);
+            const TreePage page{std::span<std::byte, kPageSize>(image)};
+            if (page.high_key_chain_head() != kNoPage) {
+                chain_heads.insert(page.high_key_chain_head());
+            }
+            if (page.right_link() != kNoPage) {
+                pending.push_back(page.right_link());
+            }
+            if (page.type() == PageType::kLeaf) {
+                for (std::size_t slot = 0; slot < page.cell_count();
+                     ++slot) {
+                    const auto cell = page.leaf_cell(slot);
+                    if (cell.key_chain_head != kNoPage) {
+                        chain_heads.insert(cell.key_chain_head);
+                    }
+                    if (cell.value_chain_head != kNoPage) {
+                        chain_heads.insert(cell.value_chain_head);
+                    }
+                }
+            } else {
+                for (std::size_t slot = 0; slot < page.cell_count();
+                     ++slot) {
+                    const auto cell = page.internal_cell(slot);
+                    if (cell.key_chain_head != kNoPage) {
+                        chain_heads.insert(cell.key_chain_head);
+                    }
+                    pending.push_back(cell.child);
+                }
+            }
+        }
+    }
+
+    // Pass 2: the chains. Each head's chain is followed through
+    // its next pointers; a page that cannot be read, or is not
+    // an overflow page, ends that chain only — the rest of the
+    // chain stays unreached and is classified Free below, and
+    // the damage surfaces when the chain is actually accessed,
+    // which is the codebase's standing stance for chain damage
+    // outside recovery.
+    std::set<PageId> chain_pages;
+    for (const PageId head : chain_heads) {
+        PageId current = head;
+        while (current != kNoPage && !chain_pages.contains(current)) {
+            auto guard = pool.fetch(current, LatchMode::kRead);
+            if (!guard) break;
+            PageImage image;
+            const auto bytes = guard.value().bytes();
+            std::copy(bytes.begin(), bytes.end(), image.begin());
+            if (!OverflowPage::is_overflow_image(image)) break;
+            chain_pages.insert(current);
+            const OverflowPage chain_page{
+                std::span<std::byte, kPageSize>(image)};
+            current = chain_page.next_page();
+        }
+    }
+
+    // Compose the rebuilt array. Reached tree pages get entries
+    // computed from their images; reached overflow pages are
+    // InUse with the garbage figure the pre-existing map
+    // carried (0 for a fresh map) — the one figure that is not
+    // image-derived (05 section 2: a retained chain's garbage
+    // is 0 by definition, so this preserves exactly the cases
+    // where a snapshot said otherwise, e.g. a chain whose
+    // collection vacuum has already judged).
+    std::vector<FsmEntry> rebuilt(static_cast<std::size_t>(count));
+    for (const PageId id : tree_pages) {
+        rebuilt[id] = compute_tree_page_entry(tree_images.at(id),
+                                              resolver, horizon);
+    }
+    for (const PageId id : chain_pages) {
+        std::uint16_t garbage = 0;
+        if (const auto prior = fsm_.entry(id);
+            prior && prior->kind == FsmKind::kOverflow) {
+            garbage = prior->garbage_bytes;
+        }
+        rebuilt[id] = FsmEntry{0, garbage, FsmKind::kOverflow,
+                               FsmState::kInUse};
+    }
+    // An unreadable page keeps the entry the snapshot carried
+    // for it, verbatim: nothing better is knowable about it
+    // until it is repaired or accessed.
+    for (const PageId id : unreadable) {
+        if (const auto prior = fsm_.entry(id)) {
+            rebuilt[id] = prior.value();
+        }
+    }
+    // Everything else is Free (05 section 7: any page not
+    // reached and not meta). At open no operation is in flight,
+    // so no page can be mid-detach: Free is exact here, and a
+    // leaked chain page is recovered by this line alone. The
+    // kind is the pre-existing entry's when there is one, else
+    // read from the page's own header — in pure-rebuild mode a
+    // page that cannot even be classified is the torn page of
+    // section 7's rule and fails the open; in correction mode
+    // the kind is a don't-care (the page is Free either way) and
+    // the classification is best-effort.
+    //
+    // The one exception: when the walk was incomplete (a tree
+    // page unreadable, correction mode), "not reached" no
+    // longer proves "not live" — the torn page's subtree and
+    // right siblings may simply be unvisited. Those pages keep
+    // their snapshot entries rather than being freed on a
+    // guess: the free list is the one part of the FSM a wrong
+    // entry makes unsafe (05 section 1), so it is only ever
+    // extended by a complete walk. A page with no snapshot
+    // entry keeps none — it leaks for this session and the
+    // next open's walk decides again.
+    for (PageId id = kFirstTreePageId; id < count; ++id) {
+        if (tree_pages.contains(id) || chain_pages.contains(id) ||
+            unreadable.contains(id)) {
+            continue;
+        }
+        if (snapshot_loaded && walk_failed) {
+            if (const auto prior = fsm_.entry(id)) {
+                rebuilt[id] = prior.value();
+            }
+            continue;
+        }
+        FsmEntry entry;
+        entry.state = FsmState::kFree;
+        if (const auto prior = fsm_.entry(id);
+            prior && prior->kind != FsmKind::kNone) {
+            entry.kind = prior->kind;
+        } else {
+            auto guard = pool.fetch(id, LatchMode::kRead);
+            if (!guard) {
+                if (!snapshot_loaded) {
+                    return std::unexpected(guard.error());
+                }
+            } else {
+                const auto bytes = guard.value().bytes();
+                switch (static_cast<PageType>(bytes[0])) {
+                    case PageType::kLeaf:
+                        entry.kind = FsmKind::kTreeLeaf;
+                        break;
+                    case PageType::kInternal:
+                        entry.kind = FsmKind::kTreeInternal;
+                        break;
+                    case PageType::kOverflow:
+                        entry.kind = FsmKind::kOverflow;
+                        break;
+                    default: break;  // kind stays kNone
+                }
+            }
+        }
+        rebuilt[id] = entry;
+    }
+    fsm_.install(std::move(rebuilt));
+    if (!snapshot_loaded) {
+        text_log().info(
+            "db", "fsm: no usable snapshot; rebuilt by the "
+                  "reachability scan of design-mvcc/05 section 7");
+    }
+    return {};
 }
 
 PageId DbInner::root_page_id() const {
@@ -908,6 +1538,12 @@ std::expected<void, ErrorState> DbInner::close() {
     std::lock_guard<std::mutex> lock(close_mutex_);
     if (close_attempted_) return {};
     close_attempted_ = true;
+
+    // Stop the scheduler first (00 section 6.4: the
+    // destructor's internal close stops and joins the same way,
+    // before the files below are closed under a task that may
+    // still be running).
+    scheduler_.stop();
 
     // Enter the closing state first, so no new transaction can
     // begin while the roll-back below runs (the tree stays usable
@@ -952,6 +1588,18 @@ std::expected<void, ErrorState> DbInner::shutdown() {
         // longer be performed.
         return std::unexpected(ErrorState{Error::DbClosed});
     }
+
+    // Step 0 (00 section 6.4): stop the scheduler before
+    // anything it drives is wound down. The thread is joined
+    // here — a run in flight finishes (boundedly) first, no new
+    // run starts — and only then does the closing protocol
+    // below run, ending in this shutdown's own final
+    // checkpoint. Note the consequence for a FAILED shutdown:
+    // its retry runs the same protocol, but the background
+    // tasks stay stopped — a database that already failed to
+    // close once gets no new background work, only the retried
+    // protocol itself.
+    scheduler_.stop();
 
     // Step 1a: enter the closing state FIRST, before any abort.
     // From here on Db::begin fails with Error::DbClosed (and

@@ -15,8 +15,8 @@
 // lives in wal/checkpoint.cpp, behind take_checkpoint() (sharp)
 // and run_checkpoint() (fuzzy); recovery is recovery/recovery.cpp.
 // The configuration the instance was opened with (00 section 4)
-// is stored here and consumed by the checkpoint trigger and the
-// text logger.
+// is stored here and consumed by the scheduler (00 section 6),
+// the text logger, and the components' own settings.
 
 #include <atomic>
 #include <map>
@@ -25,13 +25,17 @@
 #include <optional>
 #include <shared_mutex>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 #include "common/config.hpp"
 #include "common/text_log.hpp"
+#include "scheduler/scheduler.hpp"
 #include "tx/memory_budget.hpp"
 #include "storage/buffer_pool.hpp"
 #include "storage/disk_manager.hpp"
+#include "storage/free_space_map.hpp"
 #include "jomodb/jomodb.hpp"
 #include "tx/lock_manager.hpp"
 #include "wal/checkpoint.hpp"
@@ -128,35 +132,38 @@ struct DbInner {
     // is set when the abort pass is done, exactly as in close().
     bool is_closing() const { return closing_.load(); }
 
-    // Page allocator (02 section 6): hands out meta.page_count as
-    // the new PageId, increments it and rewrites the meta page (a
-    // direct positioned write, not through the buffer pool). The
-    // caller formats the page itself via BufferPool::new_page.
+    // Page allocator (02 section 6, design-mvcc/05 section
+    // 5.5): hands out the lowest Free page the FSM knows about
+    // first — a reused PageID needs no meta page rewrite, the
+    // file does not grow — and only extends the file (meta
+    // page_count, rewritten as before) when no reusable page
+    // exists. The caller formats the page itself via
+    // BufferPool::new_page.
     std::expected<PageId, ErrorState> allocate_page();
-    // The batch form: hands out `count` consecutive PageIds with
-    // a single meta page rewrite, returning the first. Overflow
-    // chain creation (design-mvcc/06 section 3.3) allocates a
-    // whole chain this way — the chain's pages must all be named
-    // before any is filled, because each page carries its
-    // successor's PageId.
-    std::expected<PageId, ErrorState> allocate_pages(std::size_t count);
+    // The batch form: `count` PageIds under one meta page
+    // rewrite (for the extension part). Overflow chain creation
+    // (design-mvcc/06 section 3.3) allocates a whole chain this
+    // way — the chain's pages must all be named before any is
+    // filled, because each page carries its successor's PageId.
+    // The IDs are NOT necessarily consecutive: reused Free
+    // pages (lowest first) precede the freshly extended range.
+    std::expected<std::vector<PageId>, ErrorState> allocate_pages(
+        std::size_t count);
 
     // ---- Page-kind bookkeeping (design-mvcc/05 section 2,
     // design-mvcc/06 section 5.4) --------------------------------
-    // The session-scoped precursor of Phase 3's persistent FSM:
-    // for every page the session has seen allocated or freed,
-    // its kind (tree leaf / tree internal / overflow) and state,
-    // in 05 section 2's vocabulary. Overflow chain creation
-    // registers its pages InUse; chain freeing (abort cleanup,
-    // the detached-chain transition, recovery's loser cleanup)
-    // marks them Free. Tree pages are registered by the logging
-    // sinks at publication. The table is bookkeeping only in
-    // this phase — allocation does not consult it (PageIds are
-    // still handed out append-only, as tree pages have always
-    // been) — and Phase 3's FSM, which rebuilds the same
-    // information from the page images at open (05 section 7),
-    // supersedes it. Entries for pages a session never touched
-    // are simply absent.
+    // This vocabulary is now backed by the free space map
+    // itself (storage/free_space_map.hpp): the FSM's entry for
+    // a page IS its kind/state record, with the byte figures
+    // alongside. Overflow chain creation registers its pages
+    // InUse; chain freeing (abort cleanup, the detached-chain
+    // transition, recovery's loser cleanup) marks them Free;
+    // tree pages are registered — with their figures recomputed
+    // from the published image — through note_tree_page below.
+    // The translations are mechanical: the FSM's Empty state
+    // reads back as kInTree (the page is in the tree; emptiness
+    // is the FSM's finer distinction), Quarantined — which this
+    // phase never produces — would also read back as kInTree.
     enum class PageKind : std::uint8_t {
         kTreeLeaf,
         kTreeInternal,
@@ -165,13 +172,23 @@ struct DbInner {
     enum class PageState : std::uint8_t {
         kInTree,  // a linked tree page
         kInUse,   // an overflow page in a retained chain
-        kFree,    // detached and reusable (Phase 3 consumes this)
+        kFree,    // detached and reusable
     };
     struct PageKindEntry {
         PageKind kind = PageKind::kOverflow;
         PageState state = PageState::kInUse;
     };
     void note_page_kind(PageId id, PageKind kind, PageState state);
+    // Recomputes a tree page's FSM entry from its (post-
+    // operation) image and publishes it: kind from the header,
+    // state, and the exact free/garbage figures of 05 section
+    // 2, with version collectability resolved against the
+    // status table and the current vacuum horizon. This is the
+    // recompute half of 05 section 3's update table — the
+    // logging sinks call it for every tree page they publish,
+    // so dirtying a page and updating its FSM entry are one
+    // combined step, as the design prescribes.
+    void note_tree_page(PageId id, const PageImage& image);
     // Marks a page Free, preserving its recorded kind (an
     // unrecorded page is taken to be an overflow page — chain
     // freeing is the only caller, and freeing is idempotent:
@@ -179,6 +196,41 @@ struct DbInner {
     // section 5.3).
     void mark_page_free(PageId id);
     std::optional<PageKindEntry> page_kind(PageId id) const;
+
+    // The free space map (design-mvcc/05): owned here, next to
+    // the buffer pool, as the design prescribes. The checkpoint
+    // writer serialises it (wal/checkpoint.cpp); vacuum — the
+    // next task — is its other consumer.
+    FreeSpaceMap& fsm() { return fsm_; }
+    const FreeSpaceMap& fsm() const { return fsm_; }
+
+    // The open-time FSM correction of 05 section 7, run once by
+    // open_existing after recovery (and on the fast path, where
+    // it is the only pass): the entry array is rebuilt by a
+    // reachability walk from the root — tree pages and the
+    // pages of every chain a retained cell or header references
+    // are reached and get entries computed from their images
+    // (overflow pages keep the garbage figure the loaded
+    // snapshot carried, the one figure that is not
+    // image-derived); every other page is Free. This is the
+    // catch-all that recovers leaked chain pages (06 section
+    // 5.3): a page no retained version reaches is reusable no
+    // matter what any snapshot claimed. When no snapshot was
+    // loaded the same walk IS the section 7 rebuild, and a torn
+    // page met while classifying fails the open with
+    // Error::Corrupt, as the design states for the rebuild scan;
+    // with a snapshot loaded, classification of an unreached
+    // page is best-effort (its bytes are irrelevant — it is
+    // Free either way). One refinement, for the free list's
+    // safety: a torn tree page in correction mode does not
+    // fail the open (03 section 3.2 surfaces it at access; the
+    // root is verified separately by open_existing), but it
+    // makes the walk incomplete, and an incomplete walk frees
+    // nothing — pages it could not reach keep their snapshot
+    // entries, because "not reached" no longer proves "not
+    // live". `snapshot_loaded` says which case ran, for the
+    // text log line.
+    std::expected<void, ErrorState> rebuild_fsm(bool snapshot_loaded);
 
     // Transaction IDs come from this counter (06 section 1). The
     // meta page's next_tx_id is refreshed from it whenever the meta
@@ -226,7 +278,12 @@ struct DbInner {
     // the aborted outcome. The abort procedure calls this only
     // after its undo has fully run, so no cell can still name
     // the transaction as a live creator/deleter when the outcome
-    // becomes visible to vacuum.
+    // becomes visible to vacuum. One caller is the exception:
+    // commit phase 1's I/O failure (07 section 7.3) publishes
+    // without undo, deliberately — its versions and deleter
+    // marks stay in the chains under this entry's protection,
+    // and drop_status_outcomes_below's aborted arm carries the
+    // conditions that keep that sound.
     void publish_aborted(TxId tx);
     // Drops a transaction's status entry without an outcome.
     // Only for endings that provably published no versions and
@@ -247,6 +304,152 @@ struct DbInner {
     // consumes this; versions a live snapshot can still resolve
     // to are never reclaimed.
     std::uint64_t oldest_active_snapshot() const;
+    // The IDs whose outcome is currently published as
+    // aborted. A vacuum round snapshots this set at its start:
+    // the snapshot is the eligibility set for the aborted arm
+    // of drop_status_outcomes_below below.
+    std::unordered_set<TxId> aborted_tx_ids() const;
+    // Drops finished status outcomes a vacuum round at
+    // `horizon` no longer needs (01 section 4.3, rule 3). The
+    // two arms have different soundness arguments:
+    //
+    //   - A COMMITTED outcome with csn <= horizon drops
+    //     unconditionally: after the drop the ID reads as
+    //     unknown — committed at sequence 0 — which is exact
+    //     for every snapshot that can still exist, because
+    //     every live snapshot is at or past the horizon.
+    //   - An ABORTED outcome drops only when BOTH hold: the
+    //     round ran a COMPLETE collection pass (no phase cut
+    //     by the page quantum, the time quantum, or the stop
+    //     flag), and the ID is in `aborted_at_round_start`,
+    //     the set snapshotted when that pass began. The extra
+    //     conditions exist because one abort path breaks rule
+    //     2's premise: commit phase 1's I/O failure (07 section
+    //     7.3) publishes the aborted outcome WITHOUT running
+    //     undo, so the transaction's versions and deleter marks
+    //     are still physically in the chains, invisible only
+    //     because the entry resolves them as aborted. Dropping
+    //     the entry would read the ID as committed at 0 — the
+    //     inserts would become visible and the marks would
+    //     take effect. A complete pass is what retires the
+    //     physical traces: it collects the aborted versions
+    //     (05 section 4, rule 3) and clears the aborted
+    //     deleter marks on the survivors of every leaf, after
+    //     which no cell can still consult the ID. An ID that
+    //     aborted DURING the pass is not in the snapshot set —
+    //     the pass may have walked its leaves before the
+    //     outcome was published — so it waits for a later
+    //     round.
+    //
+    // Active entries are never dropped.
+    void drop_status_outcomes_below(
+        std::uint64_t horizon,
+        const std::unordered_set<TxId>& aborted_at_round_start,
+        bool complete_pass);
+
+    // ---- Operation epochs and tree-page quarantine
+    // (design-mvcc/05 sections 5.3 and 5.4) -------------------
+    // Vacuum unlinks an empty leaf, but the leaf's PageID must
+    // not be reused while any tree operation that was in
+    // flight at the splice could still hold the ID — a scan
+    // following right links, a descent that copied the ID out
+    // of a parent — because the holder would find a page of a
+    // different key range (or a different kind) under it. The
+    // mechanism is an operation epoch: every public Tree
+    // operation takes a ticket on entry (begin_op_ticket) and
+    // returns it on exit. Tickets are numbered by a monotone
+    // counter. When vacuum unlinks a leaf it records the
+    // counter's value at the splice as the page's
+    // `release_after`; the page sits in the FSM's Quarantined
+    // state — visible, accounted, but not allocatable — until
+    // every ticket numbered <= release_after has been returned
+    // (oldest_active_op_ticket() > release_after), at which
+    // point release_quarantined_pages() moves it to Free.
+    // Overflow chain pages are never quarantined (06 section
+    // 5.4: no operation holds a chain PageID across operations
+    // the way descents hold tree PageIDs).
+    class OpTicket {
+      public:
+        OpTicket() = default;
+        OpTicket(DbInner* inner, std::uint64_t number)
+            : inner_(inner), number_(number) {}
+        OpTicket(const OpTicket&) = delete;
+        OpTicket& operator=(const OpTicket&) = delete;
+        OpTicket(OpTicket&& other) noexcept
+            : inner_(other.inner_), number_(other.number_) {
+            other.inner_ = nullptr;
+        }
+        OpTicket& operator=(OpTicket&& other) noexcept {
+            if (this != &other) {
+                release();
+                inner_ = other.inner_;
+                number_ = other.number_;
+                other.inner_ = nullptr;
+            }
+            return *this;
+        }
+        ~OpTicket() { release(); }
+        std::uint64_t number() const { return number_; }
+
+      private:
+        void release();
+        DbInner* inner_ = nullptr;
+        std::uint64_t number_ = 0;
+    };
+    // Takes the ticket a tree operation holds for its whole
+    // duration. Cheap: one atomic increment and a short vector
+    // push under a mutex the ticket path never holds across
+    // page work.
+    OpTicket begin_op_ticket();
+    // The number of tickets issued so far: the epoch counter
+    // vacuum reads at a splice.
+    std::uint64_t op_tickets_issued() const {
+        return op_tickets_issued_.load();
+    }
+    // The smallest ticket number still in flight, or the
+    // current op_tickets_issued() when none is (05 section
+    // 5.3's formula) — the value release_after is compared
+    // against.
+    std::uint64_t oldest_active_op_ticket() const;
+    // Records `id` as quarantined with the given release
+    // point, and publishes the FSM's Quarantined state for it
+    // (figures zeroed: the page holds nothing any more).
+    void note_page_quarantined(PageId id, std::uint64_t release_after);
+    // Moves every quarantined page whose release point has
+    // passed to Free; returns how many moved. Called at the
+    // start of a vacuum round and by the page allocator before
+    // it consults the free set, so a passed page is never
+    // stranded behind a quiet database.
+    std::size_t release_quarantined_pages();
+    // Open-path seeding: a checkpoint snapshot can carry
+    // Quarantined entries across a restart, but the release
+    // points are in-memory only. After a restart no operation
+    // from before the crash can still hold a PageID, so every
+    // such page is seeded with release_after = 0 — releasable
+    // at the first release pass.
+    void seed_quarantine_from_fsm();
+
+    // ---- Vacuum trigger bookkeeping (design-mvcc/05 section
+    // 6) -------------------------------------------------------
+    // The delete-count trigger arm counts the deletes
+    // transactions have COMMITTED since vacuum last ran. The
+    // transaction layer reports them at publication time
+    // (tx.cpp's commit path), so aborted or still-running
+    // deletes never arm the trigger. The baseline is the
+    // counter's value at the end of the last vacuum round;
+    // the scheduler's workload predicate compares the two.
+    void note_committed_deletes(std::uint64_t count) {
+        committed_deletes_.fetch_add(count);
+    }
+    std::uint64_t committed_delete_count() const {
+        return committed_deletes_.load();
+    }
+    std::uint64_t vacuum_delete_baseline() const {
+        return vacuum_delete_baseline_.load();
+    }
+    void set_vacuum_delete_baseline(std::uint64_t value) {
+        vacuum_delete_baseline_.store(value);
+    }
 
     // Root pointer (01 section 4): the in-memory copy is
     // authoritative while the DB is open and is guarded by the root
@@ -311,11 +514,15 @@ struct DbInner {
 
     // Publishes the meta page for a completed checkpoint (03
     // sections 4.1 step 5 and 6.3): last completed checkpoint,
-    // redo start, and the log start the truncation step is about
-    // to produce, in one generation, fsynced before returning —
-    // the fsync is what licenses the unlinks that follow it.
+    // redo start, the log start the truncation step is about
+    // to produce, and the fsm_snapshot_lsn naming the
+    // FsmSnapshot chunk set this checkpoint emitted just before
+    // its EndCheckpoint (05 section 7; 0 when it emitted none),
+    // in one generation, fsynced before returning — the fsync
+    // is what licenses the unlinks that follow it.
     std::expected<void, ErrorState> publish_checkpoint_meta(
-        Lsn end_lsn, Lsn redo_start, Lsn log_start_candidate);
+        Lsn end_lsn, Lsn redo_start, Lsn log_start_candidate,
+        Lsn fsm_snapshot_lsn);
 
     // The configuration this instance was opened with (00
     // section 4.3) and where it came from (the file read, or
@@ -338,6 +545,27 @@ struct DbInner {
     // The text logger (00 section 5): a no-op unless the
     // configuration named a log file.
     TextLog& text_log() { return text_log_; }
+
+    // The background scheduler (00 section 6): owns the one
+    // background thread, started by start_scheduler() at the
+    // end of a successful open and stopped at the beginning of
+    // shutdown() / close(). Exposed so the vacuum task of 05
+    // can replace its placeholder registration and tests can
+    // drive tasks through run_task_now.
+    Scheduler& scheduler() { return scheduler_; }
+
+    // WAL bytes appended since the last completed checkpoint
+    // (any kind): the append position now minus the append
+    // position captured when that checkpoint completed. This
+    // is the checkpoint task's workload counter of 00 section
+    // 6.2 — measured from the completion point, so a
+    // checkpoint's own End record (appended before completion)
+    // never counts toward re-triggering its successor.
+    std::uint64_t wal_appended_since_checkpoint() const {
+        const Lsn next = log.next_lsn();
+        const Lsn base = checkpoint_wal_base_.load();
+        return next >= base ? next - base : 0;
+    }
 
     // The FPI reference point of 03 section 3.1: the end LSN of
     // the last completed checkpoint. A page whose stamp is older
@@ -373,21 +601,13 @@ struct DbInner {
     // The fuzzy runtime checkpoint of 03 section 4: callable
     // while transactions run (the protocol is in
     // wal/checkpoint.cpp). Serialised against every other
-    // checkpoint of this instance.
+    // checkpoint of this instance. The no-argument form is a
+    // manual run (the trigger name its log lines carry); the
+    // scheduler's checkpoint task passes the arm that fired
+    // ("interval" / "wal_threshold").
     std::expected<CheckpointOutcome, ErrorState> run_checkpoint();
-
-    // The configuration-driven checkpoint trigger (00 sections
-    // 4.4 and 6): called at the end of a successful commit /
-    // rollback, it runs a fuzzy checkpoint when the configured
-    // interval has elapsed since the last completed checkpoint
-    // or the configured WAL threshold has been appended past it.
-    // A checkpoint already in flight, a closing database, and a
-    // failed opportunistic checkpoint are all silent no-ops (the
-    // failure is text-logged): the trigger must never fail or
-    // block the operation that noticed it was due. The scheduler
-    // of 00 section 6 will own this policy later; until then this
-    // hook is what consumes the two checkpoint.* settings.
-    void maybe_checkpoint();
+    std::expected<CheckpointOutcome, ErrorState> run_checkpoint(
+        std::string_view trigger);
 
     // Publishes the current meta content once more (to the other
     // copy, next generation). Used by the open path after a
@@ -436,9 +656,22 @@ struct DbInner {
     // Commit marks Committing; Abort marks Aborting; End removes
     // the entry. Precondition: att_mutex_ held.
     void note_att_locked(const LogRecord& record, Lsn lsn);
+    // Returns one operation ticket (see begin_op_ticket).
+    void end_op_ticket(std::uint64_t number);
     // Snapshots the registry and aborts every still-active
     // transaction in it (the abort procedure of tx.cpp).
     void force_rollback_all();
+    // Registers the three built-in scheduler tasks of 00
+    // section 6.1 (checkpoint, the vacuum placeholder, the
+    // deadlock sweep) over this instance's components, wires
+    // the WAL-poison check, and starts the scheduler thread.
+    // Called at the very end of create() / open_existing(),
+    // after recovery has completed and the open line is
+    // logged — the scheduler's tasks assume a fully open
+    // database. The vacuum registration is a placeholder (its
+    // run body reports nothing-to-do): the vacuum task of 05
+    // replaces it by name through scheduler().register_task.
+    void start_scheduler();
     // The text log's open line (00 section 5.3): the database
     // path, the effective configuration source, and the format
     // version. Emitted once per successful create / open, after
@@ -457,6 +690,24 @@ struct DbInner {
     // here as the design prescribes; TxState's charge handles
     // point at it, and DbInner outlives every transaction.
     MemoryBudget memory_budget_;
+    // The background scheduler (00 section 6), constructed
+    // over the text logger above (declared earlier, so it is
+    // initialised before this member and destroyed after it).
+    // Its thread is started by start_scheduler() at the end of
+    // open and joined by shutdown() / close() before any
+    // component it drives is torn down.
+    Scheduler scheduler_;
+    // The workload-trigger bookkeeping of 00 section 6.2: the
+    // append position captured when the last checkpoint of any
+    // kind completed (the constructor seeds it with the log's
+    // start position), and the highest append end the append
+    // path has already notified the scheduler about. The
+    // second is guarded by att_mutex_ (the append path holds
+    // it); the first is atomic because checkpoint completion
+    // and the append path update/read it from different
+    // threads.
+    std::atomic<Lsn> checkpoint_wal_base_{0};
+    Lsn wal_notified_lsn_ = 0;  // under att_mutex_
     // The in-memory active transaction table (see
     // append_log_record): att_mutex_ serialises every log append
     // together with its table update, and the checkpoint's ATT
@@ -465,14 +716,9 @@ struct DbInner {
     std::map<TxId, AttEntry> att_;  // under att_mutex_
     // Serialises checkpoints of this instance against each
     // other (create / recovery-end / shutdown / runtime /
-    // opportunistic): the protocol's steps assume one run at a
+    // scheduler): the protocol's steps assume one run at a
     // time.
     std::mutex checkpoint_mutex_;
-    // When the last checkpoint completed (any kind), as
-    // steady-clock milliseconds: the interval half of
-    // maybe_checkpoint's trigger. Seeded at construction, so the
-    // first interval is measured from the open.
-    std::atomic<std::int64_t> last_checkpoint_ms_{0};
     MetaPage meta_;
     // The physical copy (page 0 or 1) holding meta_'s content as
     // the newest valid generation; write_meta_locked publishes to
@@ -490,10 +736,12 @@ struct DbInner {
     std::atomic<std::uint64_t> next_tx_id_{1};
     mutable std::mutex registry_mutex_;
     std::unordered_set<TxState*> registry_;  // under registry_mutex_
-    // The page-kind bookkeeping table (see the public section
-    // above): session-scoped, under its own mutex.
-    mutable std::mutex page_kinds_mutex_;
-    std::map<PageId, PageKindEntry> page_kinds_;  // under page_kinds_mutex_
+    // The free space map (design-mvcc/05 section 2): one entry
+    // per page, synchronised by its own mutex. Sized to the
+    // meta page's page count at construction, grown by
+    // allocation, replaced wholesale by a loaded snapshot and
+    // by the open-time correction (rebuild_fsm).
+    FreeSpaceMap fsm_;
     // The MVCC status table and commit sequence (01 section
     // 4.3), both under status_mutex_. Finished outcomes stay in
     // the table until Phase 3's vacuum drops the ones below its
@@ -508,6 +756,24 @@ struct DbInner {
     };
     std::map<TxId, StatusEntry> status_table_;  // under status_mutex_
     std::uint64_t commit_seq_ = 0;              // under status_mutex_
+    // Operation-epoch state (05 sections 5.3/5.4): the ticket
+    // counter is atomic because begin_op_ticket reads it on
+    // every tree operation; the in-flight set and the
+    // quarantine map are small (bounded by the thread count
+    // and the unlinked-but-unreleased page count) and take
+    // only short critical sections — no page work happens
+    // under either mutex.
+    std::atomic<std::uint64_t> op_tickets_issued_{0};
+    mutable std::mutex op_ticket_mutex_;
+    std::vector<std::uint64_t> active_op_tickets_;  // op_ticket_mutex_
+    std::mutex quarantine_mutex_;
+    // Quarantined tree PageID -> its release_after epoch.
+    std::unordered_map<PageId, std::uint64_t> quarantine_;
+    // The delete counter and vacuum's baseline over it (05
+    // section 6): plain atomics, bumped at commit publication
+    // and read by the scheduler's workload predicate.
+    std::atomic<std::uint64_t> committed_deletes_{0};
+    std::atomic<std::uint64_t> vacuum_delete_baseline_{0};
 };
 
 }  // namespace jomodb

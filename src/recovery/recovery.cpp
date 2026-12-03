@@ -541,20 +541,19 @@ class RecoveryUndoSink final : public PageChangeSink {
         if (!appended) return fail_like<void>(appended);
         inner_.pool.note_page_record(guard.page_id(), appended.value());
         guard.mark_dirty();
-        // Page-kind bookkeeping, as in the runtime sink
-        // (design-mvcc/05 section 2).
-        auto kind = DbInner::PageKind::kOverflow;
-        auto state = DbInner::PageState::kInUse;
+        // FSM registration, as in the runtime sink
+        // (design-mvcc/05 sections 2–3): a tree page's entry is
+        // recomputed from the published image; an overflow page
+        // registers kind/state only.
         if (!bytes.empty() &&
-            bytes[0] == static_cast<std::byte>(PageType::kLeaf)) {
-            kind = DbInner::PageKind::kTreeLeaf;
-            state = DbInner::PageState::kInTree;
-        } else if (!bytes.empty() &&
-                   bytes[0] == static_cast<std::byte>(PageType::kInternal)) {
-            kind = DbInner::PageKind::kTreeInternal;
-            state = DbInner::PageState::kInTree;
+            (bytes[0] == static_cast<std::byte>(PageType::kLeaf) ||
+             bytes[0] == static_cast<std::byte>(PageType::kInternal))) {
+            inner_.note_tree_page(guard.page_id(), image.page_image);
+        } else {
+            inner_.note_page_kind(guard.page_id(),
+                                  DbInner::PageKind::kOverflow,
+                                  DbInner::PageState::kInUse);
         }
-        inner_.note_page_kind(guard.page_id(), kind, state);
         return {};
     }
 
@@ -603,6 +602,14 @@ class RecoveryUndoSink final : public PageChangeSink {
         inner_.pool.note_page_record(guard.page_id(), stamp);
         TreePage(guard.bytes()).set_page_lsn(stamp);
         guard.mark_dirty();
+        // FSM registration, as in page_created above: undo
+        // changes a tree page's content, so its entry is
+        // recomputed from the post-change image (`after` was
+        // copied before the stamp was written into the frame;
+        // the figures do not read the stamp field).
+        if (!OverflowPage::is_overflow_image(after)) {
+            inner_.note_tree_page(guard.page_id(), after);
+        }
         return {};
     }
 
