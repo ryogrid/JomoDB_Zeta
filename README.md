@@ -87,6 +87,42 @@ ctest --test-dir build-tsan -R "stress|contention|storm|log_concurrency"
 (ThreadSanitizer needs ASLR disabled for its shadow mapping on
 some kernels — e.g. run the test binaries under `setarch -R`.)
 
+## Using JomoDB as a library
+
+JomoDB is an embedded library: build it once as a static
+archive and link it into your own program. The only header a
+consumer needs is `include/jomodb/jomodb.hpp`; the library
+itself depends on nothing beyond a C++23 standard library and
+POSIX file I/O.
+
+Build the static library (`-DBUILD_SHARED_LIBS=OFF` guarantees
+a static archive; it is also the default):
+
+```sh
+cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF
+cmake --build build-release --target jomodb
+# produces build-release/libjomodb.a
+```
+
+Link it with a plain command line:
+
+```sh
+g++ -std=c++23 -I include your_app.cpp build-release/libjomodb.a -pthread -o your_app
+```
+
+Or, from a CMake project, take the library target in-tree —
+this is the route [`app-sample/`](app-sample/) uses:
+
+```cmake
+add_subdirectory(path/to/JomoDB jomodb)
+target_link_libraries(your_app PRIVATE jomodb)
+```
+
+[`app-sample/`](app-sample/) contains a small, complete
+example program (open, insert, get, range scan, update, delete,
+snapshot reads, shutdown) with build instructions for both the
+in-tree route and a prebuilt `libjomodb.a`.
+
 ## API summary
 
 The public header is [`include/jomodb/jomodb.hpp`](include/jomodb/jomodb.hpp);

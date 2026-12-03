@@ -24,6 +24,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <string>
@@ -47,6 +48,54 @@ std::string scratch_path(const std::string& name) {
 void cleanup(const std::string& base) {
     ::unlink(base.c_str());
     ::unlink((base + ".wal").c_str());
+    // The WAL is a segment family ("<db>.wal.NNNNNNNNNN") since
+    // the ARIES redesign; the two unlinks above are the original
+    // two-file layout. The segment files must go too: with the
+    // base file unlinked but segments left behind, the next open
+    // of the same path refuses the database (a log with no meta
+    // page is not a fresh database). Checkpoint truncation
+    // deletes the segment prefix, so the surviving indices start
+    // at an arbitrary offset; scan a range far beyond anything
+    // this benchmark can produce (4096 segments = 64 GiB of log)
+    // and unlink whatever exists.
+    for (int i = 0; i < 4096; ++i) {
+        char seg[320];
+        std::snprintf(seg, sizeof seg, "%s.wal.%010d", base.c_str(), i);
+        ::unlink(seg);
+    }
+}
+
+// Result-recording support (bench/RESULTS.md): when the
+// environment variable JOMODB_BENCH_LOG_DIR names a directory,
+// write a "<db>.conf" next to each benchmark database enabling
+// the text log for that database alone (log.file points at
+// "<db basename>.log" inside the directory; the config discovery
+// rule reads the file at open). The config sets nothing else,
+// so every checkpoint / vacuum / scheduler setting stays at its
+// compiled-in default and the measured behaviour is the stock
+// behaviour — only the operations log is switched on, so the
+// recorded run can report which background events fired while
+// it ran. With the variable unset, no config file is written
+// and the benchmark behaves exactly as before.
+//
+// A second variable, JOMODB_BENCH_CONF_EXTRA, appends its value
+// verbatim as extra config lines after the log.file line. It
+// exists for diagnostic variant runs (recorded as such in
+// bench/RESULTS.md — e.g. a shortened vacuum interval to test
+// whether a failure is vacuum-cadence-sensitive); the stock
+// recorded runs never set it.
+void maybe_enable_text_log(const std::string& db_path) {
+    const char* dir = std::getenv("JOMODB_BENCH_LOG_DIR");
+    if (dir == nullptr || *dir == '\0') return;
+    FILE* f = std::fopen((db_path + ".conf").c_str(), "w");
+    if (f == nullptr) return;
+    const std::string base =
+        db_path.substr(db_path.find_last_of('/') + 1);
+    std::fprintf(f, "log.file = %s/%s.log\n", dir, base.c_str());
+    if (const char* extra = std::getenv("JOMODB_BENCH_CONF_EXTRA")) {
+        if (*extra != '\0') std::fprintf(f, "%s\n", extra);
+    }
+    std::fclose(f);
 }
 
 std::vector<std::byte> make_value(std::uint64_t n) {
@@ -159,6 +208,7 @@ RunResult bench_disjoint(int threads, bool read_only, long txs_per_thread) {
     const std::string path =
         scratch_path(read_only ? "disjoint-read" : "disjoint-write");
     cleanup(path);
+    maybe_enable_text_log(path);
     auto opened = Db::open(path);
     if (!opened) {
         std::fprintf(stderr, "open failed\n");
@@ -202,6 +252,7 @@ RunResult bench_disjoint(int threads, bool read_only, long txs_per_thread) {
 RunResult bench_shared(int threads, long commits_per_thread) {
     const std::string path = scratch_path("shared-write");
     cleanup(path);
+    maybe_enable_text_log(path);
     auto opened = Db::open(path);
     if (!opened) {
         std::fprintf(stderr, "open failed\n");
