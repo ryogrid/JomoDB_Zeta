@@ -199,6 +199,22 @@ struct Round {
     // aborted arm of the drop requires (see
     // DbInner::drop_status_outcomes_below).
     bool cut_short = false;
+    // Set when the batch analysis finds a round-start aborted
+    // transaction still named by a batch that stays linked
+    // (05 section 4.1's whole-batch rule forbids collecting
+    // part of it, so the trace survives the pass): the drop
+    // reads it alongside cut_short — the pass was complete,
+    // but it did not retire that outcome's every trace.
+    // Batches RELEASED by the round are the mirror case and
+    // do not set this flag: their aborted traces are deferred
+    // to the batches' release points instead (the analysis
+    // collects them into the plans' released_aborted_ids and
+    // collect_leaf registers them with the DbInner), and the
+    // drop re-checks that deferral on every round.
+    bool batch_aborted_leftovers = false;
+    // The round-start eligibility set for the outcome drop
+    // (snapshotted in run_vacuum_round before any phase runs).
+    const std::unordered_set<TxId>& aborted_at_start;
 
     bool budget_left() const {
         return pages_left > 0 &&
@@ -283,6 +299,38 @@ std::expected<void, ErrorState> free_chain_pages(Round& round,
 // Version evaluation and collection in one leaf (05 section 4)
 // ------------------------------------------------------------------
 
+// The successor state a group's judgement carries from one
+// version to the next older one (and, at the segment boundary,
+// from the in-leaf segment into the spill batches behind it —
+// the collectable set of a logical chain is judged on the
+// chain as a whole, 05 section 4): whether a surviving-or-
+// judged successor exists yet, and the commit sequence it
+// contributes (unbounded while its creator is still active).
+struct SuccessorState {
+    bool have = false;
+    std::uint64_t csn = 0;
+};
+
+// One version group of the walked leaf: everything the batch
+// analysis (05 section 4, class 5) needs to continue the
+// group's judgement into its spill batches and to act on the
+// result — the group's survivor range in LeafWalk::survivors,
+// its key descriptor (for building a promotion cell), its
+// batch link, and the successor state the in-leaf judgement
+// ended with.
+struct GroupWalk {
+    std::size_t survivor_begin = 0;
+    std::size_t survivor_end = 0;
+    bool in_leaf_survivor = false;
+    std::span<const std::byte> key_stored;
+    std::uint64_t key_length = 0;
+    PageId key_chain_head = 0;
+    // The group's spill-batch link (01 section 3.4), read from
+    // its oldest in-leaf cell; 0 when the group never spilled.
+    PageId version_chain_head = 0;
+    SuccessorState end_successor;
+};
+
 // The outcome of walking one leaf's version groups against a
 // horizon: the survivors (write-form cells whose spans point
 // into the walked image, which the caller keeps alive), the
@@ -313,6 +361,9 @@ struct LeafWalk {
     // outcome drop).
     std::uint64_t marks_cleared = 0;
     std::uint64_t garbage_bytes = 0;
+    // The leaf's groups, in slot order (see GroupWalk): the
+    // batch analysis and the collection act on them.
+    std::vector<GroupWalk> groups;
 };
 
 // The per-version decisions of 05 section 4, transcribed once
@@ -345,12 +396,57 @@ struct LeafWalk {
 // of a key's cells share one key descriptor (06 section 3.1),
 // so the chain is referenced by the group's cells alone and
 // is freed with the last of them.
+
+// Judges one version (05 section 4's rules 1–3, transcribed
+// from the in-leaf walk): returns true when the version
+// survives, and advances `successor` exactly as the walk's
+// per-cell code does — an aborted creator is collected and is
+// not a successor; an active creator survives and shields
+// everything older behind an unbounded successor; a committed
+// (or unknown) creator is judged by the tombstone test when
+// it is the newest judged so far and by its successor's
+// sequence otherwise, and becomes the successor either way.
+// Shared by the in-leaf walk and the batch analysis so a
+// version's fate never depends on which side of the spill
+// boundary it sits.
+bool judge_version(DbInner& inner, TxId creator, TxId deleter,
+                   SuccessorState& successor, std::uint64_t horizon) {
+    constexpr std::uint64_t kUnbounded = ~std::uint64_t{0};
+    const FsmTxResolution creator_res = resolve_status(inner, creator);
+    if (creator_res.outcome == FsmTxResolution::Outcome::kAborted) {
+        return false;  // rule 3; not a successor either
+    }
+    if (creator_res.outcome == FsmTxResolution::Outcome::kActive) {
+        successor.have = true;
+        successor.csn = kUnbounded;
+        return true;
+    }
+    const std::uint64_t csn = resolution_csn(creator_res);
+    bool keep = true;
+    if (!successor.have) {
+        bool tombstone = false;
+        if (deleter != 0) {
+            const FsmTxResolution deleter_res =
+                resolve_status(inner, deleter);
+            if (resolution_committed(deleter_res) &&
+                resolution_csn(deleter_res) <= horizon) {
+                tombstone = true;
+            }
+        }
+        keep = !tombstone;
+    } else {
+        keep = successor.csn > horizon;
+    }
+    successor.have = true;
+    successor.csn = csn;
+    return keep;
+}
+
 LeafWalk walk_leaf(DbInner& inner, const TreePage& page,
                    std::uint64_t horizon) {
     LeafWalk walk;
     const std::size_t content_span = kPageSize - page.content_start();
     walk.garbage_bytes = content_span - page.live_content_bytes();
-    constexpr std::uint64_t kUnbounded = ~std::uint64_t{0};
     const std::size_t cells = page.cell_count();
     std::size_t slot = 0;
     while (slot < cells) {
@@ -360,41 +456,22 @@ LeafWalk walk_leaf(DbInner& inner, const TreePage& page,
                         page.leaf_cell(slot))) {
             ++group_end;
         }
-        bool have_successor = false;
-        std::uint64_t successor_csn = 0;
+        SuccessorState successor;
         bool group_any_survivor = false;
         const PageId group_key_chain =
             page.leaf_cell(slot).key_chain_head;
+        GroupWalk group;
+        group.survivor_begin = walk.survivors.size();
+        group.key_stored = page.leaf_cell(slot).key;
+        group.key_length = page.leaf_cell(slot).key_length;
+        group.key_chain_head = group_key_chain;
+        group.version_chain_head =
+            page.leaf_cell(group_end - 1).version_chain_head;
         for (std::size_t i = slot; i < group_end; ++i) {
             const TreePage::LeafCell cell = page.leaf_cell(i);
-            const FsmTxResolution creator =
-                resolve_status(inner, cell.creator);
-            bool keep = true;
-            if (creator.outcome == FsmTxResolution::Outcome::kAborted) {
-                keep = false;  // rule 3; not a successor either
-            } else if (creator.outcome ==
-                       FsmTxResolution::Outcome::kActive) {
-                have_successor = true;
-                successor_csn = kUnbounded;
-            } else {
-                const std::uint64_t csn = resolution_csn(creator);
-                if (!have_successor) {
-                    bool tombstone = false;
-                    if (cell.deleter != 0) {
-                        const FsmTxResolution deleter =
-                            resolve_status(inner, cell.deleter);
-                        if (resolution_committed(deleter) &&
-                            resolution_csn(deleter) <= horizon) {
-                            tombstone = true;
-                        }
-                    }
-                    keep = !tombstone;
-                } else {
-                    keep = successor_csn > horizon;
-                }
-                have_successor = true;
-                successor_csn = csn;
-            }
+            const bool keep = judge_version(inner, cell.creator,
+                                            cell.deleter, successor,
+                                            horizon);
             if (keep) {
                 TreePage::LeafCellData data;
                 data.key = cell.key;
@@ -405,6 +482,7 @@ LeafWalk walk_leaf(DbInner& inner, const TreePage& page,
                 data.value_chain_head = cell.value_chain_head;
                 data.creator = cell.creator;
                 data.deleter = cell.deleter;
+                data.version_chain_head = cell.version_chain_head;
                 if (data.deleter != 0 &&
                     resolve_status(inner, data.deleter).outcome ==
                         FsmTxResolution::Outcome::kAborted) {
@@ -435,15 +513,374 @@ LeafWalk walk_leaf(DbInner& inner, const TreePage& page,
                 }
             }
         }
-        if (!group_any_survivor && group_key_chain != kNoPage) {
-            walk.key_chains.push_back(group_key_chain);
-        }
-        if (group_any_survivor && group_key_chain != kNoPage) {
-            walk.retained_chains.push_back(group_key_chain);
+        group.survivor_end = walk.survivors.size();
+        group.in_leaf_survivor = group_any_survivor;
+        group.end_successor = successor;
+        walk.groups.push_back(group);
+        if (group.version_chain_head == 0) {
+            // No spill tail: the group's fate is decided by
+            // its in-leaf cells alone, here. A group WITH a
+            // tail defers its key chain's disposition to the
+            // batch analysis, which knows whether the logical
+            // chain survives anywhere.
+            if (!group_any_survivor && group_key_chain != kNoPage) {
+                walk.key_chains.push_back(group_key_chain);
+            }
+            if (group_any_survivor && group_key_chain != kNoPage) {
+                walk.retained_chains.push_back(group_key_chain);
+            }
         }
         slot = group_end;
     }
     return walk;
+}
+
+// ------------------------------------------------------------------
+// Spill batch analysis (05 section 4, class 5)
+// ------------------------------------------------------------------
+
+// One spill batch of a group, as the analysis read it, with
+// the per-record judgement the shared rules produced.
+struct BatchInfo {
+    PageId head = 0;
+    PageId previous_batch_head = 0;
+    std::vector<PageId> pages;
+    std::vector<VersionRecord> records;
+    std::vector<char> record_kept;  // parallel to records
+    bool fully_collectable = false; // every record collectable
+    bool has_survivor = false;      // some record survives
+};
+
+// What the analysis decides for one group with a spill tail:
+// the figures the evaluation pass publishes, and the
+// collection plan collect_leaf executes — whole batches
+// released from the old end, the severing target, and, when
+// the group's in-leaf segment collected in full while a batch
+// record survives, the promotion that keeps the chain's head
+// in the leaf (01 section 3.1).
+struct BatchPlan {
+    bool has_batches = false;
+    std::vector<BatchInfo> batches;  // newest first
+    // The logical chain has a surviving version somewhere
+    // (drives the group's key chain disposition).
+    bool any_survivor = false;
+    // Pages of the released batches, in enumeration order
+    // (read while the batches were still linked, 05 section
+    // 5.3), marked Quarantined after the severing; the value
+    // chains of the records they held, freed after the leaf
+    // rewrite; and the count of records removed.
+    std::vector<PageId> release_pages;
+    std::vector<PageId> release_value_chains;
+    std::uint64_t records_removed = 0;
+    // Round-start aborted transactions named by the records
+    // the release removes — as a removed record's creator, or
+    // as a deleter mark on one. Their outcomes must not drop
+    // at round end even though the pass retired every LINKED
+    // trace: a reader that copied a released batch's head
+    // before the severing may still be streaming it under its
+    // operation ticket, resolving these IDs with no latch
+    // held. collect_leaf registers them with
+    // DbInner::defer_aborted_outcome_drop at the batch's
+    // release point, and the drop re-checks the epoch on
+    // later rounds.
+    std::vector<TxId> released_aborted_ids;
+    // The oldest retained batch whose previous-batch field
+    // the severing PageRewrite zeroes (0 = no severing).
+    PageId sever_target = 0;
+    // Promotion (see above): the record that becomes the
+    // group's in-leaf cell, and the copy of its source batch —
+    // the records strictly older than it, written as a fresh
+    // batch with previous-batch link `copy_prev` — when any
+    // such records exist.
+    bool promote = false;
+    VersionRecord promoted;
+    bool copy_needed = false;
+    std::vector<VersionRecord> copy_records;
+    PageId copy_prev = 0;
+    // The batch link the group's leaf tail must carry after
+    // the round. When copy_needed is set the caller replaces
+    // this with the written copy's head.
+    PageId final_tail_link = 0;
+    // Pages in fully collectable batches (the FSM figure and
+    // ranking input of 05 sections 2 and 6).
+    std::uint64_t fully_collectable_pages = 0;
+    bool has_work = false;  // any release, severing, or promotion
+};
+
+// Analyses one group's spill batches: reads them newest
+// first, continues the group's judgement from the in-leaf
+// walk's end successor state with the identical rules, sets
+// the batches' FSM garbage figures (05 section 3's refresh
+// row for a group with spill batches), decides the group's
+// key chain disposition into `walk`, and returns the
+// collection plan. Collectable versions always form a suffix
+// of the logical chain, so the release set is a run of whole
+// batches from the old end (05 section 4.1's hard rule: never
+// a proper part of a batch — a batch containing any surviving
+// record is retained entire, its collectable records deferred
+// garbage bounded by one batch per key).
+//
+// `aborted_at_start` is the round's outcome-drop eligibility
+// set, or null on the evaluation pass. When a batch that
+// stays linked after the plan still names one of those
+// transactions — as a record's creator, or as a deleter mark
+// vacuum cannot clear without a copy — `aborted_leftover` is
+// set: the round's pass has not physically retired that
+// outcome's every trace, so the outcome must not be dropped
+// at round end (see run_vacuum_round). The mirror case — an
+// aborted transaction named by records of a batch the plan
+// RELEASES — is collected into the plan's
+// released_aborted_ids (by status resolution, so it also
+// catches transactions that aborted after the round began):
+// the batch leaves the chain, but its outcome's drop is
+// deferred to the batch's release point, not cleared.
+std::expected<BatchPlan, ErrorState> analyse_group_batches(
+    DbInner& inner, LeafWalk& walk, const GroupWalk& group,
+    std::uint64_t horizon,
+    const std::unordered_set<TxId>* aborted_at_start,
+    bool& aborted_leftover) {
+    BatchPlan plan;
+    plan.has_batches = true;
+    plan.any_survivor = group.in_leaf_survivor;
+    OverflowChains chains(inner);
+    // Read the batches, newest first, following the
+    // previous-batch links — the enumeration of 05 section
+    // 5.3, done while everything is still linked.
+    PageId head = group.version_chain_head;
+    while (head != 0) {
+        auto batch = chains.read_batch(head);
+        if (!batch) return std::unexpected(batch.error());
+        BatchInfo info;
+        info.head = head;
+        info.previous_batch_head = batch.value().previous_batch_head;
+        info.pages = batch.value().pages;
+        info.records = std::move(batch.value().records);
+        head = info.previous_batch_head;
+        plan.batches.push_back(std::move(info));
+    }
+    // Judge the records, continuing the in-leaf walk's
+    // successor state across the boundary.
+    SuccessorState successor = group.end_successor;
+    for (BatchInfo& batch : plan.batches) {
+        batch.record_kept.assign(batch.records.size(), 0);
+        batch.fully_collectable = true;
+        for (std::size_t i = 0; i < batch.records.size(); ++i) {
+            const VersionRecord& record = batch.records[i];
+            const bool keep = judge_version(inner, record.creator,
+                                            record.deleter, successor,
+                                            horizon);
+            batch.record_kept[i] = keep ? 1 : 0;
+            if (keep) {
+                batch.has_survivor = true;
+                batch.fully_collectable = false;
+                plan.any_survivor = true;
+            }
+        }
+        if (batch.fully_collectable) {
+            plan.fully_collectable_pages += batch.pages.size();
+        }
+        // The batch garbage figure (05 section 2): the full
+        // page size per page once every record in the batch is
+        // collectable, else 0. The retained direction takes
+        // the same head-check shortcut as
+        // refresh_chain_garbage (collectability is monotone).
+        const std::uint16_t garbage =
+            batch.fully_collectable
+                ? static_cast<std::uint16_t>(kPageSize)
+                : std::uint16_t{0};
+        bool skip = false;
+        if (!batch.fully_collectable) {
+            const auto entry = inner.fsm().entry(batch.head);
+            if (entry && entry->garbage_bytes == 0) skip = true;
+        }
+        if (!skip) {
+            for (const PageId id : batch.pages) {
+                inner.fsm().set_garbage_bytes(id, garbage);
+            }
+        }
+    }
+    // The key chain's disposition, deferred by walk_leaf for
+    // groups with a tail: freed only when the logical chain
+    // survives nowhere.
+    if (group.key_chain_head != kNoPage) {
+        if (plan.any_survivor) {
+            walk.retained_chains.push_back(group.key_chain_head);
+        } else {
+            walk.key_chains.push_back(group.key_chain_head);
+        }
+    }
+    // The release run: whole batches from the old end,
+    // stopping at the first (from that end) batch containing
+    // a surviving record — the boundary batch, retained
+    // entire. Batches newer than the boundary that are fully
+    // collectable are retained this round (their garbage is
+    // deferred, not lost: the boundary moves as snapshots
+    // age, and a later round releases them).
+    const std::size_t count = plan.batches.size();
+    std::size_t boundary = count;  // index of the boundary batch
+    std::vector<char> released(count, 0);
+    for (std::size_t i = count; i-- > 0;) {
+        if (!plan.batches[i].fully_collectable) {
+            boundary = i;
+            break;
+        }
+        released[i] = 1;
+    }
+    const bool run_released = boundary + 1 < count || boundary == count;
+    // Promotion: the in-leaf segment collected in full but a
+    // batch record survives. The newest surviving record —
+    // the first kept record scanning newest first — becomes
+    // the group's in-leaf cell; its source batch is replaced
+    // by a copy holding the records strictly older than it
+    // (records newer than it in that batch are all
+    // collectable and are collected by the same act), and
+    // every batch newer than the source leaves the chain with
+    // it (the relink bypasses them, and they are wholly
+    // collectable by construction).
+    std::size_t source = count;  // index of the promotion source
+    if (!group.in_leaf_survivor && plan.any_survivor) {
+        for (std::size_t i = 0; i < count && source == count; ++i) {
+            for (std::size_t j = 0; j < plan.batches[i].records.size();
+                 ++j) {
+                if (plan.batches[i].record_kept[j]) {
+                    source = i;
+                    plan.promote = true;
+                    plan.promoted = plan.batches[i].records[j];
+                    // The promoted record's own mark, when its
+                    // deleter aborted, is void — cleared here
+                    // as walk_leaf clears survivors' marks.
+                    if (plan.promoted.deleter != 0 &&
+                        resolve_status(inner, plan.promoted.deleter)
+                                .outcome ==
+                            FsmTxResolution::Outcome::kAborted) {
+                        plan.promoted.deleter = 0;
+                    }
+                    BatchInfo& from = plan.batches[i];
+                    for (std::size_t k = j + 1; k < from.records.size();
+                         ++k) {
+                        VersionRecord kept = from.records[k];
+                        if (kept.deleter != 0 &&
+                            resolve_status(inner, kept.deleter)
+                                    .outcome ==
+                                FsmTxResolution::Outcome::kAborted) {
+                            kept.deleter = 0;  // void mark, as above
+                        }
+                        plan.copy_records.push_back(std::move(kept));
+                    }
+                    plan.copy_needed = !plan.copy_records.empty();
+                    // The copy links where the source batch
+                    // linked — unless the source IS the
+                    // boundary batch, whose older neighbours
+                    // are all in the release run: then the copy
+                    // is the oldest batch and links to 0.
+                    plan.copy_prev = (boundary == i)
+                                         ? PageId{0}
+                                         : from.previous_batch_head;
+                    plan.final_tail_link = plan.copy_prev;
+                    break;
+                }
+            }
+        }
+    }
+    if (plan.promote) {
+        // Release: the run, the source batch, and every batch
+        // newer than the source. Severing still applies to
+        // the boundary batch when it is not the source.
+        for (std::size_t i = 0; i <= source; ++i) released[i] = 1;
+        if (run_released && boundary != count && boundary != source) {
+            plan.sever_target = plan.batches[boundary].head;
+        }
+    } else {
+        plan.final_tail_link =
+            (boundary == count) ? PageId{0} : group.version_chain_head;
+        if (run_released && boundary != count) {
+            plan.sever_target = plan.batches[boundary].head;
+        }
+    }
+    // The release bookkeeping: pages to quarantine, value
+    // chains to free, records removed. For the promotion
+    // source only the records newer than the promoted one —
+    // the records before the first kept one — are removed:
+    // the promoted record moves to the leaf and the copy's
+    // records stay in the chain.
+    for (std::size_t i = 0; i < count; ++i) {
+        if (!released[i]) continue;
+        const BatchInfo& batch = plan.batches[i];
+        plan.release_pages.insert(plan.release_pages.end(),
+                                  batch.pages.begin(),
+                                  batch.pages.end());
+        std::size_t removed = batch.records.size();
+        if (plan.promote && i == source) {
+            removed = 0;
+            while (removed < batch.records.size() &&
+                   !batch.record_kept[removed]) {
+                ++removed;
+            }
+        }
+        plan.records_removed += removed;
+        for (std::size_t j = 0; j < removed; ++j) {
+            if (batch.records[j].value.chain_head != kNoPage) {
+                plan.release_value_chains.push_back(
+                    batch.records[j].value.chain_head);
+            }
+            // Aborted traces among the removed records: a
+            // creator (or deleter) that resolves aborted is,
+            // in a batch, necessarily a trace of the one abort
+            // path that publishes without undo (07 section
+            // 7.3) — an ordinary abort's undo removes its
+            // records before its outcome is published, so no
+            // batch can name it. The batch is about to be
+            // unlinked, but a streaming reader may still
+            // resolve the ID against the outcome, so the
+            // outcome's drop is deferred to the batch's
+            // release point (collect_leaf registers these).
+            const VersionRecord& record = batch.records[j];
+            if (resolve_status(inner, record.creator).outcome ==
+                FsmTxResolution::Outcome::kAborted) {
+                plan.released_aborted_ids.push_back(record.creator);
+            }
+            if (record.deleter != 0 &&
+                resolve_status(inner, record.deleter).outcome ==
+                    FsmTxResolution::Outcome::kAborted) {
+                plan.released_aborted_ids.push_back(record.deleter);
+            }
+        }
+    }
+    plan.has_work = plan.promote || plan.sever_target != 0 ||
+                    !plan.release_pages.empty();
+    // Aborted leftovers in batches that stay linked: a record
+    // naming a round-start aborted transaction (as creator,
+    // or as a deleter mark this round does not clear) means
+    // the pass has not retired that outcome's every trace.
+    // (Batches the plan releases are the mirror case, handled
+    // in the release bookkeeping above: their aborted traces
+    // go to released_aborted_ids and defer the drop to the
+    // batch's release point instead of blocking it outright.)
+    if (aborted_at_start != nullptr) {
+        for (std::size_t i = 0; i < count; ++i) {
+            if (released[i]) continue;
+            for (const VersionRecord& record : plan.batches[i].records) {
+                if (aborted_at_start->contains(record.creator) ||
+                    (record.deleter != 0 &&
+                     aborted_at_start->contains(record.deleter))) {
+                    aborted_leftover = true;
+                }
+            }
+        }
+        if (plan.promote) {
+            // The copy stays linked: a copied record whose
+            // creator is a round-start aborted transaction
+            // (possible — records older than the promoted one
+            // are copied verbatim, collectable or not) is a
+            // surviving trace too.
+            for (const VersionRecord& record : plan.copy_records) {
+                if (aborted_at_start->contains(record.creator)) {
+                    aborted_leftover = true;
+                }
+            }
+        }
+    }
+    return plan;
 }
 
 // Refreshes one overflow chain's FSM garbage figures from
@@ -504,8 +941,23 @@ std::expected<std::uint64_t, ErrorState> evaluate_leaf(
     PageImage image = image_of(fetched.value());
     const TreePage page{std::span<std::byte, kPageSize>(image)};
     if (page.type() != PageType::kLeaf) return std::uint64_t{0};
-    const LeafWalk walk = walk_leaf(inner, page, horizon);
+    LeafWalk walk = walk_leaf(inner, page, horizon);
     std::uint64_t aggregate = walk.garbage_bytes;
+    // Spill batches (05 section 4, class 5): the analysis
+    // refreshes each batch's page figures (4096 per page once
+    // every record in the batch is collectable, else 0),
+    // disposes of the group's key chain, and contributes the
+    // fully collectable batches' pages to the aggregate — a
+    // batch is a candidate through its referencing leaf,
+    // ranked by batch length × 4096 (05 section 6).
+    bool leftover_unused = false;
+    for (const GroupWalk& group : walk.groups) {
+        if (group.version_chain_head == 0) continue;
+        auto plan = analyse_group_batches(inner, walk, group, horizon,
+                                          nullptr, leftover_unused);
+        if (!plan) return std::unexpected(plan.error());
+        aggregate += plan.value().fully_collectable_pages * kPageSize;
+    }
     for (const PageId head : walk.value_chains) {
         auto pages = refresh_chain_garbage(inner, head,
                                            /*collectable=*/true);
@@ -552,8 +1004,31 @@ std::expected<bool, ErrorState> collect_leaf(Round& round, PageId leaf_id) {
     // post-rewrite freeing lists. A leaf whose only garbage
     // is aborted deleter marks still rewrites: clearing the
     // marks is physical work the pass owes the outcome drop.
-    const LeafWalk walk = walk_leaf(inner, page, round.horizon);
-    if (walk.collected == 0 && walk.marks_cleared == 0) return false;
+    LeafWalk walk = walk_leaf(inner, page, round.horizon);
+    // The batch analysis for every group with a spill tail
+    // (05 section 4, class 5): it refreshes the batch figures,
+    // disposes of the groups' key chains, flags any aborted
+    // traces the round cannot retire (the outcome drop reads
+    // the flag at round end), and plans the batch work —
+    // whole-batch releases, severing, promotion.
+    std::vector<BatchPlan> plans;
+    plans.reserve(walk.groups.size());
+    bool batch_work = false;
+    for (const GroupWalk& group : walk.groups) {
+        if (group.version_chain_head == 0) {
+            plans.emplace_back();
+            continue;
+        }
+        auto plan = analyse_group_batches(
+            inner, walk, group, round.horizon,
+            &round.aborted_at_start, round.batch_aborted_leftovers);
+        if (!plan) return std::unexpected(plan.error());
+        batch_work = batch_work || plan.value().has_work;
+        plans.push_back(std::move(plan).value());
+    }
+    if (walk.collected == 0 && walk.marks_cleared == 0 && !batch_work) {
+        return false;
+    }
     // The rewrite is the round's unit of work: it spends one
     // page of quantum here, at the decision point, so callers
     // that merely evaluate leaves (the discovery sweep) never
@@ -568,65 +1043,181 @@ std::expected<bool, ErrorState> collect_leaf(Round& round, PageId leaf_id) {
         return false;
     }
 
-    // The survivor image: same header facts (high key — whose
-    // chain the page keeps referencing — and right link), the
-    // surviving cells compacted in slot order. A subset of a
-    // page that fit always fits.
-    PageImage fresh{};
-    TreePage::init(std::span<std::byte, kPageSize>(fresh),
-                   PageType::kLeaf, /*level=*/0,
-                   page.high_key_descriptor());
-    TreePage rebuilt{std::span<std::byte, kPageSize>(fresh)};
-    rebuilt.set_right_link(page.right_link());
-    for (const TreePage::LeafCellData& data : walk.survivors) {
-        if (!rebuilt.insert_leaf_cell(rebuilt.cell_count(), data)) {
-            return std::unexpected(ErrorState{Error::Corrupt});
+    // Promotion copies first (05 section 4.2's order begins
+    // with the leaf rewrite, but a copy the leaf is about to
+    // name must be published before the rewrite names it —
+    // the chain-staging rule): each plan whose promotion
+    // leaves older records behind writes its copy batch now,
+    // through the round's sink (tx-0 PageImages), and learns
+    // the head the leaf's tail will carry.
+    {
+        VacuumSink copy_sink(inner);
+        OverflowChains chains(inner);
+        for (BatchPlan& plan : plans) {
+            if (!plan.copy_needed) continue;
+            PageId copy_head = 0;
+            auto written = chains.write_batch(copy_sink, plan.copy_records,
+                                              plan.copy_prev, &copy_head);
+            if (!written) {
+                if (copy_head != 0) {
+                    (void)chains.free_chain(copy_head);
+                }
+                return std::unexpected(written.error());
+            }
+            plan.final_tail_link = written.value();
         }
     }
 
-    // Log, then install (03 section 2.6): an FPI of the
-    // before-image first when the page's stamp predates the
-    // last completed checkpoint (03 section 3.1 — a rewrite is
-    // a whole-page change, so the FPI is what lets recovery
-    // place the page before applying the post-image), then the
-    // PageRewrite itself, a tx-0 record carrying the complete
-    // post-image. The rewrite is atomic per page: recovery
-    // either replays it whole or not at all.
-    if (TreePage::page_lsn_of(before) <
-        inner.last_checkpoint_end_lsn()) {
-        LogRecord image;
-        image.type = LogRecordType::kPageImage;
-        image.page_id = leaf_id;
-        image.page_image = before;
-        auto published = inner.append_log_record(image);
-        if (!published) return std::unexpected(published.error());
-        inner.pool.note_page_record(leaf_id, published.value());
+    // Does the leaf itself change? In-leaf collection or mark
+    // clearing, a promotion (a new cell arrives), or a tail
+    // link that moves (every batch released: the link zeroes;
+    // a promotion: the link names the copy). A round whose
+    // only batch work is severing leaves the leaf untouched.
+    bool leaf_changes = walk.collected > 0 || walk.marks_cleared > 0;
+    for (std::size_t g = 0; g < walk.groups.size(); ++g) {
+        if (plans[g].promote ||
+            plans[g].final_tail_link !=
+                walk.groups[g].version_chain_head) {
+            leaf_changes = true;
+        }
     }
-    LogRecord rewrite;
-    rewrite.type = LogRecordType::kPageRewrite;  // tx 0
-    rewrite.page_id = leaf_id;
-    rewrite.page_image = fresh;
-    auto appended = inner.append_log_record(rewrite);
-    if (!appended) return std::unexpected(appended.error());
-    {
-        auto bytes = guard.bytes();
-        std::copy(fresh.begin(), fresh.end(), bytes.begin());
-    }
-    TreePage(guard.bytes()).set_page_lsn(appended.value());
-    guard.mark_dirty();
-    inner.pool.note_page_record(leaf_id, appended.value());
-    // Publish the recomputed FSM entry for the rewritten page
-    // (05 section 3's recompute rule, via note_tree_page).
-    inner.note_tree_page(leaf_id, image_of(guard));
-    round.result.versions_reclaimed += walk.collected;
-    ++round.result.pages_touched;
 
-    // Only now — the rewrite that dropped the chain heads is
-    // logged — are the chains freed (06 section 5.4). The
-    // guard is released first: freeing walks the chain pages
-    // through the pool, and holding the leaf's write latch
-    // across it would only widen the latch footprint.
+    // The survivor image: same header facts (high key — whose
+    // chain the page keeps referencing — and right link), the
+    // surviving cells compacted in slot order. A subset of a
+    // page that fit always fits. Each group's batch link is
+    // written onto its LAST surviving cell (the group's oldest
+    // cell carries it, 01 section 3.4 — collection may have
+    // removed the cell that carried it in), and a promotion
+    // group's promoted cell takes the group's place.
+    PageImage fresh{};
+    if (leaf_changes) {
+        TreePage::init(std::span<std::byte, kPageSize>(fresh),
+                       PageType::kLeaf, /*level=*/0,
+                       page.high_key_descriptor());
+        TreePage rebuilt{std::span<std::byte, kPageSize>(fresh)};
+        rebuilt.set_right_link(page.right_link());
+        for (std::size_t g = 0; g < walk.groups.size(); ++g) {
+            const GroupWalk& group = walk.groups[g];
+            const BatchPlan& plan = plans[g];
+            for (std::size_t i = group.survivor_begin;
+                 i < group.survivor_end; ++i) {
+                TreePage::LeafCellData data = walk.survivors[i];
+                data.version_chain_head =
+                    (i + 1 == group.survivor_end)
+                        ? plan.final_tail_link
+                        : PageId{0};
+                if (!rebuilt.insert_leaf_cell(rebuilt.cell_count(),
+                                              data)) {
+                    return std::unexpected(
+                        ErrorState{Error::Corrupt});
+                }
+            }
+            if (plan.promote) {
+                TreePage::LeafCellData data;
+                data.key = group.key_stored;
+                data.key_length = group.key_length;
+                data.key_chain_head = group.key_chain_head;
+                data.value = plan.promoted.value.stored;
+                data.value_length = plan.promoted.value.total_length;
+                data.value_chain_head = plan.promoted.value.chain_head;
+                data.creator = plan.promoted.creator;
+                data.deleter = plan.promoted.deleter;
+                data.version_chain_head = plan.final_tail_link;
+                if (!rebuilt.insert_leaf_cell(rebuilt.cell_count(),
+                                              data)) {
+                    return std::unexpected(
+                        ErrorState{Error::Corrupt});
+                }
+            }
+        }
+    }
+
+    if (leaf_changes) {
+        // Log, then install (03 section 2.6): an FPI of the
+        // before-image first when the page's stamp predates the
+        // last completed checkpoint (03 section 3.1 — a rewrite is
+        // a whole-page change, so the FPI is what lets recovery
+        // place the page before applying the post-image), then the
+        // PageRewrite itself, a tx-0 record carrying the complete
+        // post-image. The rewrite is atomic per page: recovery
+        // either replays it whole or not at all.
+        if (TreePage::page_lsn_of(before) <
+            inner.last_checkpoint_end_lsn()) {
+            LogRecord image;
+            image.type = LogRecordType::kPageImage;
+            image.page_id = leaf_id;
+            image.page_image = before;
+            auto published = inner.append_log_record(image);
+            if (!published) return std::unexpected(published.error());
+            inner.pool.note_page_record(leaf_id, published.value());
+        }
+        LogRecord rewrite;
+        rewrite.type = LogRecordType::kPageRewrite;  // tx 0
+        rewrite.page_id = leaf_id;
+        rewrite.page_image = fresh;
+        auto appended = inner.append_log_record(rewrite);
+        if (!appended) return std::unexpected(appended.error());
+        {
+            auto bytes = guard.bytes();
+            std::copy(fresh.begin(), fresh.end(), bytes.begin());
+        }
+        TreePage(guard.bytes()).set_page_lsn(appended.value());
+        guard.mark_dirty();
+        inner.pool.note_page_record(leaf_id, appended.value());
+        // Publish the recomputed FSM entry for the rewritten page
+        // (05 section 3's recompute rule, via note_tree_page).
+        inner.note_tree_page(leaf_id, image_of(guard));
+        ++round.result.pages_touched;
+    }
+    std::uint64_t batch_records_removed = 0;
+    for (const BatchPlan& plan : plans) {
+        batch_records_removed += plan.records_removed;
+    }
+    round.result.versions_reclaimed +=
+        walk.collected + batch_records_removed;
+
+    // The leaf's references are settled; the guard is released
+    // before the batch work below walks other pages through
+    // the pool, as with the chain freeing at this function's
+    // end (holding the leaf's write latch across it would only
+    // widen the latch footprint).
     guard = PageGuard{};
+
+    // Severing (05 section 4.2): exactly one logged act after
+    // the leaf rewrite per group that released batches below
+    // a retained one — a tx-0 PageRewrite of the oldest
+    // retained batch's first page, identical to its current
+    // image except the previous-batch field, now 0. No FPI
+    // precedes it (06 section 5.1: a PageRewrite is a
+    // post-image) and no FSM action follows it (05 section
+    // 3): the retained batch's entry does not change.
+    for (const BatchPlan& plan : plans) {
+        if (plan.sever_target == 0) continue;
+        auto fetched = inner.pool.fetch(plan.sever_target,
+                                        LatchMode::kWrite);
+        if (!fetched) return std::unexpected(fetched.error());
+        PageGuard sever_guard = std::move(fetched).value();
+        OverflowPage sever_page(sever_guard.bytes());
+        sever_page.set_previous_batch_head(0);
+        LogRecord sever;
+        sever.type = LogRecordType::kPageRewrite;  // tx 0
+        sever.page_id = plan.sever_target;
+        sever.page_image = image_of(sever_guard);
+        auto appended = inner.append_log_record(sever);
+        if (!appended) return std::unexpected(appended.error());
+        OverflowPage(sever_guard.bytes())
+            .set_page_lsn(appended.value());
+        sever_guard.mark_dirty();
+        inner.pool.note_page_record(plan.sever_target,
+                                    appended.value());
+    }
+
+    // Only now — the rewrites that dropped the references are
+    // logged — are the chains freed (06 section 5.4): the
+    // collected versions' value chains, the fully collected
+    // groups' key chains, and the value chains of the records
+    // the released batches held.
     for (const PageId head : walk.value_chains) {
         auto freed = free_chain_pages(round, head);
         if (!freed) return std::unexpected(freed.error());
@@ -634,6 +1225,48 @@ std::expected<bool, ErrorState> collect_leaf(Round& round, PageId leaf_id) {
     for (const PageId head : walk.key_chains) {
         auto freed = free_chain_pages(round, head);
         if (!freed) return std::unexpected(freed.error());
+    }
+    for (const BatchPlan& plan : plans) {
+        for (const PageId head : plan.release_value_chains) {
+            auto freed = free_chain_pages(round, head);
+            if (!freed) return std::unexpected(freed.error());
+        }
+    }
+
+    // Last, the released batch pages are marked Quarantined
+    // (05 sections 4.2 and 5.3) — never Free: a reader may be
+    // streaming a batch at this moment, holding only an
+    // operation ticket, so the pages pass through the
+    // operation-epoch quarantine with the ticket count at
+    // severing as their release point. Marking spends quantum
+    // page by page and may stop between pages; an unmarked
+    // page is a leak the open-time rebuild recovers, never a
+    // corruption.
+    {
+        const std::uint64_t release_after = inner.op_tickets_issued();
+        // The outcome-drop deferrals for the batches released
+        // above, registered BEFORE the marking loop and
+        // unconditionally: the severing is already logged, so
+        // the batches are unlinked whether or not the quantum
+        // funds every page's marking, and a reader streaming
+        // one under its ticket is owed the outcome's survival
+        // until the epoch passes this same release point.
+        for (const BatchPlan& plan : plans) {
+            for (const TxId id : plan.released_aborted_ids) {
+                inner.defer_aborted_outcome_drop(id, release_after);
+            }
+        }
+        bool marking = true;
+        for (const BatchPlan& plan : plans) {
+            if (!marking) break;
+            for (const PageId id : plan.release_pages) {
+                if (!round.spend_page()) {
+                    marking = false;
+                    break;
+                }
+                inner.note_page_quarantined(id, release_after);
+            }
+        }
     }
     return true;
 }
@@ -667,11 +1300,6 @@ std::expected<VacuumRoundResult, ErrorState> run_vacuum_round(
     // still only follows a round that did work.
     inner.text_log().info(
         "vacuum", "start (trigger=" + std::string(trigger) + ")");
-    Round round{inner,
-                inner.oldest_active_snapshot(),
-                started + std::chrono::milliseconds(cfg.vacuum_max_ms),
-                cfg.vacuum_max_pages,
-                VacuumRoundResult{}};
     // The aborted-outcome eligibility set for the round-end
     // drop, snapshotted before any phase runs: only outcomes
     // already published NOW can be retired by this round's
@@ -680,6 +1308,14 @@ std::expected<VacuumRoundResult, ErrorState> run_vacuum_round(
     // name versions on leaves the pass already walked.
     const std::unordered_set<TxId> aborted_at_start =
         inner.aborted_tx_ids();
+    Round round{inner,
+                inner.oldest_active_snapshot(),
+                started + std::chrono::milliseconds(cfg.vacuum_max_ms),
+                cfg.vacuum_max_pages,
+                VacuumRoundResult{},
+                false,
+                false,
+                aborted_at_start};
 
     // Quarantine release first: pages unlinked by earlier
     // rounds whose epoch has passed rejoin the free set before
@@ -923,13 +1559,22 @@ std::expected<VacuumRoundResult, ErrorState> run_vacuum_round(
     // horizon (01 section 4.3, rule 3), which is what bounds
     // the table's growth over a long-lived database. The
     // aborted arm of the drop is gated on this round having
-    // run a COMPLETE pass — no phase cut short — and on the
-    // eligibility set snapshotted at round start: the pass is
-    // what physically retired those outcomes' versions and
-    // deleter marks (see DbInner::drop_status_outcomes_below).
+    // run a COMPLETE pass — no phase cut short, and no aborted
+    // trace left behind in a retained spill batch (05 section
+    // 4.1's whole-batch rule can defer one past the pass) —
+    // and on the eligibility set snapshotted at round start:
+    // the pass is what physically retired those outcomes'
+    // versions and deleter marks. Outcomes named by batches
+    // this round (or an earlier one) RELEASED are gated
+    // inside the drop itself, on the release points the
+    // severing registered: they drop on the first later round
+    // whose epoch has passed them (see
+    // DbInner::drop_status_outcomes_below).
     inner.set_vacuum_delete_baseline(inner.committed_delete_count());
-    inner.drop_status_outcomes_below(round.horizon, aborted_at_start,
-                                     /*complete_pass=*/!round.cut_short);
+    inner.drop_status_outcomes_below(
+        round.horizon, aborted_at_start,
+        /*complete_pass=*/!round.cut_short &&
+            !round.batch_aborted_leftovers);
 
     if (round.result.did_work()) {
         const auto duration = std::chrono::duration_cast<

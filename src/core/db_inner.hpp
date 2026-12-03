@@ -340,12 +340,39 @@ struct DbInner {
     //     the pass may have walked its leaves before the
     //     outcome was published — so it waits for a later
     //     round.
+    //   - Even a complete pass is not sufficient for an ID
+    //     named by defer_aborted_outcome_drop below: a spill
+    //     batch the pass RELEASED is unlinked, but a reader
+    //     that copied the batch's head before the severing
+    //     may still be streaming it under its operation
+    //     ticket, resolving statuses with no latch held (01
+    //     section 5.2). Such an ID drops only once the
+    //     operation epoch has passed the release point
+    //     recorded for its batch — the same drain condition
+    //     that frees the batch's pages — re-checked here on
+    //     every call.
     //
     // Active entries are never dropped.
     void drop_status_outcomes_below(
         std::uint64_t horizon,
         const std::unordered_set<TxId>& aborted_at_round_start,
         bool complete_pass);
+    // Records that the aborted outcome of `tx` — published,
+    // in the one case that matters, by commit phase 1's I/O
+    // failure without undo (07 section 7.3) — must not be
+    // dropped until the operation epoch passes
+    // `release_after`, the release point of a spill batch
+    // vacuum unlinked while the batch still named the
+    // transaction (as a record's creator, or as a deleter
+    // mark on one). Vacuum calls this at the severing, with
+    // the same value it records in the batch pages'
+    // quarantine entries; repeated calls keep the largest
+    // point, so an ID named by several released batches waits
+    // for all of them. The drop re-checks the point against
+    // oldest_active_op_ticket() on every round and forgets
+    // the deferral once it has drained.
+    void defer_aborted_outcome_drop(TxId tx,
+                                    std::uint64_t release_after);
 
     // ---- Operation epochs and tree-page quarantine
     // (design-mvcc/05 sections 5.3 and 5.4) -------------------
@@ -756,6 +783,17 @@ struct DbInner {
     };
     std::map<TxId, StatusEntry> status_table_;  // under status_mutex_
     std::uint64_t commit_seq_ = 0;              // under status_mutex_
+    // Aborted outcomes whose drop is deferred until the
+    // operation epoch passes a recorded point (see
+    // defer_aborted_outcome_drop): TxId -> the largest
+    // release_after among the quarantined batches that named
+    // the transaction. Under status_mutex_, like the table it
+    // gates. In-memory only, like the quarantine's release
+    // points: after a restart no pre-restart reader exists
+    // and recovery has undone every loser, so no deferral can
+    // outlive its session.
+    std::unordered_map<TxId, std::uint64_t>
+        deferred_aborted_drops_;  // under status_mutex_
     // Operation-epoch state (05 sections 5.3/5.4): the ticket
     // counter is atomic because begin_op_ticket reads it on
     // every tree operation; the in-flight set and the

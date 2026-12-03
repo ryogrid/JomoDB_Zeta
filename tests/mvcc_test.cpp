@@ -273,46 +273,51 @@ void oldest_snapshot_registry() {
     cleanup(base);
 }
 
-// The chain bound of 01 section 3.3: one key's retained
-// versions must fit in one leaf, so repeatedly updating one
-// hot key with a small value eventually fails — with the
-// designated Error::BufferFull, not ValueTooLarge (the value
-// is 8 bytes throughout) — and the key stays readable at its
-// last committed value afterwards.
-void hot_key_chain_bound() {
+// No chain bound remains (design-mvcc/01 section 3.4): one
+// hot key updated thousands of times commits every update —
+// the oldest versions spill into overflow batches instead of
+// failing the put — and reads stay correct on both sides of
+// the spill boundary: a snapshot pinned early still reads
+// its version (which now lives in a batch), and a fresh read
+// sees the newest value.
+void hot_key_updates_unbounded() {
     const std::string base = scratch_path("hotkey");
     cleanup(base);
     auto db = Db::open(base);
     CHECK(db.has_value());
     if (!db) return;
-    const std::string value(8, 'v');
-    std::size_t committed = 0;
-    bool bound_hit = false;
-    // The bound is on the order of tens of versions; the cap
-    // only guards against the failure never arriving.
-    for (std::size_t i = 0; i < 500 && !bound_hit; ++i) {
+    auto value_of = [](std::size_t i) {
+        std::string v = "v" + std::to_string(i);
+        v.resize(8, '.');
+        return v;
+    };
+    auto put_committed = [&](std::size_t i) {
         auto tx = db.value().begin();
         CHECK(tx.has_value());
-        if (!tx) break;
-        auto put = tx.value().put("hot", bytes_of(value));
-        if (!put) {
-            CHECK(put.error().error == Error::BufferFull);
-            CHECK(put.error().error != Error::ValueTooLarge);
-            bound_hit = true;
-            break;
-        }
+        if (!tx) return;
+        CHECK(tx.value().put("hot", bytes_of(value_of(i))).has_value());
         CHECK(tx.value().commit().has_value());
-        ++committed;
-    }
-    CHECK(bound_hit);
-    CHECK(committed > 10);  // the bound is not immediate
-    // Reads of the key still work, at the last committed value.
+    };
+    for (std::size_t i = 0; i < 100; ++i) put_committed(i);
+    // Pin a snapshot at version 99's commit, then keep writing
+    // far past the spill budget (a version cell is ~69 bytes,
+    // so the in-leaf segment spills every ~20 versions).
+    auto pinned = db.value().begin();
+    CHECK(pinned.has_value());
+    if (!pinned) return;
+    for (std::size_t i = 100; i < 3000; ++i) put_committed(i);
+    // The pinned snapshot still reads version 99 — long since
+    // spilled into a batch — and the newest read sees 2999.
+    auto got = pinned.value().get("hot");
+    CHECK(got.has_value());
+    if (got) CHECK(string_of(got.value()) == value_of(99));
+    CHECK(pinned.value().commit().has_value());
     auto reader = db.value().begin();
     CHECK(reader.has_value());
     if (reader) {
-        auto got = reader.value().get("hot");
-        CHECK(got.has_value());
-        if (got) CHECK(string_of(got.value()) == value);
+        auto latest = reader.value().get("hot");
+        CHECK(latest.has_value());
+        if (latest) CHECK(string_of(latest.value()) == value_of(2999));
         CHECK(reader.value().commit().has_value());
     }
     CHECK(db.value().shutdown().has_value());
@@ -326,7 +331,7 @@ int main() {
     abort_removes_versions();
     status_table_outcomes();
     oldest_snapshot_registry();
-    hot_key_chain_bound();
+    hot_key_updates_unbounded();
     if (failures == 0) {
         std::printf("mvcc_test: all checks passed\n");
         return 0;

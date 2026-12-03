@@ -50,7 +50,7 @@ enum class Error {
     InvalidArgument, // Empty key, start/end misuse
     KeyTooLarge,     // Key longer than the storable key limit
     ValueTooLarge,   // Value longer than the applicable limit
-    BufferFull,      // No evictable buffer pool frame; the transaction was rolled back. Also the designated error when one key's version chain no longer fits in a single leaf page (design-mvcc/01 section 3.3) — vacuum reclaims the space
+    BufferFull,      // No evictable buffer pool frame; the transaction was rolled back
     Io,              // A file operation failed
     Corrupt,         // Checksum failure / inconsistent files
 };

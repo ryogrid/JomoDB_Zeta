@@ -133,13 +133,14 @@ checksum and page-LSN handling stay uniform:
 |---|---|---|---|
 | 0 | 1 | page type | 3 = overflow |
 | 1 | 1 | flags | bit 0: page is initialized (always 1 in a written page) |
-| 2 | 2 | chain kind | 1 = value chain, 2 = key chain |
+| 2 | 2 | chain kind | 1 = value chain, 2 = key chain, 3 = version chain (`01-mvcc-2pl.md` section 3.4) |
 | 4 | 2 | payload length | bytes of payload in this page, 0..4032 |
 | 6 | 2 | reserved | zero |
 | 8 | 8 | page LSN | as in tree pages: LSN of the record that wrote this page (section 5.1) |
 | 16 | 8 | next page | PageID of the next overflow page of this chain; 0 = last page |
-| 24 | 8 | total length | length of the whole byte string; identical in every page of the chain |
-| 32 | 28 | reserved | zero |
+| 24 | 8 | total length | length of the whole byte string; identical in every page of the chain. For a version chain: the batch's total record-stream bytes |
+| 32 | 8 | previous batch head | version chains only, and only on a batch's first page: PageID of the next older batch's head; 0 = no older batch. Zero for every other chain kind and on non-first pages |
+| 40 | 20 | reserved | zero |
 | 60 | 4 | checksum | CRC-32C of the whole page with this field zeroed |
 | 64 | 4032 | payload | the string's bytes for this page's run |
 
@@ -163,6 +164,20 @@ strings are never edited in place (section 4.3). A chain is
 therefore created whole, referenced, read, and eventually freed
 whole (section 5.3); it is never updated, split, or compacted.
 
+One field is excepted, for version chains only: the
+**previous-batch head of a batch's first page** (section 2.1)
+may be rewritten after publication — by vacuum when it severs
+the link to batches it has collected, and by an undo batch copy
+when it relinks around a copied or emptied batch
+(`01-mvcc-2pl.md` section 3.4, `05-vacuum-and-fsm.md`
+section 4). The rewrite is always a logged system PageRewrite
+of the whole first page (`03-wal-checkpoint-meta.md`
+section 2.6), never an Update record, so the logging rule of
+section 5.1 — an overflow page's footprint is its publication
+PageImage, plus at most these PageRewrites of one field — stays
+closed. The field carries no payload bytes: the records a
+batch holds are as immutable as any other chain's content.
+
 Write-once is what keeps the WAL story of section 5 small, and
 it is the reason chains need no latch discipline of their own:
 readers stream pages that cannot change under them, and the
@@ -180,6 +195,7 @@ is that reference's lifetime:
 | value chain | one version cell of one key | by the `Put` that creates the version | with the version: vacuum collection, or abort cleanup if the creator aborts (section 5.3) |
 | key chain (leaf) | the key itself — shared by all version cells of that key in its leaf (section 4.1) | by the first `Put` of the key | when the key's last version cell is collected |
 | key chain (separator / high key) | the internal cell or page header that stores the string | at the split that creates the string | never while the owner exists; owners are only rewritten by splits, which transfer or replace them under section 4.3's rules |
+| version chain (one batch) | the key's version group — referenced by the group's oldest in-leaf cell, and by the next newer batch's previous-batch field | by the `Put` whose spill creates the batch (`01` section 3.4) | by vacuum, whole-batch, when every record in it is collectable (`05` section 4, class 5); or unlinked by an undo batch copy that empties it (`01` section 3.4). Always through the epoch quarantine (section 5.3) |
 
 No chain is ever shared between two owners, and there are no
 reference counts. The separator case is the one that could have
@@ -201,10 +217,11 @@ The leaf cell of `01` section 3.1 becomes:
 | 8 | value chain head | PageID of the value chain; 0 iff the whole value is stored in this cell |
 | 8 | creator transaction ID | as `01` section 3.1 |
 | 8 | deleter transaction ID | as `01` section 3.1 |
+| 8 | version chain head | as `01` section 3.1 (the spill-batch link; meaningful only on a group's oldest in-leaf cell) |
 | `KS` | stored key bytes | `KS = K` if `K ≤ KEY_INLINE_MAX`, else `KEY_PREFIX_BYTES` |
 | `VS` | stored value bytes | `VS = V` if the value is stored here (section 1.2), else 0 |
 
-Cell content size = `48 + KS + VS`. PageID 0 is the meta page
+Cell content size = `56 + KS + VS`. PageID 0 is the meta page
 and never a chain head, so 0 is an unambiguous "no chain"
 sentinel for both head fields. Internal cells and the page
 header's high key are revised in section 4.2.
@@ -213,15 +230,16 @@ Two fit properties replace the old section 5 derivation of
 `jomodb-design/02`:
 
 - A single cell always fits in an otherwise empty leaf: the
-  worst case is `48 + 1024 + 1024 = 2,096` bytes, well under the
+  worst case is `56 + 1024 + 1024 = 2,104` bytes, well under the
   ~3,900 bytes an empty leaf offers after its header and a
   maximum-size stored high key. Two-way splits therefore always
   succeed for leaf cells; the old three-way partition fallback
   of `jomodb-design/03` section 5 is not needed on the data
-  path. (The chain-indivisibility constraint of `01` section 3.1
-  still applies — a split point falls between keys, never inside
-  one key's version chain — and section 3.4 bounds what a chain
-  of versions costs.)
+  path. (The segment-indivisibility constraint of `01`
+  section 3.1 still applies — a split point falls between keys,
+  never inside one key's in-leaf segment — and `01` section 3.4's
+  spill budget bounds what that segment costs, so a partition
+  into pages always exists.)
 - There is no per-operation limit check beyond section 1.1's
   configured maxima. The old behaviour — a value legal in one
   leaf and `ValueTooLarge` in another, depending on the leaf's
@@ -276,9 +294,12 @@ the entry is applied in operation order (`07` sections 5.3 and
 moment moves.
 
 **Read (`Tx::get`).** Descend and walk the version chain per
-`01` section 5.1 under the leaf's read latch. For the visible
-version: if the value is inline, copy it out under the latch, as
-today. If it is chained, copy the **head PageID and total
+`01` section 5.1 — the in-leaf segment under the leaf's read
+latch, then the version batches of `01` section 3.4 if the walk
+is still undecided (the walk is over the logical chain; where a
+version sits does not change the tests applied to it). For the
+visible version: if the value is inline, copy it out under the
+latch, as today. If it is chained, copy the **head PageID and total
 length** out under the latch, release the latch, and then stream
 the chain through the buffer pool — fetch a page, copy its
 payload into the result, unpin — one frame at a time, in chain
@@ -289,11 +310,11 @@ The result is the full value, assembled in memory (section 6.2).
 ### 3.4 The newest-version clause, and overwrite
 
 `01` section 3.1's chain layout has one physical constraint:
-all versions of a key are consecutive cells in one leaf, and a
-split never divides them — so a key's retained versions must
-together fit in one leaf page. Inline values would make that
-bound tiny (two maximum inline cells are 4,192 bytes > one
-page). The representation rule of section 1.2 therefore stores
+a key's in-leaf segment is consecutive cells in one leaf, and a
+split never divides it — so the segment must fit in one leaf
+page, and inline values would make the segment's version count
+tiny (two maximum inline cells are 4,208 bytes > one page).
+The representation rule of section 1.2 therefore stores
 a value inline **only in the newest version of its key**:
 
 - When a `Put` inserts a new head version and the previous head
@@ -309,15 +330,19 @@ a value inline **only in the newest version of its key**:
   chain is freed by abort cleanup as a chain the aborted
   transaction created (section 5.3).
 - Every non-newest version cell is then at most
-  `48 + 1024 = 1,072` bytes (112 bytes when the key is also
+  `56 + 1024 = 1,080` bytes (120 bytes when the key is also
   chained), so a leaf holds the newest version plus at least
   one maximum-size predecessor, and proportionally more at
-  smaller sizes. A chain of versions that still cannot fit one
-  leaf — many retained versions of one key, possible only while
-  a long-lived snapshot pins them — remains bounded by `01`
-  invariant 1; lifting that bound is `01`'s OD-4 (version
-  overflow), which this document does not take up (open
-  decision OD-D).
+  smaller sizes. A chain of versions that outgrows the in-leaf
+  segment is not bounded at all: the segment is only the newest
+  part of the chain, and `01` section 3.4's spill moves the
+  tail into overflow batches as it grows, so a key may retain
+  any number of versions — pinned by a long-lived snapshot or
+  not — without any operation failing. The clause above keeps
+  doing its original work inside that mechanism: because a
+  non-newest version's value is always chained (or empty), the
+  record a version contributes to a spill batch is its 32-byte
+  fixed part (`01` section 3.4), and batches stay dense.
 
 `01` section 5.3's writer's-view table is refined in one row:
 "head creator = `T`, deleter = 0 → overwrite in place" applies
@@ -568,7 +593,7 @@ with descriptor mechanics:
 Overflow pages are write-once (section 2.2), and that collapses
 their logging to a single rule:
 
-**An overflow page's entire WAL footprint is one `PageImage`
+**An overflow page's WAL footprint is one `PageImage`
 record** (type 6 of `03` section 2.2), appended by the creating
 transaction, chained into its prev-LSN chain, carrying the
 page's complete as-written image. This is `03` section 3.1's
@@ -578,10 +603,17 @@ its becoming reachable, the head page from the version cell
 that will name it, each later page from its predecessor's next
 pointer, both of which are part of the as-published images
 themselves. No Update record ever names an overflow page (there
-is no second write to describe), the FPI trigger 1 of `03`
+is no second write to describe), and the FPI trigger 1 of `03`
 section 3.1 never fires for one (it is never modified after a
-checkpoint either — it is never modified at all), and vacuum's
-PageRewrite never applies to one.
+checkpoint either — it is never modified at all). Exactly one
+further record form can name an overflow page: a system
+**PageRewrite** (type 10) of a version batch's first page,
+carrying the same image with the previous-batch field changed
+— the severing and relinking rewrites of section 2.2, written
+by vacuum or by an undo batch copy under transaction ID 0
+(`03` section 2.6). A PageRewrite is a post-image, so it needs
+no FPI before it, and it is the only post-publication write
+any overflow page ever receives.
 
 Three consequences worth stating:
 
@@ -657,21 +689,30 @@ owns the lifetime rules":
    chain the transaction created and every chain on its
    detached-chain list (section 3.4) is freed. In recovery,
    undo's PageImage skip rule gains one clause: a skipped
-   PageImage whose page is an overflow page adds that page to
-   the loser's free list, applied when the loser's undo
-   completes (before its End record). The rule is idempotent —
-   freeing a page the FSM already marks `Free` is a no-op — so
-   a crash during cleanup is harmless: the next recovery
-   re-walks the same chain of records and re-frees the same
-   pages. (Cleanup is part of abort processing, so it precedes
-   the publication of the finished `aborted` outcome, `01`
-   section 4.3 rule 2.)
+   PageImage whose page is a value or key chain page adds that
+   page to the loser's free list, applied when the loser's undo
+   completes (before its End record). **Version batch pages are
+   excluded from that clause**: a batch the loser created may
+   hold committed versions (the spill of `01` section 3.4
+   persists across the abort), so its pages are group property,
+   not the loser's; the loser's own records inside a batch are
+   removed by the key-level undo itself (`01` section 3.4's
+   batch copy), and a batch that removal empties is unlinked
+   and freed through the quarantine by the same process. The
+   rule is idempotent — freeing a page the FSM already marks
+   `Free` is a no-op — so a crash during cleanup is harmless:
+   the next recovery re-walks the same chain of records and
+   re-frees the same pages. (Cleanup is part of abort
+   processing, so it precedes the publication of the finished
+   `aborted` outcome, `01` section 4.3 rule 2.)
 2. **Vacuum collection.** When vacuum collects a version
    (`05` section 4), it frees the version's value chain in the
    same round; when it removes a key's last cell, it frees the
-   key chain. Freeing is per page: each chain page's FSM state
-   becomes `Free` (section 5.4) and the allocator may hand the
-   page out again.
+   key chain. When it collects spilled versions, it frees their
+   batches whole (`05` section 4, class 5). Freeing is per page:
+   each chain page's FSM state becomes `Free` (section 5.4) —
+   or passes through `Quarantined` first, for version batches —
+   and the allocator may hand the page out again.
 3. **Detached chains at the terminal transition** (section
    3.4): freed by the transaction itself as it completes its
    commit or abort, after the point where undo could still
@@ -679,24 +720,47 @@ owns the lifetime rules":
 
 Safety rests on one argument, applied three times: **a chain
 page can be freed only when no transaction can still read it.**
-For (2), the reader of a version's chain is a transaction whose
-snapshot sees that version; `05` section 4.1's horizon argument
-shows a collectable version is visible to no live snapshot, and
-a transaction that resolved the version before collection
-still holds a snapshot that sees it — which is precisely the
-case the horizon rules out. A reader therefore never streams a
-chain vacuum is freeing, and notably does not need to hold the
-leaf latch while streaming (section 3.3): its own liveness as
-an active transaction is the pin. For (1) and (3), the chains
-were referenced only by versions of a transaction that was
-active throughout their existence — invisible to everyone else
-by `01` section 5.1 — so no reader can exist at all. Overflow
-pages consequently need **no quarantine epoch** of the kind
+For (2), the reader of a version's value chain is a transaction
+whose snapshot sees that version; `05` section 4.1's horizon
+argument shows a collectable version is visible to no live
+snapshot, and a transaction that resolved the version before
+collection still holds a snapshot that sees it — which is
+precisely the case the horizon rules out. A reader therefore
+never streams a value or key chain vacuum is freeing, and
+notably does not need to hold the leaf latch while streaming
+(section 3.3): its own liveness as an active transaction is the
+pin. For (1) and (3), the chains were referenced only by
+versions of a transaction that was active throughout their
+existence — invisible to everyone else by `01` section 5.1 —
+so no reader can exist at all. Value and key chain pages
+consequently need **no quarantine epoch** of the kind
 `05` section 5.3 builds for unlinked tree pages: that machinery
 protects against stale *PageIDs held by in-flight descents*,
 and no descent ever holds an overflow PageID across operations
 — descents hold tree PageIDs; chain addresses are copied out of
 a cell and used under the protection of the copier's snapshot.
+
+**Version batches are the exception, and do take the
+quarantine.** A reader of a version chain streams
+*speculatively*: it enters the batches not knowing which one
+holds its visible version, traversing batches whose records may
+all prove invisible to it — including batches vacuum is
+collecting whole, whose records are invisible to every live
+snapshot but whose pages the reader is physically walking to
+discover that. The snapshot pin therefore does not cover batch
+pages, and the operation epoch does instead: every freeing of
+a version batch's pages — vacuum's collection, an undo batch
+copy's unlink — marks them `Quarantined`, released to `Free`
+only when every tree operation that began before the free has
+completed (`05` section 5.3), and a chain walk holds its
+operation ticket from the descent until its streaming ends.
+Within that protection the severing rewrite of section 2.2 is
+also safe in both interleavings: a reader following a
+previous-batch pointer either reaches the not-yet-reused batch
+(whose records are all invisible to it — the correct walk
+continues) or observes the severed 0 and stops (the correct
+answer, since everything beyond the severing point was
+collectable, hence invisible to every live snapshot).
 
 Freeing itself is not WAL-logged, consistently with the FSM
 being derived state (`05` section 7): the durable facts (the
@@ -744,10 +808,12 @@ its invariants intact, to overflow pages:
   (for `garbageBytes`); it now also collects every live chain
   head — value heads from version cells, key heads from leaf
   cells, separator and high-key heads from internal pages and
-  headers — and marks every overflow page not reachable from a
-  collected head as `Free`. This is the catch-all that recovers
-  the leaks of section 5.3, and it is the only place
-  reachability is computed globally.
+  headers, and version batch heads from each leaf group's
+  oldest cell, following each batch's previous-batch links to
+  the end of its chain — and marks every overflow page not
+  reachable from a collected head as `Free`. This is the
+  catch-all that recovers the leaks of section 5.3, and it is
+  the only place reachability is computed globally.
 
 ## 6. Buffer pool behaviour and the API
 
@@ -776,9 +842,13 @@ constant number of frames:
 - `Error::BufferFull` remains possible where it exists today —
   at the leaf install, if every frame is pinned by other work —
   and keeps its existing meaning (the transaction is rolled
-  back; abort cleanup frees the just-written chain). Chain
-  streaming itself needs only one freeable frame at a time, so
-  it is not a new source of pool exhaustion.
+  back; abort cleanup frees the just-written chain). It is now
+  the error's only source in the design: the version-chain
+  bound it also used to name is gone (`01` section 3.4), and a
+  spill writes its batch pages one frame at a time exactly like
+  any other chain creation. Chain streaming itself needs only
+  one freeable frame at a time, so it is not a new source of
+  pool exhaustion.
 
 ### 6.2 What the API returns, stated plainly
 
@@ -831,7 +901,7 @@ key, `H` = tree height:
 
 | Operation | Cost |
 |---|---|
-| Small key, small value (both inline) | As today, plus a larger cell (48-byte overhead vs 20) |
+| Small key, small value (both inline) | As today, plus a larger cell (56-byte overhead vs 20) |
 | `Put` of a large value | `ceil(V / 4032)` overflow pages written, the same count of PageImage records (≈ 1× V of WAL), O(1) frames; plus the leaf work of a small `Put` |
 | `Get` of a large value | `ceil(V / 4032)` page fetches, one frame at a time; O(V) memory for the API result |
 | Lookup / descent with a large key | `O(H · log fanout)` descriptor comparisons, each O(1) unless stored prefixes tie; a tie streams chains to the first differing byte — O(P) page touches, not O(K), unless the keys agree almost everywhere |
@@ -900,14 +970,15 @@ Open decisions for the owner:
   the inline thresholds are the knobs; changing them is a
   format change (new format version), not a configuration
   change.
-- **OD-D — Version chains that outgrow one leaf.** Section 3.4
-  bounds, but does not eliminate, `01` invariant 1's pressure:
-  a key with very many retained versions (long-lived snapshot,
-  repeated updates) can still exceed one leaf. Lifting the
-  bound means `01` OD-4's version overflow — now cheaper,
-  because chain machinery exists — but it is a change to `01`,
-  not to this document, and is deferred until a workload needs
-  it.
+- **OD-D — Version chains that outgrow one leaf. DECIDED
+  (owner, 2026-12-03): the bound is lifted.** The mechanism is
+  `01` section 3.4's spill, built on this document's chain
+  machinery exactly as anticipated here: the in-leaf segment
+  stays bounded by a placement budget, the tail beyond it
+  moves into version-chain batches (chain kind 3, section
+  2.1), and section 3.4's remaining role is the one it always
+  had — the newest-version clause keeps spilled records at
+  their 32-byte fixed part. No per-key version bound remains.
 - **OD-E — Streaming reads.** The API materializes results
   (section 6.2). A future streaming or chunked `Get` would
   change the public header and is out of this round's scope;

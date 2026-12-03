@@ -107,7 +107,7 @@ add_test(NAME log_concurrency COMMAND jomodb-concurrency-test logmt)
 # restart, crash during recovery, the 03 section 6.5 meta
 # ladder, torn pages with/without a PageImage). All see src/
 # for the internal headers they exercise.
-foreach(test_name wal_fuzz boundary shutdown restart checkpoint overflow memory fsm scheduler vacuum)
+foreach(test_name wal_fuzz boundary shutdown restart checkpoint overflow memory fsm scheduler vacuum spill)
   add_executable(jomodb-${test_name}-test tests/${test_name}_test.cpp)
   target_include_directories(jomodb-${test_name}-test PRIVATE src)
   target_link_libraries(jomodb-${test_name}-test PRIVATE jomodb)

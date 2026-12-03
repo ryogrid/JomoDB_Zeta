@@ -32,6 +32,35 @@
 
 namespace jomodb {
 
+// One version record of a spill batch (design-mvcc/01 section
+// 3.4): a spilled version's creator/deleter IDs and its value
+// representation, in owned form. A batch's byte string is the
+// concatenation of its records, newest first; on disk a record
+// is a 32-byte fixed part (creator, deleter, value total
+// length, value chain head) followed by the stored value bytes
+// (the whole value when the chain head is 0, none otherwise —
+// the representation rule of design-mvcc/06 section 1.2). The
+// key is not stored: a batch belongs to one key, named only by
+// the reference that reaches it.
+struct VersionRecord {
+    TxId creator = 0;
+    TxId deleter = 0;
+    ValueData value;
+
+    bool operator==(const VersionRecord&) const = default;
+};
+
+// The full contents of one spill batch, read strictly (see
+// OverflowChains::read_batch): its records in chain order
+// (newest first), the previous-batch link its first page
+// carries, and the batch's own pages in walk order (the list
+// the quarantine marking of 05 section 5.3 enumerates).
+struct BatchContents {
+    std::vector<VersionRecord> records;
+    PageId previous_batch_head = 0;
+    std::vector<PageId> pages;
+};
+
 class OverflowChains {
   public:
     explicit OverflowChains(DbInner& db) : db_(db) {}
@@ -127,6 +156,32 @@ class OverflowChains {
     // the same chain twice, or a head of 0, is a no-op success.
     // The pages' bytes are not touched (no WAL, no write).
     std::expected<void, ErrorState> free_chain(PageId head);
+
+    // Writes `records` (newest first, non-empty) as one spill
+    // batch — a chain of kind kChainKindVersion whose byte
+    // string is the records' concatenation — with the first
+    // page's previous-batch field set to `previous_batch_head`
+    // (the next older batch, 0 for none). Publication is the
+    // chain rule: pages allocated as one batch, filled in
+    // order, each published through `sink` (a first-publication
+    // PageImage under the acting context) before any record
+    // anywhere names the batch (01 section 3.4's chain-staging
+    // rule). *head_out behaves as in write_chain, so a caller
+    // whose publication fails midway can free the partial
+    // batch (free_chain — a batch, like a value chain, is
+    // freed directly while nothing references it yet).
+    std::expected<PageId, ErrorState> write_batch(
+        PageChangeSink& sink, const std::vector<VersionRecord>& records,
+        PageId previous_batch_head, PageId* head_out = nullptr);
+    // Reads the batch at `head` strictly, as in read_chain:
+    // every page a well-formed overflow page of kind
+    // kChainKindVersion, one shared total length, payload
+    // lengths summing to exactly it, the page count exact, and
+    // the record stream parsing exactly into whole records.
+    // Any deviation is Corrupt — a batch is write-once (the
+    // previous-batch field of its first page excepted, and that
+    // field is link, not content).
+    std::expected<BatchContents, ErrorState> read_batch(PageId head) const;
 
   private:
     DbInner& db_;

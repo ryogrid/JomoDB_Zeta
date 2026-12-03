@@ -145,6 +145,7 @@ std::vector<Tree::LeafData> read_leaf_cells(const TreePage& page) {
         data.value_chain_head = cell.value_chain_head;
         data.creator = cell.creator;
         data.deleter = cell.deleter;
+        data.version_chain_head = cell.version_chain_head;
         cells.push_back(std::move(data));
     }
     return cells;
@@ -162,6 +163,7 @@ TreePage::LeafCellData page_cell_of(const Tree::LeafData& cell) {
     data.value_chain_head = cell.value_chain_head;
     data.creator = cell.creator;
     data.deleter = cell.deleter;
+    data.version_chain_head = cell.version_chain_head;
     return data;
 }
 
@@ -211,6 +213,7 @@ std::vector<Tree::VersionInfo> read_chain(const TreePage& page,
         info.value_chain_head = cell.value_chain_head;
         info.creator = cell.creator;
         info.deleter = cell.deleter;
+        info.version_chain_head = cell.version_chain_head;
         chain.push_back(std::move(info));
     }
     return chain;
@@ -250,15 +253,25 @@ KeyDescriptor descriptor_of(const Tree::LeafData& cell) {
 // position essentially always findable now. NOTES (design-silent):
 // if no two-way position fits, the split falls back to partitioning
 // the sequence into a chain of three or more pages (see
-// partition_leaf / partition_internal below). A sequence no
-// partition can hold is one whose single indivisible group — one
-// key's version chain, which a split may never divide (01 section
-// 3.1) — exceeds one leaf on its own (a single cell always fits:
-// 06 section 3.1); that is the chain bound of 01 section 3.3 and
-// reports Error::BufferFull.
+// partition_leaf / partition_internal below). A partition always
+// exists for leaves: a split may never divide one key's in-leaf
+// segment (01 section 3.1), but the spill budget of 01 section 3.4
+// bounds every segment to the low mark plus one maximum cell —
+// strictly below a leaf's minimum content capacity — so every
+// group fits a leaf alone and the partition search cannot fail.
+// (A single cell always fits: 06 section 3.1.)
 // ------------------------------------------------------------------
 
 std::size_t leaf_cell_total(const Tree::LeafData& cell) {
+    return kSlotSize + kLeafCellOverhead + cell.key.size() +
+           cell.value.size();
+}
+
+// The same accounting for a cell read straight off a page (the
+// spill rule of 01 section 3.4 counts a group exactly as the
+// fit accounting does: slot + fixed part + stored key + stored
+// value).
+std::size_t leaf_cell_total(const TreePage::LeafCell& cell) {
     return kSlotSize + kLeafCellOverhead + cell.key.size() +
            cell.value.size();
 }
@@ -672,6 +685,10 @@ std::expected<void, ErrorState> Tree::rewrite_here(
         cell.value_chain_head = value.chain_head;
         cell.creator = old.creator;
         cell.deleter = old.deleter;
+        // The batch link rides along untouched: when the
+        // rewritten cell is the group's oldest, the segment's
+        // spill history stays linked (01 section 3.4).
+        cell.version_chain_head = old.version_chain_head;
         view.erase_cell(slot);
         const bool inserted =
             view.insert_leaf_cell(slot, page_cell_of(cell));
@@ -717,6 +734,29 @@ std::expected<void, ErrorState> Tree::insert_version(
         cell.key = to_bytes(head.key);
         cell.key_length = head.key_length;
         cell.key_chain_head = head.key_chain_head;
+        // The spill rule of 01 section 3.4, evaluated before
+        // this insert is applied: if the group plus the incoming
+        // cell would exceed the high mark, the group's oldest
+        // versions spill into one new batch first. Every
+        // existing version is spillable — the incoming cell
+        // becomes the head — so the protected slot is `end`,
+        // which no existing slot equals.
+        const std::ptrdiff_t growth = static_cast<std::ptrdiff_t>(
+            kSlotSize + kLeafCellOverhead + cell.key.size() +
+            cell.value.size());
+        std::size_t spilled_through = end;
+        PageId batch_head = 0;
+        auto spilled = spill_group_if_needed(guard, begin, end, end,
+                                             growth, sink,
+                                             &spilled_through,
+                                             &batch_head);
+        if (!spilled) return spilled;
+        if (spilled_through == begin) {
+            // Every existing version spilled: no cell remains to
+            // hold the batch link, so the incoming cell — the
+            // segment's oldest cell once inserted — carries it.
+            cell.version_chain_head = batch_head;
+        }
     } else if (key.size() > kKeyInlineMax) {
         // A brand-new long key: the cell stores the 64-byte
         // prefix; the caller created the key chain holding the
@@ -756,11 +796,92 @@ std::expected<void, ErrorState> Tree::rewrite_version_value(
         }
     }
     if (slot == end) {
-        // The caller (the key lock's holder, or recovery walking
-        // a chain in undo order) guarantees the version exists.
-        return std::unexpected(ErrorState{Error::Corrupt});
+        // Not in the leaf: the version may sit in a spill
+        // batch — an undo target a later insert spilled (01
+        // section 4.3, rule 2). Rewrite it by batch copy. (The
+        // forward callers always name the head, which is always
+        // in the leaf, so this path is undo-only in practice.)
+        if (begin == end) {
+            return std::unexpected(ErrorState{Error::Corrupt});
+        }
+        auto done = compensate_in_batches(
+            guard, view, end - 1,
+            [creator](const VersionRecord& r) { return r.creator == creator; },
+            [creator, &value](const std::vector<VersionRecord>& records,
+                              bool& found) {
+                std::vector<VersionRecord> out = records;
+                for (VersionRecord& r : out) {
+                    if (r.creator == creator) {
+                        r.value = value;
+                        found = true;
+                    }
+                }
+                return out;
+            },
+            sink);
+        if (!done) return std::unexpected(done.error());
+        if (!done.value()) {
+            // The caller (the key lock's holder, or recovery
+            // walking a chain in undo order) guarantees the
+            // version exists somewhere in the logical chain.
+            return std::unexpected(ErrorState{Error::Corrupt});
+        }
+        return {};
     }
     const PageImage before = snapshot_of(guard);
+    // The spill rule, evaluated before the rewrite is applied
+    // (01 section 3.4): the growth is the target cell's size
+    // delta, and the protected slot is the group's head — every
+    // other version, the target included, is spillable.
+    {
+        const auto old_cell = view.leaf_cell(slot);
+        const std::size_t new_total =
+            kSlotSize + kLeafCellOverhead + old_cell.key.size() +
+            value.stored.size();
+        const std::ptrdiff_t growth =
+            static_cast<std::ptrdiff_t>(new_total) -
+            static_cast<std::ptrdiff_t>(leaf_cell_total(old_cell));
+        std::size_t spilled_through = end;
+        PageId batch_head = 0;
+        auto spilled = spill_group_if_needed(guard, begin, end, begin,
+                                             growth, sink,
+                                             &spilled_through,
+                                             &batch_head);
+        if (!spilled) return spilled;
+        if (slot >= spilled_through) {
+            // The spill moved the target itself into the batch
+            // it just wrote (now the group's newest batch):
+            // apply the rewrite there, by batch copy. The copy's
+            // link switch reports the leaf whole — the spill's
+            // leaf change and the switch ride that one
+            // PageRewrite, and the caller's chain bookkeeping
+            // closes the nested top action as for any batch
+            // copy.
+            TreePage after(guard.bytes());
+            auto done = compensate_in_batches(
+                guard, after, spilled_through - 1,
+                [creator](const VersionRecord& r) {
+                    return r.creator == creator;
+                },
+                [creator, &value](const std::vector<VersionRecord>& records,
+                                  bool& found) {
+                    std::vector<VersionRecord> out = records;
+                    for (VersionRecord& r : out) {
+                        if (r.creator == creator) {
+                            r.value = value;
+                            found = true;
+                        }
+                    }
+                    return out;
+                },
+                sink);
+            if (!done) return std::unexpected(done.error());
+            if (!done.value()) {
+                return std::unexpected(ErrorState{Error::Corrupt});
+            }
+            return {};
+        }
+    }
     return rewrite_here(std::move(guard), before, slot, value, sink);
 }
 
@@ -810,9 +931,129 @@ std::expected<bool, ErrorState> Tree::erase_version(std::string_view key,
             break;
         }
     }
-    if (slot == end) return false;  // already gone: the end state holds
+    if (slot == end) {
+        // Not in the leaf: the version may sit in a spill
+        // batch — the aborting transaction's own earlier
+        // version, spilled by a later insert (01 section 4.3,
+        // rule 2). Remove it by batch copy. No group at all
+        // means no batch either (the head is always in-leaf).
+        if (begin == end) return false;
+        return compensate_in_batches(
+            guard, view, end - 1,
+            [creator](const VersionRecord& r) {
+                return r.creator == creator;
+            },
+            [creator](const std::vector<VersionRecord>& records,
+                      bool& found) {
+                std::vector<VersionRecord> out;
+                out.reserve(records.size());
+                for (const VersionRecord& r : records) {
+                    if (r.creator == creator) {
+                        found = true;
+                        continue;  // the record leaves the chain
+                    }
+                    out.push_back(r);
+                }
+                return out;
+            },
+            sink);
+    }
     const PageImage before = snapshot_of(guard);
+    if (end - begin == 1 &&
+        view.leaf_cell(slot).version_chain_head != 0) {
+        // The version is the group's ONLY in-leaf cell and a
+        // batch tail survives behind it: removing it outright
+        // would leave the chain with no in-leaf head, which
+        // the format forbids (01 section 3.1 — the head is
+        // always in the leaf). Promote the newest batch record
+        // into the leaf in its place, by batch copy: the copy
+        // keeps the source batch's strictly older records and
+        // is published first; then the leaf — target gone,
+        // promoted cell in, tail link switched to the copy —
+        // is reported whole by PageRewrite (or, when the
+        // promoted cell outgrows the page, by a split). The
+        // source batch's pages are quarantined like any
+        // copied-from batch (05 section 5.3).
+        const auto target = view.leaf_cell(slot);
+        auto batch =
+            chains_.read_batch(target.version_chain_head);
+        if (!batch) return std::unexpected(batch.error());
+        const VersionRecord promoted = batch.value().records.front();
+        std::vector<VersionRecord> rest(batch.value().records.begin() + 1,
+                                        batch.value().records.end());
+        PageId new_link = batch.value().previous_batch_head;
+        if (!rest.empty()) {
+            PageId copy_head = 0;
+            auto written = chains_.write_batch(
+                sink, rest, batch.value().previous_batch_head,
+                &copy_head);
+            if (!written) {
+                if (copy_head != 0) {
+                    (void)chains_.free_chain(copy_head);
+                }
+                return std::unexpected(written.error());
+            }
+            new_link = written.value();
+        }
+        LeafData cell;
+        cell.key = to_bytes(target.key);
+        cell.key_length = target.key_length;
+        cell.key_chain_head = target.key_chain_head;
+        cell.value = promoted.value.stored;
+        cell.value_length = promoted.value.total_length;
+        cell.value_chain_head = promoted.value.chain_head;
+        cell.creator = promoted.creator;
+        cell.deleter = promoted.deleter;
+        cell.version_chain_head = new_link;
+        // The promoted cell can be larger than the erased one
+        // (a chained-value target replaced by an inline-value
+        // record), so the swap goes in place only when the page
+        // holds the result; otherwise the merged sequence —
+        // target already replaced by the promoted cell — goes
+        // through the split machinery, like a rewrite that
+        // outgrows its leaf. Either way the source batch's
+        // pages are quarantined once the leaf names the copy.
+        const std::size_t old_total = kLeafCellOverhead +
+                                      target.key.size() +
+                                      target.value.size();
+        const std::size_t new_total = kLeafCellOverhead +
+                                      cell.key.size() +
+                                      cell.value.size();
+        const std::size_t used_after = kHeaderSize +
+                                       view.high_key_length() +
+                                       kSlotSize * view.cell_count() +
+                                       view.live_content_bytes() -
+                                       old_total + new_total;
+        if (used_after <= kPageSize) {
+            view.erase_cell(slot);
+            const bool inserted =
+                view.insert_leaf_cell(slot, page_cell_of(cell));
+            if (!inserted) {
+                return std::unexpected(ErrorState{Error::Corrupt});
+            }
+            auto reported = sink.page_rewrite(guard);
+            if (!reported) return fail_like<bool>(reported);
+        } else {
+            auto merged = read_leaf_cells(view);
+            merged[slot] = cell;
+            auto split = split_leaf(std::move(guard), std::move(merged),
+                                    before, sink);
+            if (!split) return std::unexpected(split.error());
+        }
+        const std::uint64_t release_after = inner_.op_tickets_issued();
+        for (const PageId page_id : batch.value().pages) {
+            inner_.note_page_quarantined(page_id, release_after);
+        }
+        return true;
+    }
+    const PageId link = view.leaf_cell(slot).version_chain_head;
     view.erase_cell(slot);  // the content becomes a hole; no merge
+    if (slot == end - 1 && link != 0) {
+        // The erased cell was the group's tail and carried the
+        // batch link: the link moves to the new tail, so the
+        // logical chain survives the removal (01 section 3.4).
+        view.set_leaf_version_chain_head(slot - 1, link);
+    }
     auto reported = sink.data_page_changed(guard, before);
     if (!reported) return fail_like<bool>(reported);
     return true;
@@ -841,12 +1082,204 @@ std::expected<bool, ErrorState> Tree::clear_deleter(std::string_view key,
             break;
         }
     }
-    if (slot == end) return false;  // no mark names it: already clear
+    if (slot == end) {
+        // Not in the leaf: the marked version may sit in a
+        // spill batch (a later insert spilled it after the
+        // mark). Clear the mark there, by batch copy.
+        if (begin == end) return false;
+        return compensate_in_batches(
+            guard, view, end - 1,
+            [deleter](const VersionRecord& r) {
+                return r.deleter == deleter;
+            },
+            [deleter](const std::vector<VersionRecord>& records,
+                      bool& found) {
+                std::vector<VersionRecord> out = records;
+                for (VersionRecord& r : out) {
+                    if (r.deleter == deleter) {
+                        r.deleter = 0;
+                        found = true;
+                    }
+                }
+                return out;
+            },
+            sink);
+    }
     const PageImage before = snapshot_of(guard);
     view.set_leaf_deleter(slot, 0);
     auto reported = sink.data_page_changed(guard, before);
     if (!reported) return fail_like<bool>(reported);
     return true;
+}
+
+// ------------------------------------------------------------------
+// Version spill and batch compensation (design-mvcc/01
+// section 3.4)
+// ------------------------------------------------------------------
+
+std::expected<void, ErrorState> Tree::spill_group_if_needed(
+    PageGuard& guard, std::size_t begin, std::size_t end,
+    std::size_t protected_slot, std::ptrdiff_t growth,
+    PageChangeSink& sink, std::size_t* spilled_through,
+    PageId* batch_head_out) {
+    TreePage view(guard.bytes());
+    std::size_t group_bytes = 0;
+    for (std::size_t i = begin; i < end; ++i) {
+        group_bytes += leaf_cell_total(view.leaf_cell(i));
+    }
+    *spilled_through = end;
+    *batch_head_out = 0;
+    if (static_cast<std::ptrdiff_t>(group_bytes) + growth <=
+        static_cast<std::ptrdiff_t>(kVersionSpillHighBytes)) {
+        return {};  // the pending change fits the budget: no spill
+    }
+    // Choose the spill suffix: the group's oldest versions,
+    // taken from the tail until the group is at most the low
+    // mark or nothing spillable remains. The protected slot
+    // (a rewrite's head) is never taken; for an insert the
+    // caller passes `end`, which no suffix slot equals.
+    std::size_t s = end;
+    std::size_t remaining = group_bytes;
+    while (remaining > kVersionSpillLowBytes && s > begin &&
+           s - 1 != protected_slot) {
+        --s;
+        remaining -= leaf_cell_total(view.leaf_cell(s));
+    }
+    if (s == end) return {};  // nothing spillable: the change proceeds
+    // Build the batch from the suffix's cells, in their chain
+    // order (newest first), each cell becoming one record with
+    // its content untouched — creator, deleter and value
+    // representation carry over verbatim (01 section 9,
+    // invariant 7).
+    std::vector<VersionRecord> records;
+    records.reserve(end - s);
+    for (std::size_t i = s; i < end; ++i) {
+        const auto cell = view.leaf_cell(i);
+        VersionRecord record;
+        record.creator = cell.creator;
+        record.deleter = cell.deleter;
+        record.value = ValueData{to_bytes(cell.value), cell.value_length,
+                                 cell.value_chain_head};
+        records.push_back(std::move(record));
+    }
+    const PageId previous = view.leaf_cell(end - 1).version_chain_head;
+    PageId batch_head = 0;
+    auto written =
+        chains_.write_batch(sink, records, previous, &batch_head);
+    if (!written) {
+        // A write failure partway: the partial batch was never
+        // referenced by any record, so it is freed like a
+        // partial value chain (06 section 5.3) and the whole
+        // operation fails with the original error — no spill
+        // has happened.
+        if (batch_head != 0) {
+            (void)chains_.free_chain(batch_head);
+        }
+        return std::unexpected(written.error());
+    }
+    // The batch is published; only now does the leaf change:
+    // the spilled cells leave, and the group's new oldest cell
+    // takes the batch link. The caller reports the leaf change
+    // with its own data record (the before-image predates the
+    // spill), so the physiological diff covers spill and
+    // operation together.
+    for (std::size_t i = s; i < end; ++i) {
+        view.erase_cell(s);  // each erase shifts the next suffix cell into s
+    }
+    if (s > begin) {
+        view.set_leaf_version_chain_head(s - 1, batch_head);
+    }
+    // When s == begin every existing version spilled: no cell
+    // remains to hold the link, and the caller — an insert,
+    // the only operation that can empty the segment — sets it
+    // on the incoming cell instead, from *batch_head_out.
+    *spilled_through = s;
+    *batch_head_out = batch_head;
+    return {};
+}
+
+std::expected<bool, ErrorState> Tree::batch_copy_compensate(
+    PageGuard& leaf_guard, std::size_t leaf_tail_slot,
+    PageId inbound_batch, PageId batch_head,
+    const BatchTransform& apply, PageChangeSink& sink) {
+    auto batch = chains_.read_batch(batch_head);
+    if (!batch) return std::unexpected(batch.error());
+    bool found = false;
+    std::vector<VersionRecord> copy = apply(batch.value().records, found);
+    if (!found) return false;
+    // Publish the copy before any record names it (the
+    // chain-staging rule). An emptied copy is not written: the
+    // inbound link takes the old batch's previous-batch value,
+    // unlinking the batch altogether.
+    PageId new_link = batch.value().previous_batch_head;
+    if (!copy.empty()) {
+        PageId copy_head = 0;
+        auto written = chains_.write_batch(
+            sink, copy, batch.value().previous_batch_head, &copy_head);
+        if (!written) {
+            if (copy_head != 0) {
+                (void)chains_.free_chain(copy_head);
+            }
+            return std::unexpected(written.error());
+        }
+        new_link = written.value();
+    }
+    // Switch the inbound link by a system PageRewrite of the
+    // page that holds it (03 section 2.6): the leaf's tail
+    // field, or the newer batch's previous-batch field. No FPI
+    // precedes a PageRewrite — it is a post-image (06 section
+    // 5.1) — and the sink's report is what makes the caller
+    // close this nested top action with its dummy CLR.
+    if (inbound_batch == 0) {
+        TreePage view(leaf_guard.bytes());
+        view.set_leaf_version_chain_head(leaf_tail_slot, new_link);
+        auto reported = sink.page_rewrite(leaf_guard);
+        if (!reported) return std::unexpected(reported.error());
+    } else {
+        auto guard = inner_.pool.fetch(inbound_batch, LatchMode::kWrite);
+        if (!guard) return std::unexpected(guard.error());
+        OverflowPage page(guard.value().bytes());
+        page.set_previous_batch_head(new_link);
+        auto reported = sink.page_rewrite(guard.value());
+        if (!reported) return std::unexpected(reported.error());
+    }
+    // The old batch leaves the chain. Its pages are NOT freed
+    // here: a reader may be streaming them at this moment,
+    // holding only an operation ticket (01 section 5.2), so
+    // they pass through the operation-epoch quarantine (05
+    // section 5.3) and become reusable only once every ticket
+    // taken before this moment has returned.
+    const std::uint64_t release_after = inner_.op_tickets_issued();
+    for (const PageId page_id : batch.value().pages) {
+        inner_.note_page_quarantined(page_id, release_after);
+    }
+    return true;
+}
+
+std::expected<bool, ErrorState> Tree::compensate_in_batches(
+    PageGuard& leaf_guard, const TreePage& view, std::size_t tail_slot,
+    const BatchPredicate& pred, const BatchTransform& apply,
+    PageChangeSink& sink) {
+    PageId head = view.leaf_cell(tail_slot).version_chain_head;
+    PageId inbound = 0;  // 0: the leaf itself holds the link
+    while (head != 0) {
+        auto batch = chains_.read_batch(head);
+        if (!batch) return std::unexpected(batch.error());
+        bool any = false;
+        for (const VersionRecord& record : batch.value().records) {
+            if (pred(record)) {
+                any = true;
+                break;
+            }
+        }
+        if (any) {
+            return batch_copy_compensate(leaf_guard, tail_slot, inbound,
+                                         head, apply, sink);
+        }
+        inbound = head;
+        head = batch.value().previous_batch_head;
+    }
+    return false;
 }
 
 // ------------------------------------------------------------------
@@ -1107,15 +1540,14 @@ std::expected<void, ErrorState> Tree::split_leaf(PageGuard leaf,
         // sequence into a chain of pages instead.
         const auto starts = partition_leaf(merged, old_high.stored.size());
         if (!starts) {
-            // No partition exists, so one indivisible group —
-            // a single key's version chain — exceeds one leaf:
-            // the chain bound of design-mvcc/01 section 3.3,
-            // whose designated error is Error::BufferFull (the
-            // page-sized resource for this key's retained
-            // versions is exhausted; Phase 3 vacuum's
-            // reclamation relieves it). Not ValueTooLarge: the
-            // value being written may be a few bytes.
-            return std::unexpected(ErrorState{Error::BufferFull});
+            // No partition exists. By the spill budget's
+            // arithmetic (01 section 3.4) every group fits a
+            // leaf alone, so a partition always exists; reaching
+            // here means the page contents contradict the
+            // format — an internal invariant failure, reported
+            // as Corrupt. (Error::BufferFull names buffer-pool
+            // exhaustion only, 06 section 6.1.)
+            return std::unexpected(ErrorState{Error::Corrupt});
         }
         return split_leaf_chain(std::move(leaf), merged, *starts,
                                 old_high.descriptor(), old_right, leaf_before,
@@ -1735,6 +2167,7 @@ std::expected<Tree::UnlinkResult, ErrorState> Tree::unlink_empty_leaf(
             data.value_chain_head = cell.value_chain_head;
             data.creator = cell.creator;
             data.deleter = cell.deleter;
+            data.version_chain_head = cell.version_chain_head;
             if (!rebuilt.insert_leaf_cell(i, data)) {
                 fits = false;
                 break;

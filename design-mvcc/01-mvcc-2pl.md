@@ -111,20 +111,25 @@ alternative.
 
 ## 3. Where versions live
 
-### 3.1 Decision: in-page version chains
+### 3.1 Decision: in-page version chains, with spill to overflow
 
-All versions of a key live **in the leaf page**, as a chain of
-cells with the same key, newest first. This follows the direction
-already fixed by `00-overview.md` ("physically the versions live in
-tree pages; the version store is the logical layer that interprets
-them") and by `03-wal-checkpoint-meta.md` section 2.3 (the version
-metadata a write installs is ordinary page content, carried inside
-the physiological Update records' spans — it needs no WAL fields
+The newest versions of a key live **in the leaf page**, as a chain
+of cells with the same key, newest first; older versions spill
+into overflow storage (section 3.4) when the in-leaf segment
+grows past a fixed placement budget, so the leaf holds a bounded
+*segment* of the key's chain, never the whole of it by necessity.
+This follows the direction already fixed by `00-overview.md`
+("physically the versions live in tree pages; the version store
+is the logical layer that interprets them") and by
+`03-wal-checkpoint-meta.md` section 2.3 (the version metadata a
+write installs is ordinary page content, carried inside the
+physiological Update records' spans — it needs no WAL fields
 of its own). The **version store** of the overview is therefore
 not a separate storage structure: it is the layer
 (`version_store.hpp/.cpp`) that, given a key and a snapshot,
-locates the key's cell chain in its leaf and evaluates visibility
-(section 5). No other component duplicates version data.
+locates the key's chain — the in-leaf segment plus any spilled
+batches — and evaluates visibility (section 5). No other
+component duplicates version data.
 
 The leaf cell format of `jomodb-design/02` section 3.2 gains two
 fields, and its length fields widen (this is a page-format
@@ -139,10 +144,11 @@ change; the format-version bump in the meta page is handled by
 | 8 | value chain head | PageID of the value overflow chain; 0 iff the whole value is stored in this cell (`06-overflow-storage.md` section 3.1) |
 | 8 | creator transaction ID | the transaction that created this version; 0 = frozen (section 4.3) |
 | 8 | deleter transaction ID | the transaction that deleted or superseded-by-delete this version; 0 = not deleted |
+| 8 | version chain head | PageID of the newest spill batch (section 3.4); meaningful only on the group's oldest in-leaf cell, 0 in every other cell; 0 = no spilled versions |
 | varies | key bytes, or an in-page key prefix plus an overflow reference | the full key when it fits the cell; an oversized key lives in an overflow chain, and the cell carries a prefix for ordering plus the reference (`06-overflow-storage.md`) |
 | varies | value bytes, or an overflow reference | the full value when it fits the cell; an oversized value lives in an overflow chain the cell references (`06-overflow-storage.md`) |
 
-Cell content size is `48 + K + V` when the key and the value are
+Cell content size is `56 + K + V` when the key and the value are
 both stored in the cell. A cell that references overflow storage
 carries only the prefix bytes and the chain-head field in place
 of the full key or value, so its size stays small however large
@@ -156,18 +162,32 @@ specifies.
 
 Chain layout rules:
 
-- All versions of a key are **consecutive slots in one leaf**,
-  ordered newest first. A search locates the chain by a
-  lower-bound binary search for the key; the chain is the run of
-  slots with that key starting there.
-- A split point is never chosen inside a chain: a key's versions
-  move between pages only as a whole group. (A search lands in
-  exactly one leaf for a key; a chain straddling two leaves would
-  orphan its older half.) The split machinery of
-  `jomodb-design/03` section 5 already chooses a split position
-  between cells; the constraint is that the position must fall on
-  a chain boundary, and the byte-fit search treats a chain as an
-  indivisible unit.
+- The versions of a key form one **logical chain**, ordered
+  newest first. Its newest segment is a run of **consecutive
+  slots in one leaf**; any older versions sit in spill batches
+  in overflow storage (section 3.4), linked from the segment's
+  oldest cell. A search locates the chain by a lower-bound
+  binary search for the key; the in-leaf segment is the run of
+  slots with that key starting there, and the logical chain
+  continues from that run's last cell into the batches.
+- The **newest version of a key is always an in-leaf cell.**
+  Spill moves only older versions (section 3.4), so the head
+  operations of section 5.3 — insert at the head, in-place
+  overwrite, deleter marking — are always leaf operations.
+- A split point is never chosen inside an in-leaf segment: a
+  key's in-leaf versions move between pages only as a whole
+  group. (A search lands in exactly one leaf for a key; an
+  in-leaf segment straddling two leaves would orphan its older
+  half. The spilled batches are not the split's concern: the
+  link to them rides in the segment's oldest cell, an ordinary
+  cell field, wherever the segment lands.) The split machinery
+  of `jomodb-design/03` section 5 already chooses a split
+  position between cells; the constraint is that the position
+  must fall on a segment boundary, and the byte-fit search
+  treats a segment as an indivisible unit. Section 3.4's spill
+  budget keeps every segment small enough that a partition of
+  any merged sequence into pages always exists, so this
+  constraint can no longer fail an operation.
 - An update does **not** mark the superseded version's deleter
   field. Readers scan the chain newest-first and stop at the
   first visible version (section 5), so supersession needs no
@@ -185,23 +205,31 @@ Chain layout rules:
   "a version is page content". It would also make the version
   store a second authority that recovery must rebuild and keep
   consistent with the pages.
-- **Version overflow pages** (newest version in the leaf, older
-  versions moved to dedicated pages, chained by page ID).
-  Rejected for this design's scale: it adds a second page type,
-  cross-page chain walks under latches, and split/vacuum
-  interactions, to save leaf space that the workload does not
-  obviously need. (This alternative is about relocating older
-  *versions*; it is distinct from the overflow storage of
+- **Version overflow pages as the primary store** (newest
+  version in the leaf, all older versions in dedicated pages,
+  chained by page ID). Rejected in that form: it adds a second
+  page type, cross-page chain walks under latches, and
+  split/vacuum interactions for *every* superseded version,
+  however short the chain. (This alternative is about relocating
+  older *versions*; it is distinct from the overflow storage of
   `06-overflow-storage.md`, which holds an oversized key or value
-  belonging to any version, newest included.) If version chains
-  prove long in practice, this is the first extension to revisit
-  (OD-4).
-- **In-page chains (chosen).** One storage authority (the page),
-  one latch discipline (the tree's), WAL/FPI/ARIES treatment
-  unchanged in kind — a version is bytes in a page, logged by
-  spans like any other bytes. The cost is leaf space: every
-  retained version occupies a full cell in the leaf, which is
-  what vacuum (`05`) exists to reclaim.
+  belonging to any version, newest included.) What section 3.4
+  adopts is the bounded form of the same idea: versions stay
+  in-page until the in-leaf segment outgrows a placement budget,
+  and only the tail beyond the budget moves — into batches that
+  reuse `06`'s existing overflow chain pages, so no new page
+  type appears and short chains never pay for the mechanism.
+- **In-page chains (chosen, with the section 3.4 spill).** One
+  storage authority (the page) for the versions any current
+  workload touches, one latch discipline (the tree's),
+  WAL/FPI/ARIES treatment unchanged in kind — a version is bytes
+  in a page, logged by spans like any other bytes, and a spilled
+  version is bytes in a chain page, logged by its publication
+  image like any other chain content. The cost is leaf space:
+  every retained *recent* version occupies a full cell in the
+  leaf, which is what vacuum (`05`) exists to reclaim; the spill
+  bounds how much of a leaf one key's history can occupy before
+  the rest moves out.
 
 ### 3.3 Size limits: configuration-driven, with overflow storage
 
@@ -226,33 +254,33 @@ configuration, not consequences of the page format:
   specified in `06-overflow-storage.md`. A version chain
   therefore mixes the two shapes freely: small values are
   in-page cells, large ones are cells whose payload is a chain
-  reference. The fixed cell fields of section 3.1 (48 bytes: two
-  length fields, the key/value chain-head fields, and the
-  creator/deleter IDs) decide only where
-  the in-page/overflow boundary falls on a given page, never
-  whether a key or value is accepted.
+  reference. The fixed cell fields of section 3.1 (56 bytes: two
+  length fields, the key/value chain-head fields, the
+  creator/deleter IDs, and the version chain head) decide only
+  where the in-page/overflow boundary falls on a given page,
+  never whether a key or value is accepted.
 
-One physical bound does remain, and it is a bound on a key's
-history rather than on any single key or value: a key's
-version chain is indivisible across leaves (section 3.1 — a
-split never divides one key's versions), so the retained
-versions of one key must together fit in one leaf page. Each
-retained version costs at least its 48-byte fixed part plus
-its stored key bytes (a non-newest version's value lives in
-its own overflow chain, `06-overflow-storage.md` section
-3.4), so the bound is on the order of tens of versions for
-small values. A `Put` that would grow a chain past that
-bound fails with **`Error::BufferFull`** — the public
-taxonomy's resource-exhaustion code: the bounded page
-resource for this key's retained versions is exhausted and
-the transaction is rolled back. It is deliberately not
-`ValueTooLarge` or `KeyTooLarge` (neither the value nor the
-key exceeds any limit) and not `TxAborted` (no concurrency
-conflict is involved). Phase 3's vacuum reclaims the
-versions no live snapshot can see, which relieves the bound;
-until reclamation has run, a hot key updated without pause
-can reach it, and the failed `Put` leaves the key's existing
-versions fully readable.
+**No page-geometry bound on a key's history remains.** The
+in-leaf segment is indivisible across leaves (section 3.1 — a
+split never divides one key's in-leaf segment), but the segment
+is only the newest part of the chain: when an operation would
+grow it past the placement budget of section 3.4, the oldest
+in-leaf versions move into a spill batch in overflow storage
+as part of the same operation, and the insert proceeds. The
+retained versions of one key may therefore number in the
+millions, spread over the in-leaf segment and as many batches
+as they need; nothing in the page format limits their count or
+their total size. `Error::BufferFull` accordingly designates
+**only buffer-pool exhaustion** — the pool unable to free a
+frame, as it can be during any page or chain write
+(`06-overflow-storage.md` section 6.1) — and no longer names a
+per-key resource limit. Vacuum's role narrows to match: it
+reclaims dead versions to recover space (section 7), and no
+longer relieves any `Put` failure, because there is no
+chain-size failure left for it to relieve. A hot key updated
+without pause grows batches until vacuum collects the dead
+tail; every `Put` succeeds (pool and I/O failures aside), and
+the key's existing versions stay fully readable throughout.
 
 This replaces the fixed-limit derivation of the old design
 (1,024-byte keys; a 1,978-byte guaranteed value capacity with a
@@ -266,6 +294,154 @@ with overflow storage, there is no fixed guaranteed in-page size
 left for the metadata to eat into. The version metadata design
 itself is unchanged: creator and deleter IDs still live in the
 cell (section 4.1).
+
+### 3.4 Version spill: batches in overflow storage
+
+The in-leaf segment is bounded by a placement budget, enforced
+by **spilling**: when an operation would grow a key's segment
+past the budget, the segment's oldest versions move into a
+**batch** — one overflow chain of the version-chain kind
+(`06-overflow-storage.md` section 2.1, chain kind 3) — as part
+of the same operation. Spilling is placement, not content: it
+changes where versions sit, never what they say.
+
+**Budget and trigger.** Two compile-time constants, in the
+spirit of `06` section 1.2's thresholds (placement policy, not
+format: a database written under one budget reads correctly
+under another):
+
+- `VERSION_SPILL_HIGH_BYTES` = 1,536 — a group may not be left
+  larger than this by an operation;
+- `VERSION_SPILL_LOW_BYTES` = 768 — a spill reduces the group
+  to at most this.
+
+Group size is counted as the leaf fit counts it: each cell's
+slot plus content bytes. The two group-growing primitives —
+inserting a version and rewriting a version's value in place
+(`Tree::insert_version`, `Tree::rewrite_version_value`; the
+convenience `Tree::put` funnels through them) — evaluate the
+rule **before applying their own change**, while the leaf is
+write-latched: if the group's size after the change would
+exceed the high mark, the operation first spills, moving the
+group's oldest versions into one new batch until the group is
+at most the low mark (or nothing spillable remains). The
+budget is on the group, not on the page: a group spills at the
+high mark even in an otherwise empty leaf, because the
+invariant the split machinery relies on — every group fits a
+leaf alone, with room to spare — must hold at every operation
+boundary, independent of which other keys share the leaf.
+
+**What moves.** A spill moves a suffix of the in-leaf segment,
+oldest first in logical order (the moved versions are written
+to the batch newest first, the order they sat in the leaf).
+For an insert, every existing version of the group is
+spillable — the incoming cell becomes the head, so the head
+invariant (section 3.1) holds at the operation's end. For an
+in-place rewrite, every version except the head is spillable.
+Spillable includes versions the triggering transaction itself
+created, converted, or marked: their content is untouched by
+the move, and undo finds them by the rule at the end of this
+section. (The head's creator is always committed, frozen, or
+the writer itself — section 5.3 — so no spill ever moves a
+version another live transaction is mid-write on.) The newest
+version is never left outside the leaf: at every operation
+boundary the head is an in-leaf cell.
+
+The arithmetic that makes this sufficient: after any
+operation a group is at most the low mark plus one maximum
+cell (768 + 2,106 = 2,874 bytes), strictly below a leaf's
+minimum content capacity (~3,968 bytes after header and a
+maximum stored high key). A group therefore always fits a
+leaf alone, the partition search of section 3.1 always
+succeeds, and the split path has no failure case left. At
+steady state a hot key spills at most once per low-mark's
+worth of new versions (768 bytes — at least several versions
+even at maximum cell size, dozens at typical sizes), and each
+spill creates exactly one batch, so spilling is amortised
+maintenance inside the write, not a per-insert tax.
+
+**Batch format.** A batch is one overflow chain (chain kind
+3); its byte string is the concatenation of **version
+records**, newest first. A record is:
+
+| Size | Field | Notes |
+|---|---|---|
+| 8 | creator transaction ID | as in a cell (section 4.1) |
+| 8 | deleter transaction ID | 0 = not deleted |
+| 8 | value total length `V` | the version's full value length |
+| 8 | value chain head | PageID of the version's value chain; 0 iff the value is stored in this record |
+| `VS` | stored value bytes | `VS = V` if the value chain head is 0, else 0 — the representation rule of `06` section 1.2, unchanged |
+
+A record is therefore 32 bytes plus any stored value bytes.
+By the time a version can spill it is non-newest, so by
+`06` section 3.4's conversion rule its value is already
+chained (or empty), and `VS` is 0 in practice; the format
+states the general rule so it does not depend on that
+invariant. No commit sequence is stored: visibility resolves
+creator and deleter through the status table exactly as for a
+cell (section 4.1). The key is not stored either — a batch
+belongs to one key, named only by the reference that reaches
+it, exactly as a value chain is named by its owning cell
+(`06` section 2.3).
+
+Batches are linked newest to oldest. The in-leaf segment's
+oldest cell names the **newest** batch in its version chain
+head field (section 3.1); each batch's first page names the
+**previous** (next older) batch in the previous-batch field
+of the overflow page header (`06` section 2.1); the oldest
+batch's previous field is 0. The logical chain order is
+therefore: in-leaf segment newest first, then the newest
+batch's records newest first, then the next batch, and so on
+— strictly descending by creation across the whole chain.
+An empty spill history is the tail field's 0: PageID 0 is the
+meta page and never a chain head, the same sentinel argument
+as `06` section 3.1. Batch pages are written once, with their
+final content, like every overflow page (`06` section 2.2) —
+with one exception: the previous-batch field of a batch's
+first page may be rewritten later, by vacuum or by an undo
+batch copy, and only as specified in `05` section 4 and below;
+no other byte of a batch ever changes.
+
+**Logging and abort.** A spill is logged with existing record
+types only. The batch's pages are written first, each by its
+first-publication `PageImage` under the triggering
+transaction (`06` section 5.1) — the chain-staging rule: no
+record names the batch before its images are in the log. The
+leaf change — the moved cells gone, the version chain head
+set on the new oldest cell — is part of the operation's
+ordinary physiological Update records for the leaf. If
+writing the batch fails midway, the partial batch is
+unreferenced (nothing names it yet) and is freed like a
+partial value chain (`06` section 5.3); the operation fails
+with the original error and no spill has happened.
+
+The spill is a **nested structural change in the same class
+as a split** (`03` section 2.6): it is never undone. If the
+triggering transaction aborts, the spill stands — every
+version that survives the abort keeps its spilled placement,
+and the batch is not on the transaction's created-chains
+list, so abort cleanup never frees a batch as a chain. What
+the abort does remove is the transaction's own work, and it
+removes it **wherever it sits**: undo's targets (a created
+version, a deleter mark, a conversion — section 4.3, `04`
+section 6.3) are located in the logical chain, in the leaf or
+in a batch indifferently. A target in the leaf is compensated
+physiologically as today. A target in a batch is compensated
+by **batch copy**: the batch's surviving records are copied
+verbatim to a fresh batch with the compensation applied to
+the target's record, the copy is published by PageImage
+records under the acting context, the inbound link — the
+leaf's version chain head, or the newer batch's
+previous-batch field — is switched to the copy by a system
+PageRewrite (`03` section 2.6), closing the nested top action
+with a dummy CLR, and the old batch's pages are freed through
+the quarantine of `05` section 5.3. A batch emptied by such a
+removal is unlinked the same way (its inbound link takes the
+emptied batch's previous-batch value) and freed through the
+quarantine. Undo therefore needs no second search discipline:
+one logical chain, one identification rule (the creator or
+deleter ID), two physical compensations (in-place in a leaf,
+copy in a batch).
 
 ## 4. Version metadata and transaction status
 
@@ -341,8 +517,11 @@ Three protocol rules make "unknown" safe:
 2. **Aborts clean up before their outcome can be forgotten.** A
    runtime abort runs the ARIES undo of `04` (CLRs restore the
    page bytes: created cells are removed, deleter marks are
-   undone physiologically), so after abort processing no cell
-   references the aborted transaction as a live creator/deleter.
+   undone physiologically — and a version the transaction's own
+   later operations spilled is compensated in its batch, by the
+   batch copy of section 3.4), so after abort processing no
+   cell or batch record references the aborted transaction as
+   a live creator/deleter.
    Recovery's undo does the same after a crash. The status table
    publishes the finished outcome `aborted` **only after that
    undo has fully completed**; until then the transaction's entry
@@ -408,33 +587,66 @@ The walk therefore ends in exactly one of three ways: a visible
 version (its value is the answer), a deleter-reject (key absent
 for `T`), or the end of the chain (key absent for `T`).
 
-Evaluation happens under the leaf's read latch (the version bytes
-and the chain are page content; the latch protocol of
-`jomodb-design/03` section 6 is unchanged), with status lookups
-taking the status-table mutex briefly per cell. A creator that
-commits *during* the evaluation is seen either as active or as
-committed@csn — both are consistent answers, because publication
-(4.3 rule 1) is the linearization point and the mutex orders the
-reader's lookup against it.
+The walk is over the **logical chain** of section 3.1: the
+in-leaf segment first, then — only if the in-leaf walk ended
+without a decision — the spill batches, newest batch first,
+records newest first within each batch, applying the identical
+creator and deleter tests to each record. A spilled version is
+evaluated exactly as if it still sat in the leaf; in particular
+a deleter mark a version carries into its batch (it was marked
+while it was the head, hence in-leaf — section 5.3) rejects
+exactly as an in-leaf mark does. A reader whose snapshot is
+current normally decides in the leaf and never touches a batch;
+only a snapshot old enough to outdate every in-leaf version
+walks deeper, and the walk stops at the first decision, so its
+cost is proportional to the versions it must pass, not to the
+chain's total length.
+
+Evaluation of the in-leaf segment happens under the leaf's read
+latch (the version bytes and the segment are page content; the
+latch protocol of `jomodb-design/03` section 6 is unchanged),
+with status lookups taking the status-table mutex briefly per
+cell. If the walk continues into the batches, the reader copies
+the segment's version chain head out under the latch, releases
+it, and streams the batches afterwards — batch records are
+immutable, and the placement changes that can interleave (a
+spill prepending a newer batch, vacuum severing or collecting
+older batches, an undo batch copy) all preserve the records a
+live snapshot can see and free batch pages only through the
+operation-epoch quarantine (`05` section 5.3), so a streaming
+reader's pages are never reused under it; `06` section 5.3
+states the safety argument. A creator that commits *during* the
+evaluation is seen either as active or as committed@csn — both
+are consistent answers, because publication (4.3 rule 1) is
+the linearization point and the mutex orders the reader's
+lookup against it.
 
 ### 5.2 Per operation
 
 - **`Get(key)`** — no key lock. Descend to the leaf (read
-  latches), walk the chain per 5.1, copy out the visible value.
-  No visible version → `Error::NotFound`, transaction continues
-  (unchanged API behaviour).
+  latches), walk the chain per 5.1 — the in-leaf segment at the
+  latch point, then the batches if the walk is still undecided
+  — and copy out the visible value. No visible version →
+  `Error::NotFound`, transaction continues (unchanged API
+  behaviour).
 - **`ScanRange(start, end)`** — no key locks. Walk leaves left to
   right with latch coupling exactly as today
-  (`jomodb-design/03` section 8), resolving each key's chain per
-  5.1 and emitting the visible versions in key order. The old
-  scan-time shared-lock callback disappears; the tree scan no
-  longer interacts with the lock manager at all.
+  (`jomodb-design/03` section 8), resolving each key's logical
+  chain per 5.1 and emitting the visible versions in key order.
+  Point lookups and scans differ only in how keys are reached;
+  the per-key walk — in-leaf segment, then batches on an
+  undecided walk — is the same one. The old scan-time
+  shared-lock callback disappears; the tree scan no longer
+  interacts with the lock manager at all.
 - **`Put(key, value)`** — acquire the exclusive lock on `key`
   (**waiting**; `02`), then, under the leaf's write latch, act on
-  the chain head per the writer's-view table in 5.3. Append the
-  physiological Update record(s) for the page changes (`03`
-  section 2.3) as part of the operation, in the order: lock →
-  WAL append → page change, as today.
+  the chain head per the writer's-view table in 5.3. If the
+  insert would grow the key's in-leaf segment past the spill
+  budget, the spill of section 3.4 runs first, inside the same
+  latch hold and the same operation. Append the physiological
+  Update record(s) for the page changes (`03` section 2.3) as
+  part of the operation, in the order: lock → WAL append → page
+  change, as today.
 - **`Delete(key)`** — acquire the exclusive lock (waiting), then
   per 5.3: if the key has no live latest version, return
   `Error::NotFound` and the transaction continues (unchanged);
@@ -446,8 +658,11 @@ reader's lookup against it.
 A writer holds the key's exclusive lock, so the chain head is
 stable for it: no other active transaction can be the creator or
 deleter of the head version (both fields are written only under
-the exclusive lock — creator at insert, deleter at delete).
-Exactly one row applies:
+the exclusive lock — creator at insert, deleter at delete). The
+head is always an in-leaf cell (section 3.1), so the table below
+never has to reach into a batch; spill (section 3.4) moves only
+versions below the head, and only as part of the write that
+supersedes them. Exactly one row applies:
 
 | Head state | `Put` | `Delete` |
 |---|---|---|
@@ -538,11 +753,21 @@ mechanics and the schedule.
 - Never collectable: the newest version of a key while it is
   live, and any version created by a still-active transaction.
 
+The rules apply to the **logical chain** — a spilled version is
+collectable by exactly the tests above, neither sooner (its
+batch does not exempt it from the horizon) nor later (its batch
+does not pin it). The one mechanical difference is granularity:
+vacuum collects spilled versions a whole batch at a time
+(`05` section 4, class 5), so a batch that mixes collectable
+and surviving records is retained entire until its last
+survivor becomes collectable; the garbage thereby deferred is
+bounded by one batch per key.
+
 Because retention is bounded below by the oldest live snapshot, a
 long-lived read-only transaction pins every version created after
-it began. That is the standard MVCC trade and is accepted here;
-the server text log's vacuum reporting (`00` section 5) makes a
-pinned horizon observable.
+it began — in leaf and batches alike. That is the standard MVCC
+trade and is accepted here; the server text log's vacuum
+reporting (`00` section 5) makes a pinned horizon observable.
 
 ## 8. WAL and recovery
 
@@ -551,12 +776,23 @@ pinned horizon observable.
   logged by the physiological Update records of `03` section 2.3
   (page ID + before/after byte spans); the creator/deleter fields
   ride inside the spans and need no record fields of their own
-  (`03` states this explicitly). Commit, Abort, End, CLR, and FPI
+  (`03` states this explicitly). A spill (section 3.4) adds only
+  the batch pages' publication PageImages, appended under the
+  triggering transaction before the leaf change that names the
+  batch; the version chain head rides inside the leaf's spans
+  like the other cell fields. Commit, Abort, End, CLR, and FPI
   records are as `03` specifies. Nothing in the WAL mentions
   snapshots or commit sequences: visibility is a runtime
   interpretation of page content plus the status table.
 - **Recovery.** ARIES (`04`) restores page contents — versions
-  included — and removes losers' versions through undo. When
+  included, in leaves and in batches: a batch page's only record
+  is its publication PageImage, and the leaf cells that link the
+  batches are ordinary page content, so redo needs no spill
+  semantics at all. Undo removes losers' versions through the
+  key-level rule of `04` section 6.3, which searches the logical
+  chain: a loser's version is identified by its creator ID
+  wherever it sits, in a leaf or in a batch, and a batch-resident
+  target is compensated by the batch copy of section 3.4. When
   recovery finishes, every surviving version was created by a
   committed transaction, so the status table starts empty and the
   unknown-as-committed@0 rule (4.3) makes every surviving live
@@ -565,7 +801,7 @@ pinned horizon observable.
   at 0; that is consistent because no pre-crash snapshot survives
   to compare against it. Transaction-ID seeding (4.3) ensures
   post-recovery transactions never reuse an ID that a recovered
-  cell still names as creator or deleter.
+  cell or batch record still names as creator or deleter.
 - **Crash-visible states.** A page on disk may hold a version
   whose creator never committed (steal, as today). It is
   unreachable at runtime after recovery (undo removed it) and
@@ -575,8 +811,14 @@ pinned horizon observable.
 
 ## 9. Invariants
 
-1. All versions of a key are consecutive cells in one leaf,
-   newest first; a split never divides a chain.
+1. A key's versions form one logical chain, strictly descending
+   by creation: the newest segment is consecutive cells in one
+   leaf, newest first, and any older versions follow in spill
+   batches, newest batch first, records newest first within a
+   batch. The newest version is always an in-leaf cell. A split
+   never divides an in-leaf segment, and the spill budget
+   (section 3.4) keeps every segment at most the low mark plus
+   one maximum cell, so a segment always fits a leaf alone.
 2. Creator is written once, at cell insertion, by the inserting
    transaction, which holds the key's exclusive lock. Deleter is
    written once, by a `Delete`, under the same lock. No other
@@ -592,6 +834,13 @@ pinned horizon observable.
    waiting for a key lock.
 6. The newest version of a key is never vacuumed while live; a
    version is vacuumed only under the rules of section 7.
+7. A spill changes no version's creator, deleter, value, or
+   order in the logical chain; a batch's records are verbatim
+   copies of the cells they replace, and the only field of a
+   published batch that ever changes afterwards is the
+   previous-batch field of its first page, rewritten only by
+   the severing and batch-copy procedures of section 3.4 and
+   `05` section 4, each time as a logged system PageRewrite.
 
 ## 10. Summary of external behaviour changes
 
@@ -635,9 +884,16 @@ pinned horizon observable.
   transaction-level snapshots are what make `ScanRange`
   repeatable and phantom-free, and cost nothing extra once
   versions exist.
-- **OD-4 — Version overflow pages.** If production chains prove
-  long, move non-newest versions to overflow pages (section 3.2).
-  Deferred; in-page chains are the readable baseline.
+- **OD-4 — Version overflow pages. DECIDED (owner, 2026-12-03):
+  adopted in the bounded form of section 3.4.** The owner
+  directed that the one-leaf chain bound of the original
+  section 3.3 be removed. The mechanism is the spill of
+  section 3.4: the newest segment stays in the leaf, the tail
+  beyond the placement budget moves into batches that reuse
+  `06`'s overflow chains (chain kind 3), and no per-key
+  version bound remains. The unbounded form rejected in
+  section 3.2 — every non-newest version in overflow, however
+  short the chain — stays rejected.
 - **OD-5 — First-updater-wins instead of blocking overwrite.**
   Alternative write-write rule: a `Put`/`Delete` whose key's
   newest version was committed after the writer's snapshot aborts

@@ -46,7 +46,7 @@ or overflow — the FSM stores:
 | Field | Type | Meaning |
 |---|---|---|
 | `freeBytes` | `uint16_t` | for a tree page: bytes an insert could use after compaction: the free gap **plus** hole bytes (`free_space() + (content region size − live_content_bytes())` in the page layer's terms). For an overflow page: always 0 — a chain's unused tail bytes are private to that chain, are never offered to another allocation, and are not FSM-managed |
-| `garbageBytes` | `uint16_t` | for a tree page: estimated reclaimable bytes *within* the used region: dead versions, collectable tombstones, and holes — the part of `freeBytes` that is not already a clean gap, plus dead bytes still counted as live content. For an overflow page: 0 while its chain is retained, and the full page size (4096) once the whole chain is collectable — collection releases the page itself, so the page is the unit of account. A leaf entry never counts overflow payload bytes; a version's in-leaf bytes and its chain's pages are accounted exactly once, in their own entries |
+| `garbageBytes` | `uint16_t` | for a tree page: estimated reclaimable bytes *within* the used region: dead versions, collectable tombstones, and holes — the part of `freeBytes` that is not already a clean gap, plus dead bytes still counted as live content. For an overflow page: 0 while its chain is retained, and the full page size (4096) once the whole chain is collectable — collection releases the page itself, so the page is the unit of account. A version batch (`01-mvcc-2pl.md` section 3.4) follows the same rule with the batch as the chain: 4096 per page once **every** record in the batch is collectable, 0 while any record survives — batches are collected whole (section 4, class 5), so a partially collectable batch's garbage is deliberately not figured. A leaf entry never counts overflow payload bytes; a version's in-leaf bytes and its chains' pages are accounted exactly once, in their own entries |
 | `kind` | enum | `TreeLeaf`, `TreeInternal`, `Overflow` — read from the page header whenever the entry is recomputed |
 | `state` | enum | `InTree` (tree page, linked), `Empty` (tree page, in tree, zero live entries), `InUse` (overflow page, member of a retained chain), `Free` (unlinked/detached, reusable), `Quarantined` (unlinked/detached, not yet reusable — section 5.3) |
 
@@ -96,11 +96,12 @@ any page touched for any reason gets a correct entry.
 | Separator posting (insert into internal page) | recompute the internal page |
 | Page freshly allocated and formatted | create entry (`freeBytes` = empty-page capacity, state `InTree`) |
 | Overflow page freshly allocated and formatted | create entry (`kind` = `Overflow`, state `InUse`, both figures 0) |
-| Overflow page written after creation | **does not occur** — an overflow page is written exactly once, at creation (the row above); it is never filled further, extended, or modified afterwards (`06-overflow-storage.md` section 2.2), so no later write event updates its entry. Reachability and garbage status are not image-derived in any case — see below |
+| Overflow page written after creation | **does not occur**, with one exception — an overflow page is written exactly once, at creation (the row above); it is never filled further, extended, or modified afterwards (`06-overflow-storage.md` section 2.2). The exception is the previous-batch field of a version batch's first page, rewritten by vacuum's severing or an undo batch copy (`06` section 2.2): the rewrite changes no figure (reachability and collectability are untouched by it), so it needs no FSM action. Reachability and garbage status are not image-derived in any case — see below |
 | Vacuum evaluates a version whose payload is overflowed | refresh the whole chain's `garbageBytes` from the version's collectability (section 4): 0 while retained, 4096 per page once collectable |
+| Vacuum evaluates a group with spill batches | refresh each batch page's `garbageBytes` from the batch's whole-batch collectability (section 4, class 5): 4096 per page once every record in the batch is collectable, else 0 |
 | Vacuum rewrites a page (section 4) | recompute; possibly transition state |
 | Vacuum unlinks a tree page (section 5) | state → `Quarantined`, `freeBytes`/`garbageBytes` = 0 |
-| Vacuum frees an overflow chain (section 5.3) | every page of the chain → `Free` directly (overflow pages are never quarantined — section 5.3) |
+| Vacuum frees an overflow chain (section 5.3) | every page of a value or key chain → `Free` directly; every page of a version batch → `Quarantined` (version batches are the one quarantined overflow family — section 5.3) |
 | Buffer pool eviction / write-back | **none** — eviction does not change content |
 | Redo applies a record to a page during recovery | recompute at the end of recovery for every page redo touched (section 7) |
 
@@ -121,20 +122,26 @@ early.
 
 ## 4. Vacuum: what it collects
 
-Vacuum reclaims four kinds of garbage. The first three live in
+Vacuum reclaims five kinds of garbage. The first three live in
 leaf pages; the fourth is the overflow chains those leaves
-reference. Where a version's key or value is oversized, its bytes
-sit in an overflow chain (`06-overflow-storage.md`) and only a
-small reference cell sits in the leaf. Chain ownership follows
-`06` section 2.3, and the collection units follow it: a version's
-**value chain belongs to that version**, so the collection unit
-for a version is the reference cell in the leaf plus every page
-of its value chain. The **key chain belongs to the key** — it is
-shared by all of the key's version cells in the leaf — so it is
-part of no single version's collection unit and is freed only
-when the key's last version cell is collected. No rule below ever
-collects part of a chain: a chain is retained in full while its
-owner is retained, and released in full once the owner is
+reference; the fifth is the spill batches of `01` section 3.4,
+which hold versions that no longer sit in any leaf. Where a
+version's key or value is oversized, its bytes sit in an overflow
+chain (`06-overflow-storage.md`) and only a small reference cell
+sits in the leaf. Chain ownership follows `06` section 2.3, and
+the collection units follow it: a version's **value chain belongs
+to that version**, so the collection unit for a version is the
+reference cell in the leaf plus every page of its value chain.
+The **key chain belongs to the key** — it is shared by all of the
+key's version cells in the leaf — so it is part of no single
+version's collection unit and is freed only when the key's last
+version cell is collected. A **version batch belongs to the
+key's version group**, so its collection unit is the whole batch:
+classes 1–3 below decide *which versions* are collectable,
+wherever they sit, and class 5 turns that into the whole batches
+that can actually be released. No rule below ever collects part
+of a chain or part of a batch: a chain is retained in full while
+its owner is retained, and released in full once the owner is
 collectable.
 
 1. **Dead MVCC versions.** Under `01-mvcc-2pl.md`, a key's versions
@@ -172,6 +179,50 @@ collectable.
    reader can exist. A crash between the reference's destruction
    and the free leaks the pages; the FSM rebuild's reachability
    pass (section 7) is the catch-all that recovers them.
+   **Version batches are never freed under this class**: a batch
+   a transaction created by spilling may hold committed versions
+   — the spill persists across the abort (`01` section 3.4) — so
+   abort cleanup does not treat a batch as a created chain; the
+   aborting transaction's own records inside a batch are removed
+   by undo itself, and a batch emptied that way is unlinked and
+   released through the quarantine (`06` section 5.3).
+5. **Spilled versions.** A version that has spilled sits in a
+   batch, not in a leaf, so classes 1–3 cannot release its space
+   directly — a batch's pages are released only whole. Vacuum
+   evaluates a group over its **logical chain** (the in-leaf
+   segment, then the batches newest to oldest, exactly the walk
+   of `01` section 5.1): the collectable versions always form a
+   suffix of that chain, because collectability is monotone in
+   age under section 4.1's rules. The batch collection then
+   rounds the suffix **down to whole batches**: the release
+   set is the maximal run of wholly-collectable batches from
+   the **old** end of the chain, stopping at the first batch
+   that contains any surviving record. That boundary batch is
+   retained entire, its collectable records included, and —
+   the whole-batch rule of section 2 — its partial garbage is
+   not figured in the FSM. Wholly-collectable batches newer
+   than the boundary are retained this round as well: their
+   garbage is deferred, not lost, and joins the release set
+   in a later round once the boundary batch's surviving
+   records have themselves become collectable and the run
+   from the old end reaches them. Each released
+   batch's own value chains are freed with their records in the
+   same round, as under class 1's collection unit. Severing is
+   ordered reference-removal-first, as everywhere in this
+   document: the leaf rewrite of section 4.2 (if the round also
+   collected in-leaf versions of the group, or the group's tail
+   link itself changes), then the severing PageRewrite of the
+   oldest retained batch's first page setting its previous-batch
+   field to 0 (if that batch is not the one the leaf names),
+   and only then are the released batches' pages marked — a
+   batch's previous-batch field is rewritten only by a severing
+   that cuts immediately below it (or by a relinking around a
+   copied batch, `01` section 3.4), and a batch named directly
+   by the leaf needs no severing rewrite at all when it is the
+   oldest retained batch. Released batch
+   pages go through the **quarantine** of section 5.3, unlike
+   value and key chains: a reader streams batches speculatively,
+   so the snapshot pin does not cover them (`06` section 5.3).
 
 Vacuum also compacts each page it rewrites (holes disappear — the
 page layer already rewrites contents contiguously on compaction),
@@ -207,14 +258,24 @@ The rules of section 4 are then the whole safety argument:
 - Never collect a subset of an overflow chain, and never collect
   a chain that any retained version still references — including
   a non-newest version that is not yet collectable and a
-  not-yet-collectable tombstone. Chain pages need **no epoch
-  quarantine** (contrast the unlinked tree pages of section 5.3):
-  a reader streams a chain under the protection of its own
-  snapshot — it reached the chain through a version its snapshot
-  sees, so the horizon rules above already guarantee that the
-  version, and with it the chain, survives while that reader is
-  active. The reader's snapshot is the pin
-  (`06-overflow-storage.md` section 5.3).
+  not-yet-collectable tombstone. Value and key chain pages need
+  **no epoch quarantine** (contrast the unlinked tree pages of
+  section 5.3): a reader streams such a chain under the
+  protection of its own snapshot — it reached the chain through
+  a version its snapshot sees, so the horizon rules above
+  already guarantee that the version, and with it the chain,
+  survives while that reader is active. The reader's snapshot
+  is the pin (`06-overflow-storage.md` section 5.3). **Version
+  batch pages are the exception and do take the quarantine**
+  (section 5.3): a reader enters the batches speculatively,
+  walking batches whose records may all prove invisible to it,
+  so the snapshot pin — which covers only the chain of a
+  version the reader actually sees — does not extend to them;
+  the operation epoch covers them instead.
+- Never collect a proper part of a version batch: the
+  collectable suffix of a group's logical chain is rounded down
+  to whole batches (class 5), and a batch containing any
+  surviving record is retained entire.
 - A page is rewritten only while holding its **exclusive latch**,
   and the rewrite is WAL-logged before the page is dirtied (section
   4.2), so a crash mid-vacuum leaves either the old page (vacuum's
@@ -242,7 +303,17 @@ Freeing an overflow chain writes no record per chain page. The
 only logged act is the leaf rewrite that removes the referencing
 version (a PageRewrite, as above) — **reference removal comes
 first**, while the chain is still intact; the chain pages are
-then marked `Free` directly in the FSM (section 5.3). Freeing is
+then marked `Free` directly in the FSM (section 5.3). Releasing
+spilled batches (class 5) adds exactly one more logged act, in
+the same order: after the round's leaf rewrite — which covers
+any in-leaf collection in the group and, when every batch is
+released, the tail link's return to 0 — the **severing
+PageRewrite** of the oldest retained batch's first page, a
+system PageRewrite under transaction ID 0 whose post-image
+differs from the page only in its previous-batch field
+(`06-overflow-storage.md` section 2.2); only then are the
+released batches' pages marked, and they are marked
+`Quarantined`, not `Free` (section 5.3). Freeing is
 unlogged because the FSM is derived state that recovery rebuilds
 (section 7). If a crash intervenes after the leaf rewrite but
 before the free completes, the recovered database simply holds
@@ -267,12 +338,16 @@ the allocator still extends the file (via the meta page's
 
 Overflow pages join the same PageID pool. A freed overflow page
 may be handed out again for any purpose — tree page or overflow
-page; formatting overwrites its header and kind. It skips all
-three stages below: it was never linked into the tree (nothing to
-unlink, no `Empty` state), and it needs no quarantine either —
-reference removal is its point of no return, and its pages become
-`Free` directly under the snapshot-pin argument (sections 4.1
-and 5.3).
+page; formatting overwrites its header and kind. A value or key
+chain page skips all three stages below: it was never linked into
+the tree (nothing to unlink, no `Empty` state), and it needs no
+quarantine either — reference removal is its point of no return,
+and its pages become `Free` directly under the snapshot-pin
+argument (sections 4.1 and 5.3). A **version batch page** skips
+the first two stages but takes the third: it passes through
+`Quarantined` under the operation-epoch rule before it can be
+handed out, because readers stream batches speculatively and
+the snapshot pin does not cover them (section 4.1).
 
 Reuse is deliberately conservative, in three stages — a page must
 pass all three before its ID is recycled:
@@ -350,13 +425,13 @@ checkpoint was considered and rejected: its argument is
 operational — "a descent cannot span a checkpoint" — not a proof.
 See open decision O1.)
 
-**Overflow chain release.** Overflow pages are **not**
+**Overflow chain release.** Value and key chain pages are **not**
 quarantined and take no epoch condition — the operation-epoch
 machinery above protects unlinked *tree* pages, whose PageIDs
 in-flight descents can still hold; no descent ever holds an
-overflow PageID, and a chain reader is pinned by its own snapshot
-(section 4.1; `06-overflow-storage.md` section 5.3). A chain is
-released in two steps, in this order:
+overflow PageID, and a value or key chain reader is pinned by its
+own snapshot (section 4.1; `06-overflow-storage.md` section 5.3).
+A chain is released in two steps, in this order:
 
 1. **Reference removal first.** Vacuum removes the referencing
    version from its leaf (the logged leaf rewrite of section
@@ -379,6 +454,36 @@ Abort cleanup follows the same procedure minus step 1: undo has
 already removed the referencing cells, so the transaction (or
 recovery, for a loser) enumerates and frees its chains directly
 as its abort processing completes.
+
+**Version batch release.** A version batch follows the same two
+steps with the quarantine substituted for the direct free, and
+one addition — severing:
+
+1. **Sever and remove references first.** The batch's pages are
+   enumerated by walking the batch's own next links while it is
+   still linked (sound because no page is released until the
+   enumeration is complete). Then the references go, in the
+   order of section 4.2: the round's leaf rewrite (when the
+   group's tail link changes — in particular when every batch
+   is released and it returns to 0), and the severing
+   PageRewrite of the next retained batch's first page, if any.
+   From this moment no new operation can discover the batch, and
+   the batch itself is still intact.
+2. **Quarantine, then free.** Each enumerated page is marked
+   `Quarantined` with `release_after = op_tickets_issued` at
+   the moment of the severing, and becomes `Free` under the
+   same epoch condition as an unlinked tree page — every tree
+   operation that began before the severing (a chain walk holds
+   its ticket from the descent until its streaming ends) has
+   completed. Marking counts toward the round's work quantum
+   (section 6) and may stop between pages; pages not yet marked
+   stay `InUse` but unreferenced — leaks, recovered by the
+   rebuild's reachability pass (section 7) — and a partially
+   marked batch is never re-walked, for the same reason as a
+   partially freed chain above. An undo batch copy that unlinks
+   an emptied batch (`01` section 3.4) releases it by this same
+   procedure, minus the leaf rewrite when the copy's relinking
+   already removed the reference.
 
 ### 5.4 Internal pages and the root
 
@@ -450,7 +555,11 @@ referencing leaf version, ranked by its aggregate garbage (chain
 length × 4096), and marking its pages `Free` counts toward
 the same quantum — a round may stop mid-chain; pages already
 marked are `Free`, and the rest stay `InUse` but unreferenced
-until the rebuild's reachability pass, per section 5.3. A round that hits
+until the rebuild's reachability pass, per section 5.3. A version
+batch is a candidate the same way, through its referencing leaf
+group, ranked by batch length × 4096 once the batch is fully
+collectable (section 2); marking its pages counts toward the
+quantum identically, except the pages land in `Quarantined`. A round that hits
 its quantum stops cleanly between pages; the next round re-derives
 candidates from the FSM, so no cursor state needs to survive — the
 FSM *is* the progress record. A round that finds nothing to do
@@ -523,7 +632,10 @@ old design took toward the meta page's fields.
   information) and computing each entry. Overflow pages add a
   reachability pass: the rebuild first classifies every page by
   kind, then scans leaf cells for the chain heads of all retained
-  versions and marks every page of those chains `InUse`; an
+  versions — value and key heads from the cells, and version
+  batch heads from each group's oldest cell, following each
+  batch's previous-batch links to the oldest batch — and marks
+  every page of those chains `InUse`; an
   overflow page no retained version reaches is marked `Free`
   directly — the rebuild's reachability computation is exact (it
   starts from every retained cell), so no verification step or
@@ -553,7 +665,9 @@ Interpretations made in this document:
 - **I4.** Overflow collection is chain-granular end to end. The
   FSM tracks overflow pages individually (accounting, snapshot,
   state), but vacuum collects and frees them only as whole
-  chains — directly, with no quarantine (section 5.3) — and the
+  chains — value and key chains directly, with no quarantine;
+  version batches as whole batches, through the quarantine
+  (section 5.3) — and the
   FSM never offers a chain's internal free space to anyone else.
 
 Open decisions for the owner:
@@ -627,6 +741,10 @@ Open decisions for the owner:
   is owned by the key — shared by all of the key's version cells
   in its leaf — and is freed only when the key's last version
   cell is collected; separator and high-key chains belong to the
-  internal cell or page header that stores the string. Section
+  internal cell or page header that stores the string; a
+  **version chain** (one batch) is owned by the key's version
+  group — referenced by the group's oldest in-leaf cell and by
+  the next newer batch's previous-batch field — and is collected
+  whole under section 4's class 5. Section
   4's collection units and section 5.3's release rely on exactly
   these properties; the chain's internal layout is 06's business.

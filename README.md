@@ -327,11 +327,14 @@ for the full specification.
   transactions can commit a write skew (each reads a snapshot
   the other's writes would have changed). This is the
   documented semantics of `design-mvcc/01`, not a defect.
-- One key's retained version chain must fit in one leaf page.
-  A `put` that would grow a chain past that bound fails with
-  `Error::BufferFull` until vacuum reclaims the dead versions
-  (vacuum is periodic, so a hot key updated in a tight loop can
-  hit the bound between vacuum rounds).
+- There is no page-geometry bound on how many versions one
+  key can retain: when a key's in-leaf version segment grows
+  past its placement budget, its oldest versions spill into
+  overflow batches, so a hot key can be updated indefinitely.
+  `Error::BufferFull` means the buffer pool itself is
+  exhausted. Vacuum is space reclamation only — it collects
+  dead versions (in whole spill batches) whether or not any
+  write is waiting on the space.
 - A torn database page after a power loss is repaired at open
   only when a full page image for it survives in the retained
   WAL; otherwise the open fails with a corruption error rather

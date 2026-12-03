@@ -377,20 +377,21 @@ void boundary_sizes() {
     CHECK(tree.put(key1024, v1934, /*self=*/1, sink).has_value());  // guaranteed limit
     model[key1024] = v1934;
 
-    const auto v3981 = pattern_value(3981, 4);
-    CHECK(tree.put("x", v3981, /*self=*/1, sink).has_value());  // per-op limit, HK = 0
-    model["x"] = v3981;
+    const auto v3973 = pattern_value(3973, 4);
+    CHECK(tree.put("x", v3973, /*self=*/1, sink).has_value());  // in-page max, HK = 0
+    model["x"] = v3973;
 
     const std::string key1024b(1024, 'L');
     const auto v1935 = pattern_value(1935, 5);
-    CHECK(tree.put(key1024b, v1935, /*self=*/1, sink).has_value());  // fits per-op here
+    CHECK(tree.put(key1024b, v1935, /*self=*/1, sink).has_value());  // chained, fits anywhere
     model[key1024b] = v1935;
 
-    // One byte past the old absolute in-page maximum: an
+    // One byte past the absolute in-page maximum (4096 - 64
+    // - 2 - 56 - 1 = 3973 with the 56-byte fixed part): an
     // ordinary chained value since design-mvcc/06.
-    const auto v3982 = pattern_value(3982, 6);
-    CHECK(tree.put("y", v3982, /*self=*/1, sink).has_value());
-    model["y"] = v3982;
+    const auto v3974 = pattern_value(3974, 6);
+    CHECK(tree.put("y", v3974, /*self=*/1, sink).has_value());
+    model["y"] = v3974;
 
     // Force many splits around the boundary entries.
     char buf[16];
@@ -504,7 +505,7 @@ void leaf_split_chain_fallback() {
 // back whole (design-mvcc/06 sections 3.1 and 5.5). The old
 // "no split can place it" rejection is gone with the
 // per-operation limit — placement only ever moves the cell's
-// 48-byte fixed part, however long the chain behind it is.
+// 56-byte fixed part, however long the chain behind it is.
 // ------------------------------------------------------------------
 
 void split_value_too_large() {
@@ -531,23 +532,20 @@ void split_value_too_large() {
 }
 
 // ------------------------------------------------------------------
-// Chain outgrows a page: a key's versions are a placement unit
-// (design-mvcc/01 section 3.1), so once the chain alone exceeds
-// one page no split can place a further version, and the put
-// reports the chain bound's designated error, BufferFull
-// (design-mvcc/01 section 3.3), changing nothing. With chained values
-// the chain's weight is its cells' fixed parts plus the stored
-// bytes of the one version that may hold its value inline —
-// the newest (design-mvcc/06 section 3.4): a version created
+// A chain outgrows its leaf segment: the spill of
+// design-mvcc/01 section 3.4 takes over. A version created
 // with a 100-byte value under a 1,024-byte key occupies
-// 48 + 1024 + 100 = 1,172 bytes while newest and 48 + 1024 =
-// 1,072 once a newer version converts it. Three versions
-// therefore fill a leaf (64 + 3 slots + 1172 + 1072 + 1072 =
-// 3,386 with the high key empty), and a fourth fits in no
-// group of any partition — every boundary is inside the chain.
+// 56 + 1024 + 100 = 1,180 bytes while newest and 56 + 1024 =
+// 1,080 once a newer version converts it (design-mvcc/06
+// section 3.4), so a second version already pushes the group
+// past the 1,536-byte spill budget: each put spills the
+// previous marked version into its own batch, the in-leaf
+// segment never holds more than the head, and no put ever
+// fails for chain size — the bound this test used to assert
+// (Error::BufferFull) is gone.
 // ------------------------------------------------------------------
 
-void chain_outgrows_page() {
+void chain_spills_instead_of_failing() {
     Fixture f = Fixture::create("chainbig", 16);
     Tree tree(*f.inner);
     StampSink sink;
@@ -560,21 +558,26 @@ void chain_outgrows_page() {
     CHECK(tree.erase(key, /*self=*/1, sink).has_value());
     CHECK(tree.put(key, v, /*self=*/1, sink).has_value());
     CHECK(tree.erase(key, /*self=*/1, sink).has_value());
-    // The chain now holds three marked versions; a fourth
-    // version cannot be placed anywhere.
-    auto r = tree.put(key, pattern_value(100, 23), /*self=*/1, sink);
-    CHECK(!r.has_value());
-    CHECK(r.error().error == Error::BufferFull);
-    // Nothing changed: the chain still has exactly three
-    // versions and the latest-state view is unchanged (head
-    // marked, so the model stays empty).
+    // The chain now holds three marked versions: the head in
+    // the leaf, the two older ones in spill batches behind it.
     std::size_t chain_n = 0;
+    PageId tail_link = 0;
     auto vc = tree.visit_chain(
         key, [&](const std::vector<Tree::VersionInfo>& ch) {
             chain_n = ch.size();
+            if (!ch.empty()) tail_link = ch.back().version_chain_head;
         });
     CHECK(vc.has_value());
-    CHECK(chain_n == 3);
+    CHECK(chain_n == 1);       // only the head stays in the leaf
+    CHECK(tail_link != 0);     // the rest spilled into batches
+    // A fourth version is placed without error, and the
+    // latest-state view follows it.
+    const auto v4 = pattern_value(100, 23);
+    CHECK(tree.put(key, v4, /*self=*/1, sink).has_value());
+    model[key] = v4;
+    auto got = tree.get_latest(key);
+    CHECK(got.has_value());
+    if (got) CHECK(got.value() == v4);
     check_full(tree, model);
     check_tree(*f.inner, "chainbig");
     f.dispose();
@@ -628,13 +631,13 @@ void random_model_test(std::uint64_t seed) {
         if (roll < 45) {
             const std::string key = random_key(rng);
             auto value = random_value(rng);
-            // A version chain is a placement unit (design-mvcc/01
-            // section 3.1): a chain that outgrows one page can no
-            // longer be placed by any split (the deterministic
-            // chain_outgrows_page test below pins that outcome).
-            // The random workload stays clear of it: when the
-            // key's existing chain is already long, the value is
-            // capped small, so every put here must succeed.
+            // A put can no longer fail for chain size (the
+            // spill of design-mvcc/01 section 3.4 moves old
+            // versions out of the leaf), so every put here must
+            // succeed regardless; the cap below just keeps the
+            // random workload's chains short enough that the
+            // in-leaf accounting this loop tracks stays the
+            // whole story.
             std::size_t chain_bytes = 0;
             auto vc = tree.visit_chain(
                 key, [&](const std::vector<Tree::VersionInfo>& ch) {
@@ -692,7 +695,7 @@ int main() {
     internal_split_byte_boundary();
     leaf_split_chain_fallback();
     split_value_too_large();
-    chain_outgrows_page();
+    chain_spills_instead_of_failing();
     for (std::uint64_t seed : {1, 7, 12345}) {
         random_model_test(seed);
     }

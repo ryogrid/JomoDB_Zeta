@@ -45,6 +45,13 @@
 //     make its inserts visible or its deletes effective, and
 //     the unit-level checks pin when an aborted outcome may
 //     be dropped at all (round-start set + complete pass).
+//     A loser's record that has migrated into a spill batch
+//     adds the released-batch deferral: the batch's release
+//     unlinks the trace, but a reader may still be streaming
+//     the batch under its operation ticket, so the outcome
+//     drops only once the epoch passes the batch's release
+//     point — pinned at the DbInner gate seam, with the
+//     batch-side wiring covered behaviourally.
 //   - the start line (00 section 5.3): every round opens with
 //     a [vacuum] start line naming its trigger (manual for
 //     run_task_now and direct rounds, garbage-share for a
@@ -306,6 +313,19 @@ bool wait_until(const std::function<bool()>& pred, int timeout_ms) {
     return pred();
 }
 
+// Vacuum rounds that started, counted from the text log's
+// start lines (every round logs one, productive or not).
+std::size_t vacuum_start_lines(const std::string& log_path) {
+    const std::string text = read_text_file(log_path);
+    std::size_t count = 0;
+    std::size_t pos = 0;
+    while ((pos = text.find("[vacuum] start", pos)) != std::string::npos) {
+        ++count;
+        pos += 10;
+    }
+    return count;
+}
+
 // Vacuum rounds that reclaimed at least one version, counted
 // from the text log's done lines.
 std::size_t productive_vacuum_lines(const std::string& log_path) {
@@ -404,7 +424,11 @@ void version_collection() {
 }
 
 // ------------------------------------------------------------------
-// The hot-key chain bound is relieved by vacuum.
+// A hot key's spilled garbage is collected by vacuum: the
+// dead versions leave in whole batches (05 section 4, class
+// 5), the chain collapses to its head, and the key keeps
+// accepting versions throughout — there is no bound for
+// vacuum to relieve any more; it is space reclamation only.
 // ------------------------------------------------------------------
 void hot_key_relief() {
     const std::string base = scratch_path("hotkey");
@@ -413,24 +437,14 @@ void hot_key_relief() {
         auto db = Db::open(base);
         CHECK(db.has_value());
         if (!db) return;
-        const std::string value(8, 'v');
-        std::size_t committed = 0;
-        bool bound_hit = false;
-        for (std::size_t i = 0; i < 500 && !bound_hit; ++i) {
-            auto tx = db.value().begin();
-            CHECK(tx.has_value());
-            if (!tx) break;
-            auto put = tx.value().put("hot", bytes_of(value));
-            if (!put) {
-                CHECK(put.error().error == Error::BufferFull);
-                bound_hit = true;
-                break;
-            }
-            CHECK(tx.value().commit().has_value());
-            ++committed;
+        // 300 committed updates of one key: every one succeeds
+        // (the spill of 01 section 3.4, not an error, absorbs
+        // the growth).
+        for (int i = 0; i < 300; ++i) {
+            std::string v = "v" + std::to_string(i);
+            v.resize(8, '.');
+            commit_put(db.value(), "hot", bytes_of(v));
         }
-        CHECK(bound_hit);
-        CHECK(committed > 10);
         CHECK(db.value().shutdown().has_value());
     }
     {
@@ -439,11 +453,19 @@ void hot_key_relief() {
         CHECK(inner.has_value());
         if (!inner) return;
         DbInner& in = *inner.value();
-        CHECK(chain_of(in, "hot").size() > 10);
+        // The in-leaf segment is short and carries a spill
+        // link: most of the 300 versions live in batches.
+        const auto before = chain_of(in, "hot");
+        CHECK(before.size() < 100);
+        CHECK(!before.empty() && before.back().version_chain_head != 0);
         auto round = run_vacuum_round(in);
         CHECK(round.has_value());
-        if (round) CHECK(round.value().versions_reclaimed >= 10);
-        CHECK(chain_of(in, "hot").size() == 1);
+        if (round) CHECK(round.value().versions_reclaimed >= 250);
+        // The chain is its head alone, batch link gone: every
+        // batch was wholly collectable and released whole.
+        const auto after = chain_of(in, "hot");
+        CHECK(after.size() == 1);
+        CHECK(!after.empty() && after.back().version_chain_head == 0);
         check_tree_clean(in);
         CHECK(in.shutdown().has_value());
     }
@@ -451,7 +473,6 @@ void hot_key_relief() {
         auto db = Db::open(base);
         CHECK(db.has_value());
         if (!db) return;
-        // The bound is gone: the key accepts new versions again.
         commit_put(db.value(), "hot", bytes_of("vvvvvvvv"));
         commit_put(db.value(), "hot", bytes_of("wwwwwwww"));
         auto got = committed_get(db.value(), "hot");
@@ -1504,9 +1525,18 @@ void start_line_names_trigger() {
             base2, Options{.config_path = conf2});
         CHECK(db.has_value());
         if (!db) return;
-        for (int i = 0; i < 35; ++i) {
-            commit_put(db.value(), "J",
-                       bytes_of("j" + std::to_string(i)));
+        // The garbage must be IN-LEAF garbage: the trigger
+        // reads the FSM total, and a hot key's dead versions
+        // spill into batches whose figures only a vacuum
+        // evaluation refreshes — so the workload spreads its
+        // dead versions over many keys (three versions each,
+        // the two older ones dead in the leaf), which crosses
+        // the 1% share on leaf figures alone.
+        for (int k = 0; k < 80; ++k) {
+            const std::string key = "k" + std::to_string(k);
+            for (int i = 0; i < 3; ++i) {
+                commit_put(db.value(), key, pattern(100, k + i));
+            }
         }
         CHECK(wait_until(
             [&] {
@@ -1518,6 +1548,213 @@ void start_line_names_trigger() {
         CHECK(db.value().shutdown().has_value());
     }
     cleanup(base2);
+}
+
+// ------------------------------------------------------------------
+// The released-batch deferral of the aborted-outcome drop,
+// at the DbInner gate seam: an aborted outcome named by a
+// batch a round RELEASED must survive the round — a reader
+// may still be streaming that batch under its operation
+// ticket, resolving the outcome with no latch held — and may
+// drop only on a later round, once the operation epoch has
+// passed the batch's release point (the same drain condition
+// that frees the batch's pages). A fully deterministic
+// in-flight stream cannot be held open across a round
+// through the public seams (a get's ticket lives only for
+// the call, and a snapshot old enough to reach the record
+// pins the horizon and retains the batch), so the gate is
+// pinned here, where the ticket and the release point are
+// both directly manipulable; the batch-side wiring (the
+// analysis collecting the IDs, the severing registering
+// them) is covered behaviourally by
+// phase1_failure_record_in_released_batch below.
+// ------------------------------------------------------------------
+void aborted_drop_deferred_by_released_batch() {
+    const std::string base = scratch_path("dropdefer");
+    cleanup(base);
+    auto inner = DbInner::create(base, Options{.frame_count = 64},
+                                 quiet_config(10000, 10000));
+    CHECK(inner.has_value());
+    if (!inner) return;
+    DbInner& in = *inner.value();
+    in.begin_snapshot(501);
+    in.publish_aborted(501);
+    in.begin_snapshot(502);
+    in.publish_aborted(502);
+    // A reader's ticket in flight, as a batch stream holds:
+    // the release point a severing in this state records is
+    // the current epoch value, and the deferral for 501 is
+    // registered against it. 502's deferral names a point the
+    // epoch has already passed (0), so it must not block.
+    auto ticket = in.begin_op_ticket();
+    const std::uint64_t release_after = in.op_tickets_issued();
+    in.defer_aborted_outcome_drop(501, release_after);
+    in.defer_aborted_outcome_drop(502, 0);
+    // A complete round runs while the ticket is held: the
+    // round-start set names both outcomes and the pass is
+    // complete, yet 501's outcome survives — its batch's
+    // quarantine has not drained — while 502's drops.
+    auto round = run_vacuum_round(in);
+    CHECK(round.has_value());
+    CHECK(in.status_of(501).kind == TxStatus::Kind::kAborted);
+    CHECK(in.status_of(502).kind == TxStatus::Kind::kUnknown);
+    // The stream ends; one more operation issued and drained
+    // moves the oldest active ticket past the release point.
+    ticket = DbInner::OpTicket{};
+    { auto past = in.begin_op_ticket(); }
+    // The next complete round re-checks the deferral against
+    // the epoch and now drops the outcome.
+    auto round2 = run_vacuum_round(in);
+    CHECK(round2.has_value());
+    CHECK(in.status_of(501).kind == TxStatus::Kind::kUnknown);
+    CHECK(in.shutdown().has_value());
+    cleanup(base);
+}
+
+// ------------------------------------------------------------------
+// The batch-side wiring of the deferral, behaviourally: a
+// commit phase-1 loser's applied update sits on a hot key,
+// later updates push its record into spill batches, and
+// scheduler rounds run over the chain — a snapshot pinned
+// just after the failure keeps resolving the key to the seed
+// value (its walk streams the batches, the loser's record
+// among them), and once the snapshot closes, the rounds that
+// release the batches leave every read correct.
+// ------------------------------------------------------------------
+void phase1_failure_record_in_released_batch() {
+    const std::string base = scratch_path("phase1batch");
+    cleanup(base);
+    const std::string conf = base + ".test.conf";
+    const std::string log_path = base + ".log";
+    write_text_file(conf,
+                    "memory.transaction_limit_bytes = 1000000\n"
+                    "vacuum.interval_seconds = 1\n"
+                    "vacuum.dead_percent_threshold = 1\n"
+                    "vacuum.delete_threshold = 100000000\n"
+                    "vacuum.max_pages = 10000\n"
+                    "vacuum.max_ms = 5000\n"
+                    "log.file = " +
+                        log_path + "\n");
+    {
+        auto db = Db::open_with_options(
+            base, Options{.config_path = conf});
+        CHECK(db.has_value());
+        if (!db) return;
+        Db& d = db.value();
+        // Garbage committed before any snapshot, so productive
+        // rounds have work even while a snapshot is pinned.
+        for (int i = 0; i < 50; ++i) {
+            commit_put(d, "junk",
+                       bytes_of("junk-" + std::to_string(i)));
+        }
+        commit_put(d, "hot", bytes_of("seed-v0."));
+
+        // The failing transaction (the commit_phase1 test's
+        // construction): its "hot" update is memory-staged
+        // and applied at call time; the oversized value
+        // spill-stages and defers to commit phase 1, whose
+        // read-back of the damaged spill file fails — the
+        // abort that publishes without undo.
+        const auto big = pattern(2'000'000, 7);
+        {
+            auto tx = d.begin();
+            CHECK(tx.has_value());
+            if (!tx) return;
+            CHECK(tx.value().put("hot", bytes_of("planted!"))
+                      .has_value());
+            CHECK(tx.value().put("big", big).has_value());
+            std::string spill;
+            const std::filesystem::path dir =
+                std::filesystem::path(base).parent_path();
+            const std::string prefix =
+                std::filesystem::path(base).filename().string() +
+                ".spill.";
+            for (const auto& entry :
+                 std::filesystem::directory_iterator(dir)) {
+                const std::string name =
+                    entry.path().filename().string();
+                if (name.starts_with(prefix)) {
+                    spill = entry.path().string();
+                }
+            }
+            CHECK(!spill.empty());
+            if (!spill.empty()) {
+                CHECK(::truncate(spill.c_str(), 0) == 0);
+            }
+            auto committed = tx.value().commit();
+            CHECK(!committed.has_value());
+            if (!committed) {
+                CHECK(committed.error().error == Error::Io);
+            }
+        }
+        // The status entry alone keeps the loser's version
+        // invisible.
+        auto seed = committed_get(d, "hot");
+        CHECK(seed && as_string(*seed) == "seed-v0.");
+
+        // A snapshot pinned now: its walk of "hot" streams
+        // every later version, the loser's record among them,
+        // down to the seed.
+        auto pinned = d.begin();
+        CHECK(pinned.has_value());
+        if (!pinned) return;
+        // 300 further updates push the loser's record into
+        // spill batches.
+        for (int i = 1; i <= 300; ++i) {
+            std::string v = "v" + std::to_string(i);
+            v.resize(8, '.');
+            commit_put(d, "hot", bytes_of(v));
+        }
+        // Rounds run while the snapshot is pinned: the start
+        // lines are the witness (a round under the pin may
+        // legitimately find nothing to collect — the hot
+        // chain's versions are all protected by the horizon,
+        // and the junk garbage seeded before the pin may
+        // already be drained — so a productive-round witness
+        // would race the drain).
+        const std::size_t starts = vacuum_start_lines(log_path);
+        for (int i = 50; i < 55; ++i) {
+            commit_put(d, "junk",
+                       bytes_of("junk-" + std::to_string(i)));
+        }
+        CHECK(wait_until(
+            [&] { return vacuum_start_lines(log_path) >= starts + 2; },
+            90000));
+        std::size_t lines = productive_vacuum_lines(log_path);
+        // After rounds ran over the chain, the pinned walk
+        // still resolves to the seed — never to the loser's
+        // planted value.
+        auto seen = pinned.value().get("hot");
+        CHECK(seen.has_value());
+        if (seen) CHECK(as_string(*seen) == "seed-v0.");
+        CHECK(pinned.value().commit().has_value());
+
+        // With the snapshot gone, the batches holding the
+        // loser's record become releasable; the rounds that
+        // release them leave every read correct.
+        for (int i = 55; i < 60; ++i) {
+            commit_put(d, "junk",
+                       bytes_of("junk-" + std::to_string(i)));
+        }
+        CHECK(wait_until(
+            [&] { return productive_vacuum_lines(log_path) > lines; },
+            90000));
+        auto latest = committed_get(d, "hot");
+        CHECK(latest && as_string(*latest) == "v300....");
+        CHECK(committed_not_found(d, "big"));
+        CHECK(d.shutdown().has_value());
+    }
+    {
+        // After a restart the loser is undone by recovery; the
+        // end state is the same.
+        auto db = Db::open(base);
+        CHECK(db.has_value());
+        if (!db) return;
+        auto latest = committed_get(db.value(), "hot");
+        CHECK(latest && as_string(*latest) == "v300....");
+        CHECK(db.value().shutdown().has_value());
+    }
+    cleanup(base);
 }
 
 }  // namespace
@@ -1537,6 +1774,8 @@ int main() {
     aggregate_ranking();
     commit_phase1_failure_stays_invisible();
     status_outcome_drop_rule();
+    aborted_drop_deferred_by_released_batch();
+    phase1_failure_record_in_released_batch();
     start_line_names_trigger();
     if (failures == 0) {
         std::printf("vacuum_test: all checks passed\n");

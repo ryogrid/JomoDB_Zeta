@@ -539,7 +539,64 @@ class CaptureSink final : public PageChangeSink {
         return {};
     }
 
+    // A batch copy's link switch (design-mvcc/01 section 3.4):
+    // the guard's page already carries its final image, and the
+    // whole image is the record — a PageRewrite post-image (03
+    // section 2.6), so no FPI precedes it (06 section 5.1: a
+    // PageRewrite needs none). In kClr mode the rewrite is a
+    // transaction-0 system record and the copy is a nested top
+    // action, so the caller owes the dummy CLR that closes it
+    // (split_happened_), exactly as for a split the undo itself
+    // triggered. Forward mode never performs a batch copy —
+    // its rewrite targets are the head, always in-leaf — but
+    // the sink stays total: a chained rewrite, with the entry
+    // marked as for a split.
+    std::expected<void, ErrorState> page_rewrite(PageGuard& guard) override {
+        LogRecord record;
+        record.type = LogRecordType::kPageRewrite;
+        record.page_id = guard.page_id();
+        const auto bytes = guard.bytes();
+        std::copy(bytes.begin(), bytes.end(), record.page_image.begin());
+        if (mode_ == Mode::kClr) {
+            record.tx_id = 0;
+            record.prev_lsn = 0;
+            split_happened_ = true;
+            auto appended = state_.db->append_log_record(record);
+            if (!appended) return fail_like<void>(appended);
+            state_.db->pool.note_page_record(guard.page_id(),
+                                             appended.value());
+            stamp_rewritten_page(guard, appended.value());
+            guard.mark_dirty();
+            note_page_kind(guard);
+            return {};
+        }
+        auto appended = append_record(state_, record);
+        if (!appended) return fail_like<void>(appended);
+        entry_.last_lsn = state_.last_lsn;
+        entry_.split = true;
+        state_.db->pool.note_page_record(guard.page_id(),
+                                         appended.value());
+        stamp_rewritten_page(guard, appended.value());
+        guard.mark_dirty();
+        note_page_kind(guard);
+        return {};
+    }
+
   private:
+    // Stamps a page published by page_rewrite with its record's
+    // LSN, through the codec that owns the page's format (the
+    // two formats keep the field at the same offset, but each
+    // page is stamped by its own layer).
+    void stamp_rewritten_page(PageGuard& guard, Lsn lsn) {
+        const auto bytes = guard.bytes();
+        if (!bytes.empty() &&
+            bytes[0] == static_cast<std::byte>(PageType::kOverflow)) {
+            OverflowPage(guard.bytes()).set_page_lsn(lsn);
+        } else {
+            TreePage(guard.bytes()).set_page_lsn(lsn);
+        }
+    }
+
     // FSM registration (design-mvcc/05 sections 2–3): every
     // page this sink publishes is registered in DbInner's free
     // space map, as one combined step with dirtying the page —

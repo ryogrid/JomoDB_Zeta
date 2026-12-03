@@ -161,11 +161,14 @@ Component responsibilities, briefly (details in the sibling documents):
   of in memory (`07-memory-limit-and-spill.md`).
 - **Version store** — owns the MVCC version chains: which versions of
   a key exist, which transaction created each, and which are visible
-  to a given snapshot. Physically the versions live in tree pages:
-  a small value sits in the leaf cell itself, while an oversized
-  key or value is held in an overflow chain the cell references
-  (`06-overflow-storage.md`); the version store is the logical
-  layer that interprets them (`01-mvcc-2pl.md`).
+  to a given snapshot. Physically a key's chain is its newest
+  segment of version cells in one leaf, plus — once the segment
+  outgrows its placement budget — spill batches in overflow
+  storage holding the older versions (`01-mvcc-2pl.md`
+  section 3.4); a small value sits in the leaf cell itself, while
+  an oversized key or value is held in an overflow chain the cell
+  references (`06-overflow-storage.md`); the version store is the
+  logical layer that interprets them (`01-mvcc-2pl.md`).
 - **Lock manager** — the striped per-key lock table of today, changed
   from no-wait to waiting: a conflicting request blocks on a
   condition variable until it is granted, times out, or its

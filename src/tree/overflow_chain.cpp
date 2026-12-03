@@ -324,6 +324,163 @@ std::expected<std::size_t, ErrorState> OverflowChains::first_difference(
     return static_cast<std::size_t>(shared);
 }
 
+namespace {
+
+// ------------------------------------------------------------------
+// Spill batch record codec (design-mvcc/01 section 3.4)
+// ------------------------------------------------------------------
+
+// The record fixed part: creator, deleter, value total length,
+// value chain head — four 8-byte fields, little-endian like
+// every multi-byte integer in the files.
+constexpr std::size_t kRecordFixedSize = 32;
+constexpr std::size_t kRecOffCreator = 0;
+constexpr std::size_t kRecOffDeleter = 8;
+constexpr std::size_t kRecOffValueLength = 16;
+constexpr std::size_t kRecOffValueChainHead = 24;
+
+void store_u64_at(std::vector<std::byte>& out, std::uint64_t v) {
+    for (int i = 0; i < 8; ++i) {
+        out.push_back(static_cast<std::byte>((v >> (8 * i)) & 0xFF));
+    }
+}
+
+std::uint64_t load_u64_at(std::span<const std::byte> in, std::size_t off) {
+    std::uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) {
+        v |= static_cast<std::uint64_t>(
+                 std::to_integer<unsigned>(in[off + i]))
+             << (8 * i);
+    }
+    return v;
+}
+
+// Appends one record's bytes to the batch's byte string. The
+// stored value bytes are the record's whole value when its
+// chain head is 0 and nothing otherwise (the representation
+// rule the cell format uses too); the caller guarantees the
+// ValueData is in that form, as every producer of records
+// (spill, batch copy) takes it from a cell or a parsed record.
+void append_record(std::vector<std::byte>& out,
+                   const VersionRecord& record) {
+    store_u64_at(out, record.creator);
+    store_u64_at(out, record.deleter);
+    store_u64_at(out, record.value.total_length);
+    store_u64_at(out, record.value.chain_head);
+    out.insert(out.end(), record.value.stored.begin(),
+               record.value.stored.end());
+}
+
+}  // namespace
+
+std::expected<PageId, ErrorState> OverflowChains::write_batch(
+    PageChangeSink& sink, const std::vector<VersionRecord>& records,
+    PageId previous_batch_head, PageId* head_out) {
+    if (records.empty()) return corrupt();
+    std::vector<std::byte> bytes;
+    for (const VersionRecord& record : records) {
+        append_record(bytes, record);
+    }
+    // The write_chain shape — batch allocation, in-order
+    // publication — with the version-chain kind and the
+    // previous-batch link on the first page.
+    const std::size_t page_count =
+        (bytes.size() + kOverflowPayloadSize - 1) / kOverflowPayloadSize;
+    auto allocated = db_.allocate_pages(page_count);
+    if (!allocated) return std::unexpected(allocated.error());
+    const std::vector<PageId>& ids = allocated.value();
+    const PageId head = ids.front();
+    if (head_out != nullptr) *head_out = head;
+    for (std::size_t i = 0; i < page_count; ++i) {
+        const PageId id = ids[i];
+        const std::size_t begin = i * kOverflowPayloadSize;
+        const std::size_t length =
+            std::min(kOverflowPayloadSize, bytes.size() - begin);
+        const PageId next = (i + 1 < page_count) ? ids[i + 1] : kNoPage;
+        auto guard = db_.pool.new_page(id, LatchMode::kWrite);
+        if (!guard) return std::unexpected(guard.error());
+        OverflowPage::init(guard.value().bytes(), kChainKindVersion, next,
+                           bytes.size(),
+                           std::span<const std::byte>(bytes.data() + begin,
+                                                      length),
+                           i == 0 ? previous_batch_head : 0);
+        auto published = sink.page_created(guard.value());
+        if (!published) return std::unexpected(published.error());
+        db_.note_page_kind(id, DbInner::PageKind::kOverflow,
+                           DbInner::PageState::kInUse);
+    }
+    return head;
+}
+
+std::expected<BatchContents, ErrorState> OverflowChains::read_batch(
+    PageId head) const {
+    if (head == kNoPage) return corrupt();
+    // The chain walk of read_chain, specialised to a batch:
+    // the total length is the batch's own (its first page
+    // declares it), and the previous-batch link is read from
+    // the first page alongside.
+    BatchContents out;
+    std::vector<std::byte> bytes;
+    PageId current = head;
+    std::uint64_t total = 0;
+    bool first = true;
+    while (current != kNoPage) {
+        auto guard = db_.pool.fetch(current, LatchMode::kRead);
+        if (!guard) return std::unexpected(guard.error());
+        if (!OverflowPage::is_overflow_image(guard.value().bytes())) {
+            return corrupt();
+        }
+        const OverflowPage page(guard.value().bytes());
+        if (page.kind() != kChainKindVersion) return corrupt();
+        if (first) {
+            total = page.total_length();
+            if (total == 0) return corrupt();
+            out.previous_batch_head = page.previous_batch_head();
+            bytes.reserve(static_cast<std::size_t>(total));
+            first = false;
+        } else if (page.total_length() != total) {
+            return corrupt();
+        }
+        const auto payload = page.payload();
+        bytes.insert(bytes.end(), payload.begin(), payload.end());
+        if (bytes.size() > total) return corrupt();
+        out.pages.push_back(current);
+        current = page.next_page();
+        // A batch's page count is bounded by its declared
+        // total, as in read_chain: a next pointer that loops
+        // or runs long is damage, not a longer batch.
+        if (out.pages.size() >
+            (total + kOverflowPayloadSize - 1) / kOverflowPayloadSize) {
+            return corrupt();
+        }
+    }
+    if (bytes.size() != total) return corrupt();
+    // Parse the record stream: fixed part, then the stored
+    // value bytes the fixed part implies. The stream must end
+    // exactly on a record boundary.
+    std::size_t pos = 0;
+    while (pos < bytes.size()) {
+        if (bytes.size() - pos < kRecordFixedSize) return corrupt();
+        VersionRecord record;
+        record.creator = load_u64_at(bytes, pos + kRecOffCreator);
+        record.deleter = load_u64_at(bytes, pos + kRecOffDeleter);
+        record.value.total_length =
+            load_u64_at(bytes, pos + kRecOffValueLength);
+        record.value.chain_head =
+            load_u64_at(bytes, pos + kRecOffValueChainHead);
+        const std::uint64_t stored =
+            record.value.chain_head == 0 ? record.value.total_length : 0;
+        pos += kRecordFixedSize;
+        if (bytes.size() - pos < stored) return corrupt();
+        record.value.stored.assign(
+            bytes.begin() + static_cast<std::ptrdiff_t>(pos),
+            bytes.begin() + static_cast<std::ptrdiff_t>(pos + stored));
+        pos += static_cast<std::size_t>(stored);
+        out.records.push_back(std::move(record));
+    }
+    return out;
+}
+
 std::expected<void, ErrorState> OverflowChains::free_chain(PageId head) {
     if (head == kNoPage) return {};
     // Enumerate first, mark afterwards: the walk reads the

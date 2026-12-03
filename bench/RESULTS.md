@@ -1,4 +1,4 @@
-# Throughput benchmark results (mvcc-and-super-enhance)
+# Throughput benchmark results (mvcc-and-super-enhance, post-spill)
 
 Benchmark: `jomodb-bench` (bench/throughput.cpp). Each
 configuration runs 3 times; the median committed ops/sec is
@@ -10,18 +10,25 @@ transaction here is one single-key read-modify-write (write
 workloads) or one single-key read (disjoint-read), committed
 through the full WAL path.
 
-**These results supersede the pre-enhancement results
-previously recorded here.** The concurrency model changed
-underneath the benchmark: SS2PL-NoWait became MVCC snapshot
-reads plus strict 2PL with *waiting* locks and deadlock
-detection, and the WAL became an ARIES segmented log with
-fuzzy checkpoints and full-page images. Absolute numbers are
-therefore not directly comparable to the old ones; where the
-old numbers are mentioned below it is for orientation only.
+**These results supersede the previous mvcc report recorded
+here.** One design change separates the two measurements:
+version chains now spill to overflow batches
+(design-mvcc/01 §3.4) — when a key's in-leaf version segment
+would grow past its placement budget (1,536 bytes), the oldest
+versions move into a per-key overflow batch, so a chain is no
+longer required to fit in a single leaf page. The one-leaf
+chain bound that made shared-write non-terminating in the
+previous report no longer exists. Leaf version cells also
+grew from 48 to 56 bytes in the same change, which shifts the
+other workloads' numbers somewhat. The concurrency model is
+unchanged from the previous report: MVCC snapshot reads plus
+strict 2PL with *waiting* locks and deadlock detection, over
+an ARIES segmented WAL with fuzzy checkpoints and full-page
+images.
 
-Two harness repairs were needed to run the old program against
-the new code at all; neither changes a workload, a count, or
-the warm-up:
+Two harness repairs were needed to run the old program
+against the post-enhancement code at all; neither changes a
+workload, a count, or the warm-up:
 
 - `cleanup()` now also unlinks the WAL segment files
   (`<db>.wal.NNNNNNNNNN`). It previously removed only the base
@@ -38,18 +45,23 @@ the warm-up:
   garbage-share trigger 20 %, buffer pool 1024 frames. The
   background-event counts in this report come from those logs.
   (A second variable, `JOMODB_BENCH_CONF_EXTRA`, appends extra
-  config lines; it was used only for the labelled diagnostic
-  variant at the end of this report.)
+  config lines; it was used only for the pre-spill diagnostic
+  variants summarised in the historical note at the end of
+  this report, never for the stock runs.)
 
 ## Environment
 
 - Machine: Muse's Linux VM (shared host)
-- CPU: AMD EPYC 9D25 126-Core Processor, `nproc` = 4 logical
-  cores
+- CPU: AMD EPYC 9D64 88-Core Processor (the model string the
+  host currently reports; the previous report's host reported
+  a 9D25 — the VM's host CPU string changed between the two
+  measurements, so cross-report deltas include a possible
+  host component in addition to the code changes above),
+  `nproc` = 4 logical cores
 - **Caveat: the VM has a shared ~1.5-CPU quota** — verified
   again for these runs: process CPU time / wall time for
-  disjoint-write (Debug) is 1.00 at 1 thread and 1.42 / 1.44 /
-  1.45 at 2 / 4 / 8 threads. The process saturates the quota
+  disjoint-write (Debug) is 1.00 at 1 thread and 1.44 / 1.45 /
+  1.44 at 2 / 4 / 8 threads. The process saturates the quota
   from 2 threads on; scaling expectations must be read
   against the quota, not against `nproc`.
 - Kernel: Linux 7.0.0-44-generic x86_64
@@ -64,13 +76,9 @@ Committed ops/sec, median of 3 runs:
 
 | Workload       | 1 thread | 2 threads | 4 threads | 8 threads |
 |----------------|---------:|----------:|----------:|----------:|
-| disjoint-write |    1,239 |     1,653 |     1,467 |     1,403 |
-| disjoint-read  |   49,773 |    83,699 |    56,260 |    44,201 |
-| shared-write   |     —    |     —     |     —     |     —     |
-
-shared-write produces no number under stock settings: the
-measured phase does not terminate at any thread count. See
-"BufferFull" below.
+| disjoint-write |      883 |     1,141 |       951 |       900 |
+| disjoint-read  |   34,454 |    53,054 |    36,458 |    29,003 |
+| shared-write   |      944 |     1,141 |     1,071 |     1,003 |
 
 ## Results (Release build, -O2)
 
@@ -78,74 +86,70 @@ Committed ops/sec, median of 3 runs:
 
 | Workload       | 1 thread | 2 threads | 4 threads | 8 threads |
 |----------------|---------:|----------:|----------:|----------:|
-| disjoint-write |    7,437 |     9,887 |     8,080 |     7,316 |
-| disjoint-read  |  501,528 |   620,557 |   560,005 |   252,524 |
-| shared-write   |     —    |     —     |     —     |     —     |
+| disjoint-write |    6,245 |     6,579 |     5,331 |     4,842 |
+| disjoint-read  |  453,942 |   410,052 |   370,258 |   172,533 |
+| shared-write   |    6,710 |     7,799 |     6,415 |     5,685 |
 
 The Release disjoint-read repetitions finish in tens of
 milliseconds and are correspondingly noisy (the 8-thread
-median is one slow repetition away from the 4-thread value);
-read them as an order of magnitude, as with the previous
-report.
+figure especially); read them as an order of magnitude, as
+with the previous report.
+
+**shared-write now completes at every thread count in both
+builds** — the acceptance criterion for the spill change.
+Every repetition committed the full 1500 transactions per
+thread (1,500 / 3,000 / 6,000 / 12,000 total commits at
+1 / 2 / 4 / 8 threads), with zero failed attempts of any
+kind; see the next two sections.
+
+Against the previous (pre-spill) report, the disjoint
+numbers are lower — Debug disjoint-write 883 vs 1,239
+ops/sec at 1 thread, Release disjoint-read 453,942 vs
+501,528 — consistent with the larger 56-byte version cells
+(more bytes moved per version, more split and full-page-image
+work) and possibly with the host CPU change noted above.
+The shape is unchanged: everything saturates at 2 threads
+under the CPU quota.
 
 ## Aborts
 
 The harness counts a failed transaction attempt as an abort
-and, for shared-write, retries it. Under the new lock manager
-the two failure kinds must be reported separately:
+and, for shared-write, retries it. Both failure kinds are
+zero in these runs:
 
 - **Lock aborts (deadlock victims and lock-wait timeouts):
-  zero, everywhere.** Both disjoint workloads record zero
+  zero, everywhere.** The disjoint workloads record zero
   aborts at every thread count in both builds (no lock
-  conflicts, as constructed). For shared-write, the text logs
-  of every run contain no `[deadlock]` event at all, and the
-  attribution probes below saw no `TxAborted` either: these
-  transactions each touch a single key, so they cannot form a
-  wait cycle, and a wait on one hot key is short. Where the
-  old code aborted and retried under contention (NoWait), the
-  new code waits.
-- **BufferFull failures: see the next section.** They are not
-  lock aborts and are not folded into any abort count here.
+  conflicts, as constructed). shared-write also records zero:
+  its transactions each touch a single key, so they cannot
+  form a wait cycle, a wait on one hot key is short, and the
+  text logs of every run contain no `[deadlock]` event.
+  Where the pre-enhancement code aborted and retried under
+  contention (NoWait), this code waits.
+- **BufferFull failures: zero, everywhere.** See the next
+  section.
 
-## BufferFull: why shared-write does not terminate
+## BufferFull: the chain bound is gone
 
-`Error::BufferFull` has two sources in the code: buffer-pool
+`Error::BufferFull` previously had two sources: buffer-pool
 exhaustion (no unpinned frame) and the one-leaf version-chain
-bound (design-mvcc/01 §3.3: all retained versions of one key
-must fit in a single 4 KiB leaf page). A probe replicating
-the shared-write workload exactly (same keys, seeds and
-counts, with per-call error tallies) attributes the failure
-unambiguously to the second source:
+bound (all retained versions of one key had to fit in a
+single 4 KiB leaf page). The spill change (design-mvcc/01
+§3.4) removes the second source by construction: a key's
+in-leaf segment is capped by a placement budget, the oldest
+versions move into an overflow batch as part of the operation
+that would exceed it, and the split machinery's partition
+search therefore always succeeds. `BufferFull` now designates
+pool exhaustion only.
 
-- 1 thread: the first 600 commits are clean; `put` →
-  BufferFull failures have begun by attempt 603; progress
-  slows as key after key reaches the bound, and stops
-  permanently at **861 of 1500 commits**. Every subsequent
-  attempt (59,139 of them, up to the probe's cap) fails with
-  `put` → BufferFull. Zero `TxAborted`.
-- 4 threads: **561 of 6000 commits**, then the same stall;
-  59,439 failures, all `put` → BufferFull, zero `TxAborted`.
-
-The arithmetic is inherent to the workload as constructed:
-1500 commits per thread over 16 keys is ~94 updates per key
-even at 1 thread, while a leaf holds only on the order of
-30–60 versions of a key with a 64-byte value (a version cell
-is ~120–130 bytes). The old code kept one version per key, so
-the workload never approached any such bound. Vacuum is the
-designed relief, but under stock settings it never fires
-inside these runs (next section): the interval is 600 s, and
-the garbage-share trigger divides ~0.1 MB of dead-version
-bytes by the whole database file — which leaf splits have
-grown to ~4 MB — for a share of ~2–3 %, far under 20 %.
-
-While stalled, the retries are not free: each failed `put`
-still splits leaves and logs page images, so the WAL grows
-at ~2.9 MB/s (Debug, 1 thread) and the 64 MiB checkpoint
-threshold fires every ~22 s (Debug) or ~1.8 s (Release).
-The process burns its full CPU quota producing log, not
-commits. The stock shared-write runs were stopped during
-the first repetition (≈90 s Debug, ≈97 s Release) once
-non-termination was established.
+In these runs it was **not observed at all**: every
+repetition of every workload in both builds finished with
+`aborts=0`, and shared-write — the workload that previously
+stalled permanently at 861 of 1500 commits (1 thread) — ran
+to its full commit count at every thread count. A hot key
+now accumulates its history as a short in-leaf segment plus a
+chain of spill batches instead of failing once the segment
+outgrows a page.
 
 ## Background events during the stock runs
 
@@ -157,105 +161,111 @@ open/close bookkeeping, not background work, and are not
 counted here.
 
 - **Vacuum rounds: none, in any instance of any workload in
-  either build.** The 600 s interval exceeds every instance
-  lifetime (≤ 25 s), the garbage-share arm peaked far below
-  its 20 % trigger (see above), and the workloads perform no
-  deletes for the delete-count arm.
+  either build — including shared-write.** This is the same
+  outcome as the previous report, and the mechanism is worth
+  stating because shared-write now generates version garbage
+  continuously for the whole run:
+  - The 600 s interval exceeds every instance lifetime
+    (≤ ~41 s, warm-up included).
+  - The garbage-share arm compares the free-space map's total
+    garbage bytes against 20 % of the database's page bytes.
+    A spill batch's garbage figure is only written when a
+    vacuum round evaluates the batch (design-mvcc/05 §3's
+    refresh), so before the first round ever runs, the total
+    counts essentially only in-leaf garbage. In shared-write
+    the in-leaf segments are capped at 1,536 bytes per key and
+    hold mostly live versions, while the page count grows
+    with every spill batch — the share stays far below 20 %
+    for the entire run, and the arm never becomes due. The
+    trigger's bootstrap depends on a first round that, at
+    these lifetimes, only the interval arm could supply.
+  - The workloads perform no deletes for the delete-count arm.
+  
+  So the versions shared-write retires are spilled but not
+  reclaimed inside these runs; reclamation would begin with
+  the first round at the 600 s interval (or a manual round).
+  Nothing about completion depends on it — that is precisely
+  the property the spill change adds.
 - **Background checkpoints (fuzzy, `wal_threshold` trigger;
   the 300 s interval arm was never reached):**
   - disjoint-write, Debug: 1 per repetition at 4 threads
-    (≈ +7.1 to +7.8 s into the instance), 3 per repetition
-    at 8 threads (≈ +7.4 s, +15.7 s, +23.5 s); none at 1–2
-    threads (a repetition's WAL stays under 64 MiB).
-  - disjoint-write, Release: the same counts (1 at 4
-    threads, 3 at 8) inside the much shorter instances.
+    (≈ +11.3 to +11.7 s into the instance), 2 per repetition
+    at 8 threads (≈ +11.4 to +12.2 s and ≈ +23.7 to +25.1 s);
+    none at 1–2 threads (a repetition's WAL stays under
+    64 MiB).
+  - disjoint-write, Release: the same counts (1 at 4 threads
+    ≈ +2.0 to +2.1 s; 2 at 8 threads ≈ +2.0 to +2.2 s and
+    ≈ +4.5 to +4.7 s) inside the much shorter instances.
   - disjoint-read: none (read-only transactions write no
     WAL; the population transaction is far below the
     threshold).
-  - shared-write (the stopped first repetitions): 4 in
-    89.4 s (Debug) and 54 in 97.0 s (Release), all
-    `wal_threshold`, all fuelled by the failure spin
-    described above; each truncated the log as designed.
+  - shared-write: none at 1–4 threads (an instance's WAL
+    stays under 64 MiB); 1 per repetition at 8 threads in
+    both builds (Debug ≈ +12.0 to +12.3 s, Release ≈ +2.1 to
+    +2.2 s).
+  - The fuzzy checkpoints report 1,021–1,024 dirty pages of
+    the 1,024-frame pool in both write workloads — the write
+    working set still saturates the pool, as before.
 - **Deadlock events: none, in any log.**
 
-The checkpoint counts also quantify the write path's WAL
-appetite: a disjoint-write repetition at 8 threads appends
-at least 3 × 64 MiB ≈ 192 MiB of WAL for 32,000 committed
-transactions — roughly 6 KB of log per committed
-transaction, dominated by leaf-split records and full-page
-images as version chains grow and leaves split (the
-checkpoints at 4–8 threads report ~1,014–1,024 dirty pages
-of the 1,024-frame pool). This, plus MVCC version
-maintenance, is why the write rates above are far below the
-pre-enhancement code's (Debug disjoint-write 1,239 vs
-16,584 ops/sec at 1 thread): the comparison is between two
-different durability/concurrency designs, not two tunings of
-one design. Read rates are much closer to the old code
-(Release disjoint-read 501,528 vs 709k at 1 thread).
+The checkpoint counts and the log stream lengths quantify
+the write path's WAL appetite, re-derived from these runs'
+logs: a disjoint-write instance at 8 threads appends
+≈ 204 MB of WAL in total (the shutdown checkpoint's stream
+position) for its 32,000 measured commits plus warm-up —
+roughly 6 KB of log per committed transaction, as in the
+previous report, dominated by leaf-split records and
+full-page images. shared-write at 8 threads appends
+≈ 70 MB for 12,000 measured commits plus warm-up — roughly
+5.8 KB per commit, now including the spill batches' page
+images. This WAL volume, plus MVCC version maintenance, is
+why the write rates remain far below the pre-enhancement
+code's; the comparison is between two different
+durability/concurrency designs, not two tunings of one
+design. Read rates are much closer to the old code (Release
+disjoint-read 453,942 vs 709k ops/sec at 1 thread,
+pre-enhancement).
 
 ## Scaling note
 
-Disjoint-write scales from 1 to 2 threads (×1.33 Debug,
-×1.33 Release) and then plateaus — the same shape as before,
-and the CPU/wall ratios above attribute it to the same
-cause: the ~1.5-CPU quota is saturated from 2 threads on, so
-more threads cannot add CPU. Per-operation CPU cost
-(Debug disjoint-write) grows from ~770 µs at 1 thread to
-~1,020 µs at 8 threads; the growth coincides with the
-thread counts at which in-run checkpoints start flushing
-~1,000 dirty pages inside the measured window. Disjoint-read
-scales to 2 threads and declines after, within repetition
-noise. Nothing in these runs contradicts the quota
-attribution; equally, nothing here can demonstrate scaling
-beyond ~1.5 cores on this VM.
+Disjoint-write scales from 1 to 2 threads (×1.29 Debug,
+×1.05 Release) and then plateaus or declines — the same
+shape as before, and the CPU/wall ratios above attribute it
+to the same cause: the ~1.5-CPU quota is saturated from
+2 threads on, so more threads cannot add CPU. Per-operation
+CPU cost (Debug disjoint-write) grows from ~1,130 µs at
+1 thread to ~1,590 µs at 8 threads; the growth coincides with
+the thread counts at which in-run checkpoints start flushing
+~1,000 dirty pages inside the measured window. shared-write
+peaks at 2 threads in both builds and declines gently after
+(1,141 → 1,003 Debug; 7,799 → 5,685 Release, 2 → 8 threads):
+past the quota, additional threads only queue on the 16 hot
+keys' locks. Disjoint-read scales to 2 threads and declines
+after, within repetition noise. Nothing in these runs
+contradicts the quota attribution; equally, nothing here can
+demonstrate scaling beyond ~1.5 cores on this VM.
 
-## Diagnostic variants (not stock results)
+## Historical note (pre-spill diagnostics)
 
-Two follow-up runs isolate the BufferFull cause. They are
-diagnostics, not benchmark results:
-
-1. **Vacuum interval 1 s** (Debug bench, everything else
-   stock; config line `vacuum.interval_seconds = 1` added
-   through the harness's diagnostic variable): shared-write
-   at 1 thread **completes** — median 1,277 ops/sec, with
-   137–165 BufferFull failures per 1500 commits, each
-   transient and retried successfully after a later round.
-   The log shows vacuum rounds firing back-to-back on the
-   garbage-share arm (~200 rounds/s, nearly all collecting)
-   once the first interval round starts them. At 2 threads
-   the first repetition had still not finished after 371 s
-   when the run was stopped (rounds mostly idle under
-   two-thread snapshot pinning; 22 `wal_threshold`
-   checkpoints in that window), so the cadence fix is
-   complete at 1 thread and only partial under contention
-   within any practical measurement window. Disjoint-write
-   with the same setting scored 1,270 / 1,666 / 1,417 /
-   1,333 — statistically the stock numbers; no interval
-   round reported work.
-2. **Buffer pool 16,384 frames** (probe runs; the pool size
-   cannot be varied through the benchmark's config file —
-   on the public open path `Options::frame_count` overrides
-   the `frame_count` config key — so the probe passes it
-   through `Options`): the stall point is identical to the
-   commit — 861 commits at 1 thread, 561 at 4 threads, same
-   BufferFull tallies. Pool exhaustion is excluded.
-
-Conclusion: the shared-write failure is the one-leaf
-version-chain bound interacting with vacuum's stock
-cadence, exactly the relief path design-mvcc/01 §3.3 names.
-The workload as parameterised (1500 commits/thread over 16
-keys) needs either a vacuum cadence far shorter than the
-stock 600 s / 20 % defaults or a larger version budget per
-leaf; under stock settings it has no finite running time,
-and no ops/sec figure is reported for it.
+The previous version of this report documented
+shared-write's non-termination under stock settings and two
+diagnostic variants that isolated the cause: a 1 s vacuum
+interval (shared-write completed at 1 thread, median
+1,277 ops/sec, and only partially under contention) and a
+16,384-frame buffer pool (the stall point was identical,
+excluding pool exhaustion). Those variants diagnosed the
+one-leaf version-chain bound that design-mvcc/01 §3.4 has
+since removed; they are diagnostics of a fixed defect and no
+longer describe the code. Their raw outputs are kept with
+the working copy (bench-runs/) alongside this report's.
 
 ## Evidence
 
-Per-run outputs and database text logs for the diagnostic
-variants (vacuum-cadence and 16,384-frame probe runs) are kept
-with the project's working copy (bench-runs/), together with
-the probe source (jomodb-probes/). The headline stock numbers
-were reproduced within noise by an independent re-run during
-review (all medians within ~4 %, most within 1 %); the probe
-stall counts (861 commits at both pool sizes) reproduced
-exactly.
+Per-run outputs and database text logs for these stock runs
+are kept with the project's working copy: bench-runs/
+(`bench-stock-debug-out.txt`, `bench-stock-release-out.txt`
+and the `logs-stock-debug/` / `logs-stock-release/` text
+logs, with the instance-splitting parser `parse_logs.py`).
+The pre-spill diagnostic material (vacuum-cadence and
+16,384-frame probe runs, probe source in jomodb-probes/) is
+kept in the same place.

@@ -1,15 +1,19 @@
 #pragma once
 
 // Version store (design-mvcc/01 section 3.1): the logical layer
-// over the tree's in-page version chains. Given a key and a
-// snapshot, it locates the key's cell chain in its leaf (through
-// the tree's chain visits, under the leaf's read latch) and
-// evaluates visibility per 01 section 5.1, resolving
-// creator/deleter transaction IDs through DbInner's status
-// table. Reads take no key locks and never block on a writer
-// (01 sections 2 and 6); the write side lives in the tree's
-// writer primitives plus the transaction layer, which holds the
-// key locks.
+// over the tree's version chains. Given a key and a snapshot, it
+// locates the key's chain in its leaf (through the tree's chain
+// visits, under the leaf's read latch) and evaluates visibility
+// per 01 section 5.1, resolving creator/deleter transaction IDs
+// through DbInner's status table. The walk runs over the key's
+// LOGICAL chain (01 section 5.1): the in-leaf segment first,
+// under the latch, and — only when the segment leaves the walk
+// undecided — the spill batches behind it, streamed after the
+// latch is released under the caller's operation ticket (the
+// streaming safety of 01 section 5.2). Reads take no key locks
+// and never block on a writer (01 sections 2 and 6); the write
+// side lives in the tree's writer primitives plus the
+// transaction layer, which holds the key locks.
 
 #include <cstdint>
 #include <expected>
@@ -48,15 +52,42 @@ class VersionStore {
         std::string_view end);
 
   private:
-    // The visibility walk of 01 section 5.1 over one key's chain
-    // (newest first): the visible version's value REPRESENTATION
-    // (design-mvcc/06 section 3.1 — stored bytes plus chain
-    // head; the caller materialises the chain, which must happen
-    // outside the leaf latch's evaluation point), or nullopt
-    // for "absent for this reader" (a deleter-reject or the end
-    // of the chain).
-    std::optional<ValueData> visible_value(
-        const std::vector<Tree::VersionInfo>& chain, TxId self,
+    // The three endings of the visibility walk over one segment
+    // of a logical chain (01 section 5.1): a version was found
+    // visible (kVisible); a deleter-reject ended the walk —
+    // absent, and no older version can be visible either
+    // (kAbsent); or the segment ran out with every version
+    // skipped — the walk continues into the next older segment
+    // when there is one (kUndecided). The distinction between
+    // the last two is what lets a walk cross the spill
+    // boundary: only kUndecided ever reaches into a batch.
+    enum class WalkOutcome { kVisible, kAbsent, kUndecided };
+    struct WalkResult {
+        WalkOutcome outcome = WalkOutcome::kUndecided;
+        // The visible version's value REPRESENTATION
+        // (design-mvcc/06 section 3.1 — stored bytes plus chain
+        // head; the caller materialises the chain, which must
+        // happen outside the leaf latch's evaluation point).
+        // Meaningful only when outcome is kVisible.
+        ValueData value;
+    };
+    // The walk over one segment's versions, newest first —
+    // in-leaf VersionInfos or one batch's VersionRecords, which
+    // present the same three fields to the tests. Pure: it
+    // touches only the status table.
+    template <typename Version>
+    WalkResult walk_segment(const std::vector<Version>& segment,
+                            TxId self, std::uint64_t snapshot) const;
+    // Continues an undecided walk from the batch named by
+    // `batch_head` (0 = the chain is exhausted: kAbsent),
+    // streaming batches newest first and following
+    // previous-batch links, applying the identical tests.
+    // Batch pages are fetched read-only, one batch at a time;
+    // the caller holds its operation ticket for the whole
+    // stream, which is what keeps the pages from being reused
+    // mid-walk (01 section 5.2).
+    std::expected<WalkResult, ErrorState> walk_batches(
+        Tree& tree, PageId batch_head, TxId self,
         std::uint64_t snapshot) const;
 
     DbInner& inner_;

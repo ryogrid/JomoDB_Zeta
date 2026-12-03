@@ -28,6 +28,19 @@
 //   - page_created: a newly allocated page, fully built under the
 //     guard. It is logged as an as-published PageImage record
 //     (03 section 3.1, trigger 2), never as a diff.
+//
+//   - page_rewrite: a page whose whole current image is the
+//     change — logged as a system PageRewrite post-image record
+//     (03 section 2.6). The tree asks for this form for exactly
+//     one thing: switching a version batch's inbound link during
+//     a batch copy (design-mvcc/01 section 3.4) — the leaf's
+//     version chain head, or a newer batch's previous-batch
+//     field — where the copy's compensation lives in the new
+//     batch's pages, not in the link page's bytes. A batch copy
+//     is a nested top action, so sinks that log for a
+//     transaction record the fact alongside (the caller then
+//     owes the dummy CLR that closes it). No FPI precedes a
+//     PageRewrite: it is a post-image (06 section 5.1).
 
 #include <expected>
 
@@ -51,6 +64,18 @@ class PageChangeSink {
         PageGuard& guard, const PageImage& before) = 0;
     // A newly allocated page, fully built under the guard.
     virtual std::expected<void, ErrorState> page_created(PageGuard& guard) = 0;
+    // The guard's page, already carrying its final image, is
+    // published whole as a system PageRewrite (see the header
+    // comment). The default refuses: only sinks that serve
+    // paths which can perform a batch copy (the transaction
+    // layer's undo sink, recovery's undo sink) override it —
+    // a forward-path sink never sees the call, because batch
+    // copies happen only inside undo and vacuum, and vacuum
+    // does not drive the tree's compensation paths.
+    virtual std::expected<void, ErrorState> page_rewrite(PageGuard& guard) {
+        (void)guard;
+        return std::unexpected(ErrorState{Error::Corrupt});
+    }
 };
 
 }  // namespace jomodb

@@ -80,7 +80,7 @@ std::size_t internal_stored_size(std::uint64_t total_length) {
 constexpr std::uint8_t kFlagInitialized = 1;
 
 // Leaf cell fixed-part field offsets (design-mvcc/06 section
-// 3.1): six 8-byte fields, then the stored key bytes, then the
+// 3.1): seven 8-byte fields, then the stored key bytes, then the
 // stored value bytes.
 constexpr std::size_t kLeafOffKeyLength = 0;
 constexpr std::size_t kLeafOffKeyChainHead = 8;
@@ -88,6 +88,7 @@ constexpr std::size_t kLeafOffValueLength = 16;
 constexpr std::size_t kLeafOffValueChainHead = 24;
 constexpr std::size_t kLeafOffCreator = 32;
 constexpr std::size_t kLeafOffDeleter = 40;
+constexpr std::size_t kLeafOffVersionChainHead = 48;
 
 // The stored byte counts of a leaf cell, derived from its fixed
 // part (design-mvcc/06 section 1.2: the representation is a pure
@@ -269,6 +270,7 @@ TreePage::LeafCell TreePage::leaf_cell(std::size_t slot) const {
     cell.value_chain_head = load_u64(content, kLeafOffValueChainHead);
     cell.creator = load_u64(content, kLeafOffCreator);
     cell.deleter = load_u64(content, kLeafOffDeleter);
+    cell.version_chain_head = load_u64(content, kLeafOffVersionChainHead);
     const std::size_t stored_key =
         leaf_stored_key_size(cell.key_length, cell.key_chain_head);
     const std::size_t stored_value =
@@ -337,6 +339,7 @@ bool TreePage::insert_leaf_cell(std::size_t pos,
     store_u64(content, kLeafOffValueChainHead, cell.value_chain_head);
     store_u64(content, kLeafOffCreator, cell.creator);
     store_u64(content, kLeafOffDeleter, cell.deleter);
+    store_u64(content, kLeafOffVersionChainHead, cell.version_chain_head);
     std::copy(cell.key.begin(), cell.key.end(),
               content.begin() +
                   static_cast<std::ptrdiff_t>(kLeafCellOverhead));
@@ -349,6 +352,11 @@ bool TreePage::insert_leaf_cell(std::size_t pos,
 void TreePage::set_leaf_deleter(std::size_t slot, TxId deleter) {
     assert(slot < cell_count());
     store_u64(image_, slot_offset(slot) + kLeafOffDeleter, deleter);
+}
+
+void TreePage::set_leaf_version_chain_head(std::size_t slot, PageId head) {
+    assert(slot < cell_count());
+    store_u64(image_, slot_offset(slot) + kLeafOffVersionChainHead, head);
 }
 
 bool TreePage::insert_internal_cell(std::size_t pos,
@@ -402,6 +410,7 @@ constexpr std::size_t kOvOffPayloadLength = 4;
 constexpr std::size_t kOvOffPageLsn = 8;
 constexpr std::size_t kOvOffNextPage = 16;
 constexpr std::size_t kOvOffTotalLength = 24;
+constexpr std::size_t kOvOffPreviousBatch = 32;
 constexpr std::size_t kOvOffChecksum = 60;
 constexpr std::size_t kOvOffPayload = 64;
 
@@ -423,8 +432,10 @@ std::uint32_t overflow_checksum(
 void OverflowPage::init(std::span<std::byte, kPageSize> image,
                         std::uint16_t kind, PageId next_page,
                         std::uint64_t total_length,
-                        std::span<const std::byte> payload) {
-    assert(kind == kChainKindValue || kind == kChainKindKey);
+                        std::span<const std::byte> payload,
+                        PageId previous_batch_head) {
+    assert(kind == kChainKindValue || kind == kChainKindKey ||
+           kind == kChainKindVersion);
     assert(payload.size() <= kOverflowPayloadSize);
     std::fill(image.begin(), image.end(), std::byte{0});
     image[kOffType] = static_cast<std::byte>(kOverflowPageType);
@@ -434,6 +445,7 @@ void OverflowPage::init(std::span<std::byte, kPageSize> image,
               static_cast<std::uint16_t>(payload.size()));
     store_u64(image, kOvOffNextPage, next_page);
     store_u64(image, kOvOffTotalLength, total_length);
+    store_u64(image, kOvOffPreviousBatch, previous_batch_head);
     if (!payload.empty()) {
         std::copy(payload.begin(), payload.end(),
                   image.begin() + static_cast<std::ptrdiff_t>(kOvOffPayload));
@@ -469,6 +481,14 @@ PageId OverflowPage::next_page() const {
 
 std::uint64_t OverflowPage::total_length() const {
     return load_u64(image_, kOvOffTotalLength);
+}
+
+PageId OverflowPage::previous_batch_head() const {
+    return load_u64(image_, kOvOffPreviousBatch);
+}
+
+void OverflowPage::set_previous_batch_head(PageId head) {
+    store_u64(image_, kOvOffPreviousBatch, head);
 }
 
 std::span<const std::byte> OverflowPage::payload() const {

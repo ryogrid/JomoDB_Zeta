@@ -242,9 +242,19 @@ void leaf_round_trip() {
     CHECK(page.leaf_cell(0).deleter == 13);
     page.set_leaf_deleter(0, 0);
     CHECK(page.leaf_cell(0).deleter == 0);
+    // The version chain head (design-mvcc/01 section 3.4's
+    // spill-batch link) round-trips through the cell codec and
+    // can be moved in place, without disturbing the cell's
+    // other fields.
+    CHECK(page.leaf_cell(0).version_chain_head == 0);
+    page.set_leaf_version_chain_head(0, 42);
+    CHECK(page.leaf_cell(0).version_chain_head == 42);
+    CHECK(page.leaf_cell(0).creator == 7);
+    page.set_leaf_version_chain_head(0, 0);
+    CHECK(page.leaf_cell(0).version_chain_head == 0);
     // Free space: 4096 - header(64) - high key(1) - 3 slots(6)
-    // - contents ((48+1+3) + (48+1+3) + (48+1+5) = 158).
-    CHECK(page.free_space() == 4096 - 64 - 1 - 6 - 158);
+    // - contents ((56+1+3) + (56+1+3) + (56+1+5) = 182).
+    CHECK(page.free_space() == 4096 - 64 - 1 - 6 - 182);
 
     // An empty value is legal and distinct from absence.
     const auto kd = bytes_of("d");
@@ -262,9 +272,9 @@ void leaf_round_trip() {
 
 void leaf_capacity_boundary() {
     // Worst legal case: a 1,024-byte high key, a 1,024-byte key
-    // and a 1,934-byte value fill the page exactly (the 48-byte
+    // and a 1,926-byte value fill the page exactly (the 56-byte
     // versioned fixed part of design-mvcc/01 section 3.1 leaves
-    // 4096 - 64 - 1024 - 2 - 48 - 1024 = 1934 for the value);
+    // 4096 - 64 - 1024 - 2 - 56 - 1024 = 1926 for the value);
     // one byte more does not fit.
     PageImage image;
     const std::vector<std::byte> hk(1024, std::byte{'h'});
@@ -272,18 +282,18 @@ void leaf_capacity_boundary() {
                    KeyDescriptor{hk, hk.size(), 0});
     TreePage page(image);
     const std::vector<std::byte> key(1024, std::byte{'k'});
-    const std::vector<std::byte> value(1934, std::byte{'v'});
+    const std::vector<std::byte> value(1926, std::byte{'v'});
     CHECK(page.insert_leaf_cell(0, whole_cell(key, value)));
     CHECK(page.free_space() == 0);
     const std::vector<std::byte> key2(1024, std::byte{'x'});
     CHECK(!page.insert_leaf_cell(1, whole_cell(key2, value)));
 
-    // The same insert with a 1,935-byte value fails on an empty page.
+    // The same insert with a 1,927-byte value fails on an empty page.
     PageImage image2;
     TreePage::init(image2, PageType::kLeaf, 0,
                    KeyDescriptor{hk, hk.size(), 0});
     TreePage page2(image2);
-    const std::vector<std::byte> value2(1935, std::byte{'v'});
+    const std::vector<std::byte> value2(1927, std::byte{'v'});
     CHECK(!page2.insert_leaf_cell(0, whole_cell(key, value2)));
 }
 
@@ -297,22 +307,22 @@ void erase_and_compact() {
         const std::vector<std::byte> v(900, static_cast<std::byte>('0' + i));
         CHECK(page.insert_leaf_cell(i, whole_cell(k, v)));
     }
-    // Erase b and c: their content bytes become holes (949 bytes
+    // Erase b and c: their content bytes become holes (957 bytes
     // each) inside the content region; the free gap does not grow.
     page.erase_cell(1);  // b
     page.erase_cell(1);  // c (shifted into slot 1)
     CHECK(page.cell_count() == 2);
     CHECK(string_of(page.leaf_cell(0).key) == "a");
     CHECK(string_of(page.leaf_cell(1).key) == "d");
-    CHECK(page.live_content_bytes() == 2 * (48 + 1 + 900));
+    CHECK(page.live_content_bytes() == 2 * (56 + 1 + 900));
     const std::uint16_t gap_before = page.free_space();
-    CHECK(gap_before == 4096 - 64 - 2 * 2 - 4 * (48 + 1 + 900));
+    CHECK(gap_before == 4096 - 64 - 2 * 2 - 4 * (56 + 1 + 900));
 
     // A 500-byte value does not fit in the gap (holes do not count)
     // but fits after compaction reclaims the holes.
     const auto ke = bytes_of("e");
     const std::vector<std::byte> big(500, std::byte{'z'});
-    CHECK(big.size() + 48 + 1 + kSlotSize > gap_before);
+    CHECK(big.size() + 56 + 1 + kSlotSize > gap_before);
     CHECK(page.insert_leaf_cell(2, whole_cell(ke, big)));
     CHECK(page.cell_count() == 3);
     CHECK(string_of(page.leaf_cell(0).key) == "a");

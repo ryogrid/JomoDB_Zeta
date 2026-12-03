@@ -561,6 +561,38 @@ class RecoveryUndoSink final : public PageChangeSink {
         return {};
     }
 
+    // A batch copy's link switch (design-mvcc/01 section 3.4):
+    // a transaction-0 PageRewrite of the page that holds the
+    // link (03 section 2.6) — a post-image, so no FPI precedes
+    // it — and `split_happened`, so the caller appends the
+    // dummy CLR that closes the nested top action, exactly as
+    // for a split the undo itself triggered.
+    std::expected<void, ErrorState> page_rewrite(PageGuard& guard) override {
+        split_happened = true;
+        LogRecord record;
+        record.type = LogRecordType::kPageRewrite;  // tx 0
+        record.page_id = guard.page_id();
+        const auto bytes = guard.bytes();
+        std::copy(bytes.begin(), bytes.end(), record.page_image.begin());
+        auto appended = inner_.append_log_record(record);
+        if (!appended) return fail_like<void>(appended);
+        inner_.pool.note_page_record(guard.page_id(), appended.value());
+        if (OverflowPage::is_overflow_image(bytes)) {
+            OverflowPage(guard.bytes()).set_page_lsn(appended.value());
+        } else {
+            TreePage(guard.bytes()).set_page_lsn(appended.value());
+        }
+        guard.mark_dirty();
+        if (!OverflowPage::is_overflow_image(bytes)) {
+            inner_.note_tree_page(guard.page_id(), record.page_image);
+        } else {
+            inner_.note_page_kind(guard.page_id(),
+                                  DbInner::PageKind::kOverflow,
+                                  DbInner::PageState::kInUse);
+        }
+        return {};
+    }
+
   private:
     std::expected<void, ErrorState> write_change(PageGuard& guard,
                                                  const PageImage& before,
@@ -853,9 +885,10 @@ find_last_end_checkpoint(const LogReader& reader) {
 
 // Collects every chain head the recovered tree still
 // references, walking from the root over child pointers and
-// right links: leaf cells contribute their key and value chain
-// heads, internal cells their separator chain heads, and every
-// page its high-key chain head. Returns false when any page
+// right links: leaf cells contribute their key, value and
+// version chain heads, internal cells their separator chain
+// heads, and every page its high-key chain head. Returns false
+// when any page
 // cannot be read — the caller then frees nothing (a leaked
 // chain is reclaimed by Phase 3's FSM rebuild; a wrongly freed
 // one would be corruption).
@@ -888,6 +921,9 @@ bool collect_referenced_chain_heads(DbInner& inner,
                 }
                 if (cell.value_chain_head != 0) {
                     heads.insert(cell.value_chain_head);
+                }
+                if (cell.version_chain_head != 0) {
+                    heads.insert(cell.version_chain_head);
                 }
             }
         } else if (page.type() == PageType::kInternal) {
@@ -1035,7 +1071,19 @@ std::expected<RecoveryResult, ErrorState> run_recovery(
                 if (record.type == LogRecordType::kPageImage &&
                     losers.contains(record.tx_id) &&
                     OverflowPage::is_overflow_image(record.page_image)) {
-                    loser_chain_pages[record.page_id] = record.page_image;
+                    // Version batch pages are EXCLUDED from the
+                    // candidate set (06 section 5.3, case 1): a
+                    // loser's batch may hold committed versions,
+                    // so its pages are never freed wholesale —
+                    // the loser's own records inside are removed
+                    // by the key-level undo (a batch copy), and a
+                    // batch emptied that way is unlinked and
+                    // quarantined by that same process.
+                    PageImage copy = record.page_image;
+                    if (OverflowPage(copy).kind() != kChainKindVersion) {
+                        loser_chain_pages[record.page_id] =
+                            record.page_image;
+                    }
                 }
             }
         }
@@ -1319,8 +1367,10 @@ std::expected<RecoveryResult, ErrorState> run_recovery(
         // regardless.
         {
             Tree tree(inner);
+            OverflowChains chains(inner);
             std::vector<std::pair<std::string, TxId>> removals;
             std::vector<std::pair<std::string, TxId>> clears;
+            std::optional<ErrorState> batch_error;
             auto scanned = tree.scan_chains(
                 "", "",
                 [&](std::string_view key,
@@ -1335,9 +1385,41 @@ std::expected<RecoveryResult, ErrorState> run_recovery(
                                                 cell.deleter);
                         }
                     }
+                    // The sweep searches the LOGICAL chain (04
+                    // section 6.3): a loser's version or mark can
+                    // equally sit in a spill batch behind the
+                    // segment — the batch copy in erase_version /
+                    // clear_deleter below compensates it there.
+                    if (!chain.empty() &&
+                        chain.back().version_chain_head != 0) {
+                        PageId head = chain.back().version_chain_head;
+                        while (head != 0) {
+                            auto batch = chains.read_batch(head);
+                            if (!batch) {
+                                batch_error = batch.error();
+                                return false;
+                            }
+                            for (const auto& record :
+                                 batch.value().records) {
+                                if (losers.contains(record.creator)) {
+                                    removals.emplace_back(
+                                        std::string(key), record.creator);
+                                } else if (record.deleter != 0 &&
+                                           losers.contains(
+                                               record.deleter)) {
+                                    clears.emplace_back(
+                                        std::string(key), record.deleter);
+                                }
+                            }
+                            head = batch.value().previous_batch_head;
+                        }
+                    }
                     return true;
                 });
             if (!scanned) return fail_like<RecoveryResult>(scanned);
+            if (batch_error) {
+                return std::unexpected(batch_error.value());
+            }
             for (const auto& [key, owner] : removals) {
                 RecoveryUndoSink sink(inner, owner, last_of[owner],
                                       /*undo_target=*/0);

@@ -9,11 +9,17 @@
 //
 // Leaf cells are MVCC versions (design-mvcc/01 section 3): all
 // versions of a key are consecutive cells in one leaf, newest
-// first, each carrying its creator/deleter transaction IDs. This
-// layer owns the chain mechanics — locating a key's chain,
-// inserting a version at its head, rewriting a version's value
-// in place, marking and unmarking the head's deleter field,
-// removing a version — and reports every page change through a
+// first, each carrying its creator/deleter transaction IDs. The
+// in-leaf cells are only the newest SEGMENT of the key's logical
+// chain: when a group-growing operation would push the segment
+// past the placement budget of 01 section 3.4, the segment's
+// oldest versions spill into an overflow batch (a version
+// chain), linked from the segment's oldest cell. This layer owns
+// the chain mechanics — locating a key's chain, inserting a
+// version at its head, rewriting a version's value in place,
+// marking and unmarking the head's deleter field, removing a
+// version (in the leaf, or in a batch, by the batch copy of 01
+// section 3.4) — and reports every page change through a
 // PageChangeSink for physiological WAL logging. Visibility (which
 // version a snapshot sees) is the version store's business
 // (tx/version_store.hpp); the writer's-view rules of 01 section
@@ -88,6 +94,13 @@ class Tree {
         PageId value_chain_head = 0;
         TxId creator = 0;
         TxId deleter = 0;
+        // The spill-batch link of 01 section 3.4, copied from
+        // the cell: meaningful only on the LAST VersionInfo of
+        // an in-leaf segment (the group's oldest cell), where
+        // it names the newest spill batch; 0 elsewhere and
+        // when the group has never spilled. The version store
+        // continues an undecided visibility walk from it.
+        PageId version_chain_head = 0;
 
         // The version's value representation in owned form.
         ValueData value_data() const {
@@ -171,42 +184,60 @@ class Tree {
     // (all version cells of a key share one key descriptor, 06
     // section 3.2). Splits if the leaf cannot hold the cell; a
     // split point is never chosen inside a chain (01 section
-    // 3.1).
+    // 3.1). If the insert would grow the group past the spill
+    // budget, the spill of 01 section 3.4 runs first, inside
+    // the same latch hold: the group's oldest versions move
+    // into one new batch (published through `sink` before the
+    // leaf change, per the chain-staging rule), and the insert
+    // then proceeds against the reduced segment.
     std::expected<void, ErrorState> insert_version(
         std::string_view key, const ValueData& value, PageId key_chain_head,
         TxId creator, PageChangeSink& sink);
-    // Rewrites the value representation of the chain cell whose
-    // creator is `creator`, in place (the cell keeps its slot;
-    // the chain does not grow). This is both the forward
-    // in-place overwrite of 01 section 5.3 (creator = the writer
-    // itself) and the undo of such an overwrite (the caller
-    // passes the representation to restore — including the
-    // conversion undo of 06 section 3.4, which restores an
-    // inline representation over a chained one). Splits if the
-    // rewritten cell outgrows the leaf. Error::Corrupt if no
-    // cell of the chain names `creator` — an internal
-    // invariant, unreachable when the caller holds the key lock
-    // (or, in recovery, walks the chain in undo order).
+    // Rewrites the value representation of the version whose
+    // creator is `creator`, in place when the version sits in
+    // the leaf (the cell keeps its slot; the chain does not
+    // grow). This is both the forward in-place overwrite of 01
+    // section 5.3 (creator = the writer itself) and the undo
+    // of such an overwrite (the caller passes the
+    // representation to restore — including the conversion
+    // undo of 06 section 3.4, which restores an inline
+    // representation over a chained one). Splits if the
+    // rewritten cell outgrows the leaf; spills first (01
+    // section 3.4) if the rewrite would grow the group past
+    // the budget. A version that sits in a spill batch — an
+    // undo target a later insert spilled — is rewritten by the
+    // batch copy of 01 section 3.4 instead. Error::Corrupt if
+    // no version of the chain, in leaf or batch, names
+    // `creator` — an internal invariant, unreachable when the
+    // caller holds the key lock (or, in recovery, walks the
+    // chain in undo order).
     std::expected<void, ErrorState> rewrite_version_value(
         std::string_view key, TxId creator, const ValueData& value,
         PageChangeSink& sink);
     // Sets the chain head's deleter field to `deleter` (01
-    // section 5.3's Delete: it only ever marks). Error::NotFound
-    // if the key has no chain.
+    // section 5.3's Delete: it only ever marks). The head is
+    // always an in-leaf cell (01 section 3.1), so this never
+    // reaches into a batch. Error::NotFound if the key has no
+    // chain.
     std::expected<void, ErrorState> mark_head_deleted(
         std::string_view key, TxId deleter, PageChangeSink& sink);
-    // Removes the chain cell whose creator is `creator` (the
-    // undo of an insert: runtime rollback and recovery). Returns
-    // false — changing nothing — if no cell of the chain names
-    // `creator`: the desired end state already holds (the
+    // Removes the version whose creator is `creator`, wherever
+    // it sits in the logical chain (the undo of an insert:
+    // runtime rollback and recovery). A version in the leaf is
+    // removed physiologically; a version in a spill batch is
+    // removed by the batch copy of 01 section 3.4. Returns
+    // false — changing nothing — if no version of the chain
+    // names `creator`: the desired end state already holds (the
     // forward insert never landed, or an earlier undo removed
     // it), which is completion, not an error.
     std::expected<bool, ErrorState> erase_version(std::string_view key,
                                                   TxId creator,
                                                   PageChangeSink& sink);
-    // Clears the deleter field of the chain cell that names
-    // `deleter` (the undo of a Delete mark). Returns false,
-    // changing nothing, if no cell names it.
+    // Clears the deleter field of the version that names
+    // `deleter`, in the leaf or in a batch (the undo of a
+    // Delete mark; a batch-resident mark is cleared by batch
+    // copy). Returns false, changing nothing, if no version
+    // names it.
     std::expected<bool, ErrorState> clear_deleter(std::string_view key,
                                                   TxId deleter,
                                                   PageChangeSink& sink);
@@ -297,6 +328,11 @@ class Tree {
         PageId value_chain_head = 0;
         TxId creator = 0;
         TxId deleter = 0;
+        // The group's spill-batch link (01 section 3.4): only
+        // the group's oldest cell's value is meaningful, and
+        // the split machinery carries it with the cell, so the
+        // link follows the segment wherever a split lands it.
+        PageId version_chain_head = 0;
     };
     // A separator cell as owned data (design-mvcc/06 section
     // 4.2): the stored separator bytes, the separator string's
@@ -339,6 +375,76 @@ class Tree {
     std::expected<void, ErrorState> rewrite_here(
         PageGuard guard, const PageImage& before, std::size_t slot,
         const ValueData& value, PageChangeSink& sink);
+
+    // The spill of 01 section 3.4, evaluated by insert_version
+    // and rewrite_version_value on the write-latched leaf
+    // `guard` (whose before-image is `before`) BEFORE their own
+    // change: when the group of slots [begin, end) — plus the
+    // pending change of `growth` bytes (the incoming cell's
+    // total for an insert; the target cell's size delta for a
+    // rewrite) — would exceed the high mark, the group's
+    // oldest spillable versions move into one new batch until
+    // the group is at most the low mark or nothing spillable
+    // remains. `protected_slot` is the one slot that may never
+    // spill (a rewrite's head: pass `begin` for a rewrite,
+    // `end` — no slot — for an insert, whose incoming cell
+    // becomes the head). The batch is published through `sink`
+    // before the leaf is touched (the chain-staging rule); the
+    // leaf change itself is NOT reported here — it rides the
+    // caller's own data-page report, which uses `before`. On
+    // return, `*spilled_through` (when given) names the first
+    // slot still in the leaf: slots [*spilled_through, end)
+    // were moved, and the leaf's cells have shifted accordingly
+    // (the caller re-derives positions). `*batch_head_out`
+    // (when given) receives the new batch's head, 0 when no
+    // spill happened; an insert whose spill emptied the segment
+    // (spilled_through == begin) needs it, because no cell
+    // remains to hold the link and the incoming cell must
+    // carry it instead. A write failure frees the partial
+    // batch and fails the whole operation: no spill has
+    // happened.
+    std::expected<void, ErrorState> spill_group_if_needed(
+        PageGuard& guard, std::size_t begin, std::size_t end,
+        std::size_t protected_slot, std::ptrdiff_t growth,
+        PageChangeSink& sink, std::size_t* spilled_through,
+        PageId* batch_head_out);
+    // The batch copy of 01 section 3.4, shared by the three
+    // compensation primitives: the target version sits in the
+    // batch `batch_head`, whose inbound link is held either by
+    // the leaf guard's group tail cell at `leaf_tail_slot`
+    // (when `inbound_batch` is 0) or by the first page of the
+    // newer batch `inbound_batch`. `apply` transforms the
+    // batch's records into the copy's records (dropping or
+    // editing the target's record) and reports through its
+    // `found` out-parameter whether the target was there. The
+    // copy is published by PageImage through `sink`; the
+    // inbound link is switched by a system PageRewrite
+    // (sink.page_rewrite — of the leaf guard, whose tail field
+    // is set first, or of the inbound batch's first page,
+    // fetched and latched here); and the old batch's pages are
+    // quarantined through the operation epoch (05 section
+    // 5.3). An emptied copy is not written at all: the inbound
+    // link takes the old batch's previous-batch value instead.
+    // Returns false when no record of the batch matches — the
+    // target is not in this batch after all.
+    using BatchTransform = std::function<std::vector<VersionRecord>(
+        const std::vector<VersionRecord>& records, bool& found)>;
+    std::expected<bool, ErrorState> batch_copy_compensate(
+        PageGuard& leaf_guard, std::size_t leaf_tail_slot,
+        PageId inbound_batch, PageId batch_head,
+        const BatchTransform& apply, PageChangeSink& sink);
+    // Searches the batch list behind the group whose tail cell
+    // (at `tail_slot` in the write-latched leaf view) carries
+    // the version chain head, newest batch first, for a record
+    // `pred` accepts, and compensates it by batch copy (see
+    // batch_copy_compensate). Returns true when a record was
+    // compensated, false when no batch record matches.
+    using BatchPredicate =
+        std::function<bool(const VersionRecord& record)>;
+    std::expected<bool, ErrorState> compensate_in_batches(
+        PageGuard& leaf_guard, const TreePage& view,
+        std::size_t tail_slot, const BatchPredicate& pred,
+        const BatchTransform& apply, PageChangeSink& sink);
 
     // Splits the write-latched leaf `leaf` so that it holds the
     // merged cell sequence `merged` (its current cells plus the

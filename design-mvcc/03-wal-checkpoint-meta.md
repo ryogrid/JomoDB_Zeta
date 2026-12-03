@@ -277,6 +277,15 @@ record at all — see the first bullet.) Three kinds exist:
 - **PageRewrite records** (type 10). A full-page *post-image*
   written by vacuum when it rewrites a page in place (compaction
   and version collection, `05-vacuum-and-fsm.md` section 4.2).
+  The same record form also carries the one rewrite an overflow
+  page can receive: the severing or relinking rewrite of a
+  version batch's first page, whose post-image differs from the
+  page only in its previous-batch field — written by vacuum
+  when it collects older batches, or by an undo batch copy
+  (`01-mvcc-2pl.md` section 3.4, `06-overflow-storage.md`
+  section 2.2). In that use the page is a batch's first page,
+  not a tree page; the record form, the transaction ID, and the
+  redo rule are unchanged.
   Transaction ID 0; the body is PageImage's body (page ID + the
   complete 4 KiB image); redo installs the image verbatim if the
   page's page LSN is older than the record. PageImage (type 6,
@@ -344,7 +353,13 @@ stated here in WAL terms:
   way: the chains were referenced only by the aborting
   transaction's own uncommitted versions — invisible to everyone
   else — and for chains freed by vacuum the snapshot pin is the
-  argument (`06` section 5.3).
+  argument (`06` section 5.3). **Version batches are not "the
+  transaction's own chains" for this rule**: a batch created by
+  a spill (`01` section 3.4) may hold committed versions, the
+  spill persists across the abort, and the skip rule collects
+  only value and key chain pages; a batch that undo empties is
+  unlinked and freed through the epoch quarantine instead
+  (`06` section 5.3).
 - **Vacuum frees collected versions' chains** in the same round
   that collects the versions (`05-vacuum-and-fsm.md` section 5.3).
 - **Freeing is unlogged.** The FSM is derived state (section 2.6's

@@ -1037,10 +1037,25 @@ std::unordered_set<TxId> DbInner::aborted_tx_ids() const {
     return ids;
 }
 
+void DbInner::defer_aborted_outcome_drop(TxId tx,
+                                         std::uint64_t release_after) {
+    std::lock_guard<std::mutex> lock(status_mutex_);
+    const auto [it, inserted] =
+        deferred_aborted_drops_.try_emplace(tx, release_after);
+    if (!inserted && release_after > it->second) {
+        it->second = release_after;
+    }
+}
+
 void DbInner::drop_status_outcomes_below(
     std::uint64_t horizon,
     const std::unordered_set<TxId>& aborted_at_round_start,
     bool complete_pass) {
+    // The epoch's drain state, read before the status lock is
+    // taken (the ticket path never takes the status lock, so
+    // the order is safe either way; reading it first keeps the
+    // status critical section free of other locks).
+    const std::uint64_t oldest_ticket = oldest_active_op_ticket();
     std::lock_guard<std::mutex> lock(status_mutex_);
     for (auto it = status_table_.begin(); it != status_table_.end();) {
         const StatusEntry& entry = it->second;
@@ -1054,11 +1069,31 @@ void DbInner::drop_status_outcomes_below(
         // abort path that publishes without undo (commit phase
         // 1's I/O failure, 07 section 7.3). Active entries
         // stay: their transactions are still running.
-        const bool droppable =
+        bool droppable =
             (entry.kind == TxStatus::Kind::kCommitted &&
              entry.commit_sequence <= horizon) ||
             (entry.kind == TxStatus::Kind::kAborted && complete_pass &&
              aborted_at_round_start.contains(it->first));
+        if (droppable && entry.kind == TxStatus::Kind::kAborted) {
+            // The third condition of the aborted arm (see the
+            // declaration): a batch this pass — or an earlier
+            // one — released while still naming the ID leaves
+            // the outcome deferred until the operation epoch
+            // passes the batch's release point, because a
+            // reader may still be streaming that batch under
+            // its ticket, resolving this very ID with no latch
+            // held. A deferral whose point has passed is
+            // forgotten here; the drop then proceeds on the
+            // round's own conditions.
+            const auto deferred = deferred_aborted_drops_.find(it->first);
+            if (deferred != deferred_aborted_drops_.end()) {
+                if (oldest_ticket > deferred->second) {
+                    deferred_aborted_drops_.erase(deferred);
+                } else {
+                    droppable = false;
+                }
+            }
+        }
         if (droppable) {
             it = status_table_.erase(it);
         } else {
@@ -1321,7 +1356,7 @@ std::expected<void, ErrorState> DbInner::rebuild_fsm(
     // chain-head collection (recovery.cpp): from the root,
     // follow right links and internal children, reading every
     // page's image, and gather every chain head a retained page
-    // references — leaf key and value chains, internal
+    // references — leaf key, value and version chains, internal
     // separator key chains, and the high-key chains of both.
     // A tree page that cannot be read fails the walk in
     // rebuild mode (05 section 7's torn-page rule, Error::Corrupt
@@ -1387,6 +1422,9 @@ std::expected<void, ErrorState> DbInner::rebuild_fsm(
                     if (cell.value_chain_head != kNoPage) {
                         chain_heads.insert(cell.value_chain_head);
                     }
+                    if (cell.version_chain_head != kNoPage) {
+                        chain_heads.insert(cell.version_chain_head);
+                    }
                 }
             } else {
                 for (std::size_t slot = 0; slot < page.cell_count();
@@ -1407,10 +1445,21 @@ std::expected<void, ErrorState> DbInner::rebuild_fsm(
     // chain stays unreached and is classified Free below, and
     // the damage surfaces when the chain is actually accessed,
     // which is the codebase's standing stance for chain damage
-    // outside recovery.
+    // outside recovery. A version chain's FIRST page also
+    // enqueues its previous-batch head (06 section 5.4): batch
+    // reachability runs through the batch links, not only
+    // through the leaf that names the newest batch — which is
+    // also what makes the severing discipline load-bearing,
+    // since a released batch left linked from a retained one
+    // would be resurrected here as InUse.
     std::set<PageId> chain_pages;
-    for (const PageId head : chain_heads) {
+    std::vector<PageId> pending_chains(chain_heads.begin(),
+                                       chain_heads.end());
+    while (!pending_chains.empty()) {
+        const PageId head = pending_chains.back();
+        pending_chains.pop_back();
         PageId current = head;
+        bool first_page = true;
         while (current != kNoPage && !chain_pages.contains(current)) {
             auto guard = pool.fetch(current, LatchMode::kRead);
             if (!guard) break;
@@ -1421,6 +1470,11 @@ std::expected<void, ErrorState> DbInner::rebuild_fsm(
             chain_pages.insert(current);
             const OverflowPage chain_page{
                 std::span<std::byte, kPageSize>(image)};
+            if (first_page && chain_page.kind() == kChainKindVersion &&
+                chain_page.previous_batch_head() != kNoPage) {
+                pending_chains.push_back(chain_page.previous_batch_head());
+            }
+            first_page = false;
             current = chain_page.next_page();
         }
     }

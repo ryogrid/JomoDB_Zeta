@@ -3,9 +3,10 @@
 // Page layer: constants and the slotted tree page layout of
 // 02-files-and-pages.md, with the leaf cell format of
 // design-mvcc/01 section 3.1 as revised by design-mvcc/06
-// section 3.1 (versioned cells: a 48-byte fixed part carrying
-// the total key/value lengths, the overflow chain heads, and
-// the creator/deleter transaction IDs), the internal cell and
+// section 3.1 (versioned cells: a 56-byte fixed part carrying
+// the total key/value lengths, the overflow chain heads, the
+// creator/deleter transaction IDs, and the version chain head
+// of 01 section 3.4's spill batches), the internal cell and
 // high-key formats of design-mvcc/06 section 4.2 (separator
 // descriptors: total length, chain head, stored prefix), and
 // the overflow page format of design-mvcc/06 section 2.1. This
@@ -36,8 +37,20 @@ inline constexpr std::size_t kHeaderSize = 64;
 inline constexpr std::size_t kSlotSize = 2;
 // The leaf cell's fixed part (design-mvcc/06 section 3.1): key
 // total length, key chain head, value total length, value chain
-// head, creator TxId, deleter TxId — six 8-byte fields.
-inline constexpr std::size_t kLeafCellOverhead = 48;
+// head, creator TxId, deleter TxId, version chain head — seven
+// 8-byte fields. The version chain head (design-mvcc/01 section
+// 3.4) names the key's newest spill batch and is meaningful
+// only on the OLDEST cell of a key's in-leaf segment; it is 0
+// in every other cell.
+inline constexpr std::size_t kLeafCellOverhead = 56;
+// The version-spill placement budget (design-mvcc/01 section
+// 3.4): a group-growing operation whose result would exceed
+// the high mark first spills the group's oldest versions into
+// one overflow batch, down to at most the low mark. Placement
+// policy, not format — a database written under one budget
+// reads correctly under another.
+inline constexpr std::size_t kVersionSpillHighBytes = 1536;
+inline constexpr std::size_t kVersionSpillLowBytes = 768;
 // The internal cell's fixed part (design-mvcc/06 section 4.2):
 // separator total length, separator chain head, child PageID —
 // three 8-byte fields, then the stored separator bytes.
@@ -57,7 +70,7 @@ inline constexpr std::size_t kValueInlineMax = 1024;
 // rightmost leaf (no high key) with a 1-byte key — header + one
 // slot + the cell's fixed part + the key byte. (Under the old
 // 4-byte cell overhead this was 4,025; the version metadata of
-// design-mvcc/01 section 3.1 costs 44 of those bytes.)
+// design-mvcc/01 section 3.1 costs 52 of those bytes.)
 inline constexpr std::size_t kAbsoluteMaxValueSize =
     kPageSize - kHeaderSize - kSlotSize - kLeafCellOverhead - 1;
 
@@ -76,6 +89,12 @@ inline constexpr std::size_t kOverflowPayloadSize =
     kPageSize - kOverflowHeaderSize;  // 4,032
 inline constexpr std::uint16_t kChainKindValue = 1;
 inline constexpr std::uint16_t kChainKindKey = 2;
+// A version chain (design-mvcc/01 section 3.4): one spill
+// batch — a byte string of version records, newest first. The
+// batch's first page also carries the previous-batch head in
+// the overflow header's offset-32 field (design-mvcc/06
+// section 2.1).
+inline constexpr std::uint16_t kChainKindVersion = 3;
 
 // A stored key descriptor (design-mvcc/06 sections 3.1, 4.2 and
 // 4.4): the bytes physically stored in a cell or a page header,
@@ -192,6 +211,10 @@ class TreePage {
         PageId value_chain_head = 0;
         TxId creator = 0;
         TxId deleter = 0;
+        // The newest spill batch of this key's version group
+        // (design-mvcc/01 section 3.4); meaningful only on the
+        // group's oldest cell, 0 elsewhere.
+        PageId version_chain_head = 0;
         std::span<const std::byte> key;
         std::span<const std::byte> value;
     };
@@ -210,6 +233,7 @@ class TreePage {
         PageId value_chain_head = 0;
         TxId creator = 0;
         TxId deleter = 0;
+        PageId version_chain_head = 0;
     };
 
     // One internal cell, decoded (design-mvcc/06 section 4.2):
@@ -242,6 +266,13 @@ class TreePage {
     // undo only ever unmarks). The field sits at a fixed offset
     // in the cell's fixed part, so no other byte moves.
     void set_leaf_deleter(std::size_t slot, TxId deleter);
+    // Rewrites the version chain head of the leaf cell at
+    // `slot` in place (design-mvcc/01 section 3.4): the spill,
+    // batch-copy and vacuum paths move a group's batch link
+    // between cells — onto the new oldest cell when the old one
+    // leaves, or onto the cell a spill leaves behind — without
+    // disturbing any other byte of the cell.
+    void set_leaf_version_chain_head(std::size_t slot, PageId head);
     // Separator cells live in slots 1..n; slot 0 is the pseudo-cell
     // (see set_leftmost_child). Precondition: pos >= 1, and the
     // descriptor's stored bytes are the separator's first
@@ -277,7 +308,11 @@ class TreePage {
 // of one byte string's bytes. Write-once: a page is created with
 // its final content and never modified afterwards, so this codec
 // has an init and field readers but no mutators beyond the page
-// LSN stamp the publication path shares with tree pages.
+// LSN stamp the publication path shares with tree pages. The
+// one exception is the previous-batch head of a version chain's
+// first page (design-mvcc/06 section 2.2): the severing and
+// batch-copy paths rewrite that one field, always as a logged
+// system PageRewrite of the whole page.
 // ------------------------------------------------------------------
 
 class OverflowPage {
@@ -287,15 +322,20 @@ class OverflowPage {
 
     // Formats `image` as an overflow page holding `payload`
     // (at most kOverflowPayloadSize bytes) of the chain of kind
-    // `kind` (kChainKindValue / kChainKindKey), with `next_page`
-    // naming the chain's next page (0 = last) and `total_length`
-    // the whole string's length (identical in every page of the
-    // chain). The checksum field is left zero; the buffer pool's
-    // write-back seals it, as for tree pages.
+    // `kind` (kChainKindValue / kChainKindKey /
+    // kChainKindVersion), with `next_page` naming the chain's
+    // next page (0 = last) and `total_length` the whole string's
+    // length (identical in every page of the chain).
+    // `previous_batch_head` is the version-chain link of
+    // design-mvcc/06 section 2.1: meaningful only on a version
+    // chain's FIRST page (the caller passes 0 for every other
+    // page and kind). The checksum field is left zero; the
+    // buffer pool's write-back seals it, as for tree pages.
     static void init(std::span<std::byte, kPageSize> image,
                      std::uint16_t kind, PageId next_page,
                      std::uint64_t total_length,
-                     std::span<const std::byte> payload);
+                     std::span<const std::byte> payload,
+                     PageId previous_batch_head = 0);
 
     // The checksum covers the whole page with the checksum field
     // (at offset 60) treated as zero (design-mvcc/06 section 2.1).
@@ -314,6 +354,11 @@ class OverflowPage {
     void set_page_lsn(Lsn lsn);
     PageId next_page() const;
     std::uint64_t total_length() const;
+    // The previous-batch head (offset 32): the next older
+    // batch's head PageID on a version chain's first page, 0
+    // for "no older batch" and on every other page.
+    PageId previous_batch_head() const;
+    void set_previous_batch_head(PageId head);
     std::span<const std::byte> payload() const;
 
   private:

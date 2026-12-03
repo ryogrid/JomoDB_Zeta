@@ -8,9 +8,19 @@
 // vacuum horizon, and because recovery leaves behind only
 // committed transactions' versions (01 section 8), which the
 // fresh table at open has never heard of.
+//
+// The walk runs over the key's LOGICAL chain (01 section 5.1):
+// the in-leaf segment under the leaf's read latch, then — only
+// if the segment leaves the walk undecided — the spill batches
+// behind it, streamed batch by batch with the identical tests.
+// A batch's records are immutable and a batch leaves the chain
+// only through the operation-epoch quarantine, so a walk that
+// holds its operation ticket from the descent until the stream
+// ends reads a consistent chain (01 section 5.2).
 
 #include "tx/version_store.hpp"
 
+#include <type_traits>
 #include <utility>
 
 #include "core/db_inner.hpp"
@@ -36,12 +46,25 @@ bool committed_by(const DbInner& inner, TxId tx, std::uint64_t snapshot) {
     return false;
 }
 
+// The value representation a walked version presents: an
+// in-leaf VersionInfo builds it from its fields; a batch
+// VersionRecord already holds it.
+template <typename Version>
+ValueData representation_of(const Version& version) {
+    if constexpr (std::is_same_v<Version, Tree::VersionInfo>) {
+        return version.value_data();
+    } else {
+        return version.value;
+    }
+}
+
 }  // namespace
 
-std::optional<ValueData> VersionStore::visible_value(
-    const std::vector<Tree::VersionInfo>& chain, TxId self,
+template <typename Version>
+VersionStore::WalkResult VersionStore::walk_segment(
+    const std::vector<Version>& segment, TxId self,
     std::uint64_t snapshot) const {
-    for (const Tree::VersionInfo& version : chain) {
+    for (const Version& version : segment) {
         // Creator test (01 section 5.1): own version, or a
         // creator committed at or before the snapshot. Anything
         // else — active, aborted, committed later — is not
@@ -53,46 +76,101 @@ std::optional<ValueData> VersionStore::visible_value(
         // Deleter test: no mark, or a mark that does not apply
         // to this snapshot (the deleter is still active, aborted,
         // or committed after the snapshot) — the version stands.
-        if (version.deleter == 0) return version.value_data();
+        if (version.deleter == 0) {
+            return WalkResult{WalkOutcome::kVisible,
+                              representation_of(version)};
+        }
         if (version.deleter == self) {
             // The reader deleted the key itself: absent until it
             // writes the key again, and the walk stops (01
             // section 5.1).
-            return std::nullopt;
+            return WalkResult{WalkOutcome::kAbsent, {}};
         }
         if (committed_by(inner_, version.deleter, snapshot)) {
             // Deleted as of the snapshot: absent, and the walk
             // stops — no older version can be visible either,
             // because the delete was applied to the newest
             // version standing at its time.
-            return std::nullopt;
+            return WalkResult{WalkOutcome::kAbsent, {}};
         }
-        return version.value_data();
+        return WalkResult{WalkOutcome::kVisible,
+                          representation_of(version)};
     }
-    return std::nullopt;  // end of the chain: absent
+    // The segment ran out with every version skipped: the walk
+    // is undecided, not absent — an older segment, when the key
+    // has one, continues it.
+    return WalkResult{WalkOutcome::kUndecided, {}};
+}
+
+std::expected<VersionStore::WalkResult, ErrorState>
+VersionStore::walk_batches(Tree& tree, PageId batch_head,
+                           TxId self, std::uint64_t snapshot) const {
+    // The walk terminates because a sound chain's
+    // previous-batch links always point to a strictly older
+    // batch — every batch head is a distinct page, so a chain
+    // has at most one batch per page in the database. The
+    // bound below turns that invariant into a check: a
+    // corrupt file whose links cycle (or repeat a page) fails
+    // with Corrupt instead of looping forever. The page count
+    // can only grow while a walk runs, which loosens the
+    // bound, never tightens it.
+    const std::uint64_t bound = inner_.page_count();
+    std::uint64_t visited = 0;
+    PageId head = batch_head;
+    while (head != 0) {
+        if (++visited > bound) {
+            return std::unexpected(ErrorState{Error::Corrupt});
+        }
+        auto batch = tree.chains().read_batch(head);
+        if (!batch) return std::unexpected(batch.error());
+        WalkResult result =
+            walk_segment(batch.value().records, self, snapshot);
+        if (result.outcome != WalkOutcome::kUndecided) return result;
+        head = batch.value().previous_batch_head;
+    }
+    return WalkResult{WalkOutcome::kAbsent, {}};  // chain exhausted
 }
 
 std::expected<std::optional<std::vector<std::byte>>, ErrorState>
 VersionStore::get(TxId self, std::uint64_t snapshot, std::string_view key) {
     Tree tree(inner_);
-    std::optional<ValueData> visible;
+    // The operation ticket is taken here, before the descent,
+    // and held until any batch streaming ends (01 section
+    // 5.2): visit_chain takes its own ticket for the descent,
+    // but the stream below runs after it returns, so this read
+    // holds one of its own across both. (Tickets nest freely.)
+    auto op_ticket = inner_.begin_op_ticket();
+    std::optional<WalkResult> result;
+    PageId batch_head = 0;
     auto visited = tree.visit_chain(
         key, [&](const std::vector<Tree::VersionInfo>& chain) {
-            visible = visible_value(chain, self, snapshot);
+            result = walk_segment(chain, self, snapshot);
+            if (result->outcome == WalkOutcome::kUndecided &&
+                !chain.empty()) {
+                // Copy the spill link out under the latch; the
+                // stream itself runs after it is released.
+                batch_head = chain.back().version_chain_head;
+            }
         });
     if (!visited) {
         return std::unexpected(visited.error());
     }
-    if (!visible) return std::nullopt;
-    if (visible->chain_head == 0) return visible->stored;
+    if (result->outcome == WalkOutcome::kUndecided && batch_head != 0) {
+        auto streamed = walk_batches(tree, batch_head, self, snapshot);
+        if (!streamed) return std::unexpected(streamed.error());
+        result = streamed.value();
+    }
+    if (result->outcome != WalkOutcome::kVisible) return std::nullopt;
+    const ValueData& visible = result->value;
+    if (visible.chain_head == 0) return visible.stored;
     // The visible version's value lives in its overflow chain:
     // materialise it now, after the leaf latch's evaluation
     // point (the chain is write-once, so its bytes are stable).
     // Get returns the full value by API design (design-mvcc/06
     // section 5.5) — this is the one place a whole value is
     // assembled.
-    return tree.chains().read_chain(visible->chain_head,
-                                    visible->total_length,
+    return tree.chains().read_chain(visible.chain_head,
+                                    visible.total_length,
                                     kChainKindValue);
 }
 
@@ -103,19 +181,41 @@ std::expected<std::vector<Entry>, ErrorState> VersionStore::scan_range(
     // The scan collects representations under the leaves'
     // latches (the evaluation point), then materialises the
     // chained values after the scan: chain pages are write-once,
-    // so the bytes cannot change in between.
+    // so the bytes cannot change in between. A key whose
+    // in-leaf segment leaves the walk undecided is streamed
+    // from its batches INSIDE the visit, under the leaf's read
+    // latch — the scan's own operation ticket (taken by
+    // scan_chains) covers the stream, and fetching the batch
+    // pages read-latched here follows the precedent of
+    // materialising key chains under the latch in the tree's
+    // scan (01 section 5.2's streaming safety is about page
+    // reuse, which the ticket governs, not about the latch).
     std::vector<std::pair<std::string, ValueData>> visible;
+    std::optional<ErrorState> stream_error;
     auto done = tree.scan_chains(
         start, end,
         [&](std::string_view key,
             const std::vector<Tree::VersionInfo>& chain) {
-            if (auto value = visible_value(chain, self, snapshot)) {
+            WalkResult result = walk_segment(chain, self, snapshot);
+            if (result.outcome == WalkOutcome::kUndecided &&
+                !chain.empty() &&
+                chain.back().version_chain_head != 0) {
+                auto streamed = walk_batches(
+                    tree, chain.back().version_chain_head, self, snapshot);
+                if (!streamed) {
+                    stream_error = streamed.error();
+                    return false;  // stop the scan: propagate below
+                }
+                result = streamed.value();
+            }
+            if (result.outcome == WalkOutcome::kVisible) {
                 visible.emplace_back(std::string(key),
-                                     std::move(value).value());
+                                     std::move(result.value));
             }
             return true;
         });
     if (!done) return std::unexpected(done.error());
+    if (stream_error) return std::unexpected(stream_error.value());
     std::vector<Entry> out;
     out.reserve(visible.size());
     for (auto& [key, value] : visible) {

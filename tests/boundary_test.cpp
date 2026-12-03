@@ -135,14 +135,18 @@ std::map<std::string, std::vector<std::byte>> scan_all(Db& db) {
 }
 
 // ----------------------------------------------------------------
-// Maximum key (1,024 bytes) with the guaranteed value size
-// (1,934 bytes — the 48-byte versioned cell fixed part of
-// design-mvcc/01 section 3.1 shrank it from 1,978), including
+// Maximum key (1,024 bytes) with a 1,934-byte value, including
 // after the tree has split around it: the guarantee of 02
-// section 5 holds for any key in any leaf. (The byte counts are
-// literals here: the public kMaxKeySize/kMaxValueSize constants
-// are now the 10 GB configured-limit defaults of design-mvcc/06
-// section 1.1, not the format's inline capacities.)
+// section 5 holds for any key in any leaf. (1,934 was the
+// guaranteed in-page value size under the 48-byte cell fixed
+// part; the 56-byte fixed part of the current format puts the
+// in-page figure at 1,926, and under design-mvcc/06's
+// representation rules a value of either size is carried by
+// an overflow chain, so the pair fits any leaf by
+// construction. The byte counts are literals here: the public
+// kMaxKeySize/kMaxValueSize constants are now the 10 GB
+// configured-limit defaults of design-mvcc/06 section 1.1,
+// not the format's inline capacities.)
 // ----------------------------------------------------------------
 void max_key_and_guaranteed_value() {
     Db db = open_fresh("maxkey");

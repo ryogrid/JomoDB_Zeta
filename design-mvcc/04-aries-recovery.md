@@ -378,7 +378,21 @@ exactly that version, never on a same-key version another
 transaction created), and apply the before-image as a key-level
 operation on whichever leaf currently holds the key's range —
 restore the old value, re-insert the key, or delete it — logging
-the compensation as a CLR against the page actually modified. Logical undo is safe under chain-walking here
+the compensation as a CLR against the page actually modified.
+The chain searched is the **logical chain** of `01` section 3.4:
+the in-leaf segment plus the spill batches behind it, in chain
+order. A loser's version may sit in a batch — placed there by a
+spill the loser itself performed, or by a winner's later spill —
+and placement is not content: the version is identified by its
+creator ID wherever it sits, and spill is no obstacle to the
+identification. A target found in a leaf is compensated
+physiologically, as above; a target found in a batch is
+compensated by the batch copy of `01` section 3.4 — survivors
+copied to a fresh batch with the compensation applied, published
+by PageImage records, the inbound link switched by a system
+PageRewrite — which is a nested top action in the sense of
+section 2 below, closed by a dummy CLR that undo's chain steps
+over. Logical undo is safe under chain-walking here
 for the reason the old design's per-key rule identified: undo
 processes a loser's records in reverse order and, across losers, in
 descending LSN order, so when a key is undone, every later change
