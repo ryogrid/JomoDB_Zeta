@@ -22,12 +22,14 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <unordered_set>
 
 #include "common/config.hpp"
 #include "common/text_log.hpp"
+#include "tx/memory_budget.hpp"
 #include "storage/buffer_pool.hpp"
 #include "storage/disk_manager.hpp"
 #include "jomodb/jomodb.hpp"
@@ -40,6 +42,20 @@
 #include "core/tx_state.hpp"
 
 namespace jomodb {
+
+// The transaction manager's answer about one transaction ID
+// (design-mvcc/01 section 4.3): active, committed with its
+// commit sequence, aborted, or unknown — no entry, which
+// visibility reads as "committed at sequence 0" (sound by the
+// horizon rule: outcomes are dropped only below the vacuum
+// horizon, and a transaction that never published an outcome
+// here — a read-only transaction, a recovered page's creator —
+// has no version whose resolution could come out differently).
+struct TxStatus {
+    enum class Kind { kActive, kCommitted, kAborted, kUnknown };
+    Kind kind = Kind::kUnknown;
+    std::uint64_t commit_sequence = 0;  // valid when kCommitted
+};
 
 struct DbInner {
     // Create path: the DB file is new; the initial checkpoint is
@@ -117,6 +133,52 @@ struct DbInner {
     // direct positioned write, not through the buffer pool). The
     // caller formats the page itself via BufferPool::new_page.
     std::expected<PageId, ErrorState> allocate_page();
+    // The batch form: hands out `count` consecutive PageIds with
+    // a single meta page rewrite, returning the first. Overflow
+    // chain creation (design-mvcc/06 section 3.3) allocates a
+    // whole chain this way — the chain's pages must all be named
+    // before any is filled, because each page carries its
+    // successor's PageId.
+    std::expected<PageId, ErrorState> allocate_pages(std::size_t count);
+
+    // ---- Page-kind bookkeeping (design-mvcc/05 section 2,
+    // design-mvcc/06 section 5.4) --------------------------------
+    // The session-scoped precursor of Phase 3's persistent FSM:
+    // for every page the session has seen allocated or freed,
+    // its kind (tree leaf / tree internal / overflow) and state,
+    // in 05 section 2's vocabulary. Overflow chain creation
+    // registers its pages InUse; chain freeing (abort cleanup,
+    // the detached-chain transition, recovery's loser cleanup)
+    // marks them Free. Tree pages are registered by the logging
+    // sinks at publication. The table is bookkeeping only in
+    // this phase — allocation does not consult it (PageIds are
+    // still handed out append-only, as tree pages have always
+    // been) — and Phase 3's FSM, which rebuilds the same
+    // information from the page images at open (05 section 7),
+    // supersedes it. Entries for pages a session never touched
+    // are simply absent.
+    enum class PageKind : std::uint8_t {
+        kTreeLeaf,
+        kTreeInternal,
+        kOverflow,
+    };
+    enum class PageState : std::uint8_t {
+        kInTree,  // a linked tree page
+        kInUse,   // an overflow page in a retained chain
+        kFree,    // detached and reusable (Phase 3 consumes this)
+    };
+    struct PageKindEntry {
+        PageKind kind = PageKind::kOverflow;
+        PageState state = PageState::kInUse;
+    };
+    void note_page_kind(PageId id, PageKind kind, PageState state);
+    // Marks a page Free, preserving its recorded kind (an
+    // unrecorded page is taken to be an overflow page — chain
+    // freeing is the only caller, and freeing is idempotent:
+    // marking a Free page Free again is a no-op, design-mvcc/06
+    // section 5.3).
+    void mark_page_free(PageId id);
+    std::optional<PageKindEntry> page_kind(PageId id) const;
 
     // Transaction IDs come from this counter (06 section 1). The
     // meta page's next_tx_id is refreshed from it whenever the meta
@@ -137,6 +199,54 @@ struct DbInner {
     bool try_register_tx(TxState* state);
     void unregister_tx(TxState* state);
     std::size_t active_tx_count();
+
+    // ---- MVCC status table and snapshots (design-mvcc/01
+    // section 4) -----------------------------------------------
+    // The commit sequence counts published commits: it holds 0
+    // at open ("nothing published yet") and publication allocates
+    // by incrementing first, so the first published commit
+    // sequence is 1 and 0 stays reserved for the frozen sentinel
+    // (committed-at-0). Snapshot assignment, publication, and
+    // status reads all take status_mutex_, which is what orders
+    // a snapshot against the publications it must or must not
+    // see (01 section 4.3, rule 1).
+
+    // Db::begin's snapshot assignment: registers `tx` as active
+    // and returns the current commit sequence as its snapshot
+    // S(T). Called before try_register_tx; a begin that then
+    // fails retires the entry with retire_tx_status.
+    std::uint64_t begin_snapshot(TxId tx);
+    // Commit's publication step (01 section 4.3, rule 1): runs
+    // after the Commit record's WAL flush — allocates the next
+    // commit sequence and records committed@csn. From this
+    // moment, snapshots at or past the returned sequence resolve
+    // the transaction's versions as visible.
+    std::uint64_t publish_committed(TxId tx);
+    // Abort's publication step (01 section 4.3, rule 2): records
+    // the aborted outcome. The abort procedure calls this only
+    // after its undo has fully run, so no cell can still name
+    // the transaction as a live creator/deleter when the outcome
+    // becomes visible to vacuum.
+    void publish_aborted(TxId tx);
+    // Drops a transaction's status entry without an outcome.
+    // Only for endings that provably published no versions and
+    // no deleter marks — a read-only transaction's commit or
+    // rollback, a failed begin — where "unknown" (committed at
+    // 0) can never be consulted about this ID.
+    void retire_tx_status(TxId tx);
+    // The status table's answer for one ID (01 section 5.1's
+    // status(x)): a short critical section, taken per cell by
+    // the version store's visibility walk.
+    TxStatus status_of(TxId tx) const;
+    // The current commit sequence (the value a begin right now
+    // would snapshot).
+    std::uint64_t commit_sequence() const;
+    // The vacuum horizon of 01 section 7: the oldest snapshot
+    // among live (still-active) transactions, or the current
+    // commit sequence when none is live. Phase 3's vacuum
+    // consumes this; versions a live snapshot can still resolve
+    // to are never reclaimed.
+    std::uint64_t oldest_active_snapshot() const;
 
     // Root pointer (01 section 4): the in-memory copy is
     // authoritative while the DB is open and is guarded by the root
@@ -212,6 +322,19 @@ struct DbInner {
     // empty for the compiled-in defaults).
     const internal::Config& config() const { return config_; }
     const std::string& config_source() const { return config_source_; }
+
+    // The transaction memory budget (design-mvcc/07 section
+    // 3): the one counter every live transaction's staged bytes
+    // are charged against, built from the loaded
+    // configuration's memory.transaction_limit_bytes.
+    MemoryBudget& memory_budget() { return memory_budget_; }
+    const MemoryBudget& memory_budget() const { return memory_budget_; }
+    // The current charged total over all live transactions —
+    // the test-visible counter of 07 section 2 (the suites
+    // assert the soft-limit behaviour against it).
+    std::uint64_t transaction_memory_charged_bytes() const {
+        return memory_budget_.charged_bytes();
+    }
     // The text logger (00 section 5): a no-op unless the
     // configuration named a log file.
     TextLog& text_log() { return text_log_; }
@@ -330,6 +453,10 @@ struct DbInner {
     internal::Config config_;
     std::string config_source_;
     TextLog text_log_;
+    // The transaction memory budget (07 section 3.1), owned
+    // here as the design prescribes; TxState's charge handles
+    // point at it, and DbInner outlives every transaction.
+    MemoryBudget memory_budget_;
     // The in-memory active transaction table (see
     // append_log_record): att_mutex_ serialises every log append
     // together with its table update, and the checkpoint's ATT
@@ -363,6 +490,24 @@ struct DbInner {
     std::atomic<std::uint64_t> next_tx_id_{1};
     mutable std::mutex registry_mutex_;
     std::unordered_set<TxState*> registry_;  // under registry_mutex_
+    // The page-kind bookkeeping table (see the public section
+    // above): session-scoped, under its own mutex.
+    mutable std::mutex page_kinds_mutex_;
+    std::map<PageId, PageKindEntry> page_kinds_;  // under page_kinds_mutex_
+    // The MVCC status table and commit sequence (01 section
+    // 4.3), both under status_mutex_. Finished outcomes stay in
+    // the table until Phase 3's vacuum drops the ones below its
+    // horizon (01 section 4.3, rule 3); the table is empty and
+    // the sequence 0 at open, which is what makes every version
+    // recovery leaves behind read as committed at 0 (01
+    // section 8).
+    mutable std::mutex status_mutex_;
+    struct StatusEntry {
+        TxStatus::Kind kind = TxStatus::Kind::kActive;
+        std::uint64_t commit_sequence = 0;
+    };
+    std::map<TxId, StatusEntry> status_table_;  // under status_mutex_
+    std::uint64_t commit_seq_ = 0;              // under status_mutex_
 };
 
 }  // namespace jomodb

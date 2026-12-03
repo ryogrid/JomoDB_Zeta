@@ -87,11 +87,11 @@ instruction — its first incarnation pointed at the openrouter-lene line).
 
 ## Phase 2 — MVCC + 2PL + deadlock detection
 
-- [ ] Version storage and visibility per D2
-- [ ] Transaction memory accounting + spill-out per D2-4
-- [ ] Lock manager rework: 2PL over versioned entries per D2
-- [ ] Deadlock detector per D3 (background + on-wait checks)
-- [ ] Concurrency tests: snapshot reads, write conflicts, deadlock cycles
+- [x] Version storage and visibility per D2
+- [x] Transaction memory accounting + spill-out per D2-4
+- [x] Lock manager rework: 2PL over versioned entries per D2
+- [x] Deadlock detector per D3 (background + on-wait checks)
+- [x] Concurrency tests: snapshot reads, write conflicts, deadlock cycles
 
 ## Phase 3 — FSM, vacuum, scheduler
 

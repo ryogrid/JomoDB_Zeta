@@ -78,10 +78,25 @@ contract. A transaction `T`:
 Net isolation statement, plainly: the result is **snapshot
 isolation for reads combined with strict two-phase locking for
 writes**. Concurrent write-write conflicts on a key are serialized
-by the lock (no lost update: the second writer waits, then
-supersedes the first writer's committed version). What is *not*
-guaranteed, unlike the current SS2PL design, is full
-serializability: two transactions that read overlapping snapshot
+by the lock: the second writer waits for the first, then
+supersedes its committed version. There is deliberately no
+first-writer-wins check (section 6; OD-5 rejected
+first-updater-wins), so this must not be read as the
+application-level "no lost update" property of
+read-modify-write: since `Put` acts on the latest state while
+`Get` reads the snapshot, a value a transaction computed from
+its snapshot can supersede a newer committed value for the same
+key — if `T` read `k = 10`, another transaction then committed
+`k = 100`, and `T` writes the `11` it derived from its snapshot,
+`11` becomes the newest version, and later readers never see
+the `100`. What "no lost update" means in this design is only
+the mechanism-level statement: a committed version is never
+silently dropped from the chain — superseding inserts a new
+head cell and leaves the superseded version linked below it
+(section 5.3), still visible to snapshots taken before the
+superseding commit, until vacuum reclaims it under the rules
+of section 7. What is *not* guaranteed, unlike the current
+SS2PL design, is full serializability: two transactions that read overlapping snapshot
 state and write disjoint keys can both commit where SS2PL would
 have aborted one of them (write skew). Example: `T1` reads `a` and
 `b`, then writes `a`; `T2` reads `a` and `b`, then writes `b`; if
@@ -216,6 +231,28 @@ configuration, not consequences of the page format:
   creator/deleter IDs) decide only where
   the in-page/overflow boundary falls on a given page, never
   whether a key or value is accepted.
+
+One physical bound does remain, and it is a bound on a key's
+history rather than on any single key or value: a key's
+version chain is indivisible across leaves (section 3.1 — a
+split never divides one key's versions), so the retained
+versions of one key must together fit in one leaf page. Each
+retained version costs at least its 48-byte fixed part plus
+its stored key bytes (a non-newest version's value lives in
+its own overflow chain, `06-overflow-storage.md` section
+3.4), so the bound is on the order of tens of versions for
+small values. A `Put` that would grow a chain past that
+bound fails with **`Error::BufferFull`** — the public
+taxonomy's resource-exhaustion code: the bounded page
+resource for this key's retained versions is exhausted and
+the transaction is rolled back. It is deliberately not
+`ValueTooLarge` or `KeyTooLarge` (neither the value nor the
+key exceeds any limit) and not `TxAborted` (no concurrency
+conflict is involved). Phase 3's vacuum reclaims the
+versions no live snapshot can see, which relieves the bound;
+until reclamation has run, a hot key updated without pause
+can reach it, and the failed `Put` leaves the key's existing
+versions fully readable.
 
 This replaces the fixed-limit derivation of the old design
 (1,024-byte keys; a 1,978-byte guaranteed value capacity with a

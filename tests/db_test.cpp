@@ -313,7 +313,7 @@ void version1_file_is_rejected() {
         CHECK(file.value().write_at(0, meta_image).has_value());
         PageImage root_image;
         TreePage::init(root_image, PageType::kLeaf, /*level=*/0,
-                       std::span<const std::byte>{});
+                       KeyDescriptor{});
         TreePage(root_image).seal_checksum();
         CHECK(file.value().write_at(kPageSize, root_image).has_value());
         file.value().close();

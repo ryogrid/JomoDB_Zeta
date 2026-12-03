@@ -34,6 +34,14 @@ inline void remove_db_files(const std::string& base) {
             ::unlink(entry.path().c_str());
         }
     }
+    // Spill files (design-mvcc/07 section 6): "<base>.spill.<txid>".
+    const std::string spill_prefix = db_path.filename().string() + ".spill.";
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+        const std::string name = entry.path().filename().string();
+        if (name.compare(0, spill_prefix.size(), spill_prefix) == 0) {
+            ::unlink(entry.path().c_str());
+        }
+    }
 }
 
 }  // namespace jomodb_test

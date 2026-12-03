@@ -39,6 +39,22 @@ std::string string_of(std::span<const std::byte> b) {
     return out;
 }
 
+// The page-layer write form of a cell whose key and value are
+// stored whole (no overflow chains — chain heads 0, totals equal
+// to the stored spans), with the given creator/deleter.
+TreePage::LeafCellData whole_cell(std::span<const std::byte> key,
+                                  std::span<const std::byte> value,
+                                  TxId creator = 0, TxId deleter = 0) {
+    TreePage::LeafCellData data;
+    data.key = key;
+    data.value = value;
+    data.key_length = key.size();
+    data.value_length = value.size();
+    data.creator = creator;
+    data.deleter = deleter;
+    return data;
+}
+
 void store_u32_at(PageImage& img, std::size_t off, std::uint32_t v) {
     for (int i = 0; i < 4; ++i)
         img[off + i] = static_cast<std::byte>((v >> (8 * i)) & 0xFF);
@@ -184,7 +200,8 @@ void meta_copy_selection() {
 void leaf_round_trip() {
     PageImage image;
     const auto hk = bytes_of("m");
-    TreePage::init(image, PageType::kLeaf, 0, hk);
+    TreePage::init(image, PageType::kLeaf, 0,
+                   KeyDescriptor{hk, hk.size(), 0});
     TreePage page(image);
     CHECK(page.type() == PageType::kLeaf);
     CHECK(page.level() == 0);
@@ -198,9 +215,10 @@ void leaf_round_trip() {
     const auto kb = bytes_of("b"), vb = bytes_of("two");
     const auto ka = bytes_of("a"), va = bytes_of("one");
     const auto kc = bytes_of("c"), vc = bytes_of("three");
-    CHECK(page.insert_leaf_cell(0, kb, vb));
-    CHECK(page.insert_leaf_cell(0, ka, va));
-    CHECK(page.insert_leaf_cell(2, kc, vc));
+    CHECK(page.insert_leaf_cell(0, whole_cell(kb, vb, /*creator=*/7)));
+    CHECK(page.insert_leaf_cell(0, whole_cell(ka, va, /*creator=*/7)));
+    CHECK(page.insert_leaf_cell(2, whole_cell(kc, vc, /*creator=*/9,
+                                              /*deleter=*/11)));
     CHECK(page.cell_count() == 3);
     CHECK(string_of(page.leaf_cell(0).key) == "a");
     CHECK(string_of(page.leaf_cell(0).value) == "one");
@@ -208,13 +226,30 @@ void leaf_round_trip() {
     CHECK(string_of(page.leaf_cell(1).value) == "two");
     CHECK(string_of(page.leaf_cell(2).key) == "c");
     CHECK(string_of(page.leaf_cell(2).value) == "three");
+    // The version fields round-trip: totals, chain heads (0 =
+    // stored whole), creator, deleter.
+    CHECK(page.leaf_cell(0).key_length == 1);
+    CHECK(page.leaf_cell(0).value_length == 3);
+    CHECK(page.leaf_cell(0).key_chain_head == 0);
+    CHECK(page.leaf_cell(0).value_chain_head == 0);
+    CHECK(page.leaf_cell(0).creator == 7);
+    CHECK(page.leaf_cell(0).deleter == 0);
+    CHECK(page.leaf_cell(2).creator == 9);
+    CHECK(page.leaf_cell(2).deleter == 11);
+    // The deleter can be set and cleared in place (the delete
+    // mark of design-mvcc/01 section 5.3 and its undo).
+    page.set_leaf_deleter(0, 13);
+    CHECK(page.leaf_cell(0).deleter == 13);
+    page.set_leaf_deleter(0, 0);
+    CHECK(page.leaf_cell(0).deleter == 0);
     // Free space: 4096 - header(64) - high key(1) - 3 slots(6)
-    // - contents ((4+1+3) + (4+1+3) + (4+1+5) = 26).
-    CHECK(page.free_space() == 4096 - 64 - 1 - 6 - 26);
+    // - contents ((48+1+3) + (48+1+3) + (48+1+5) = 158).
+    CHECK(page.free_space() == 4096 - 64 - 1 - 6 - 158);
 
     // An empty value is legal and distinct from absence.
     const auto kd = bytes_of("d");
-    CHECK(page.insert_leaf_cell(3, kd, std::span<const std::byte>{}));
+    CHECK(page.insert_leaf_cell(
+        3, whole_cell(kd, std::span<const std::byte>{})));
     CHECK(page.cell_count() == 4);
     CHECK(page.leaf_cell(3).value.empty());
 
@@ -226,55 +261,59 @@ void leaf_round_trip() {
 }
 
 void leaf_capacity_boundary() {
-    // Worst legal case of 02 section 5: a 1,024-byte high key, a
-    // 1,024-byte key and the guaranteed 1,978-byte value fill the
-    // page exactly; one byte more does not fit.
+    // Worst legal case: a 1,024-byte high key, a 1,024-byte key
+    // and a 1,934-byte value fill the page exactly (the 48-byte
+    // versioned fixed part of design-mvcc/01 section 3.1 leaves
+    // 4096 - 64 - 1024 - 2 - 48 - 1024 = 1934 for the value);
+    // one byte more does not fit.
     PageImage image;
-    const std::vector<std::byte> hk(kMaxKeySize, std::byte{'h'});
-    TreePage::init(image, PageType::kLeaf, 0, hk);
+    const std::vector<std::byte> hk(1024, std::byte{'h'});
+    TreePage::init(image, PageType::kLeaf, 0,
+                   KeyDescriptor{hk, hk.size(), 0});
     TreePage page(image);
-    const std::vector<std::byte> key(kMaxKeySize, std::byte{'k'});
-    const std::vector<std::byte> value(kMaxValueSize, std::byte{'v'});
-    CHECK(page.insert_leaf_cell(0, key, value));
+    const std::vector<std::byte> key(1024, std::byte{'k'});
+    const std::vector<std::byte> value(1934, std::byte{'v'});
+    CHECK(page.insert_leaf_cell(0, whole_cell(key, value)));
     CHECK(page.free_space() == 0);
-    const std::vector<std::byte> key2(kMaxKeySize, std::byte{'x'});
-    CHECK(!page.insert_leaf_cell(1, key2, value));
+    const std::vector<std::byte> key2(1024, std::byte{'x'});
+    CHECK(!page.insert_leaf_cell(1, whole_cell(key2, value)));
 
-    // The same insert with a 1,979-byte value fails on an empty page.
+    // The same insert with a 1,935-byte value fails on an empty page.
     PageImage image2;
-    TreePage::init(image2, PageType::kLeaf, 0, hk);
+    TreePage::init(image2, PageType::kLeaf, 0,
+                   KeyDescriptor{hk, hk.size(), 0});
     TreePage page2(image2);
-    const std::vector<std::byte> value2(kMaxValueSize + 1, std::byte{'v'});
-    CHECK(!page2.insert_leaf_cell(0, key, value2));
+    const std::vector<std::byte> value2(1935, std::byte{'v'});
+    CHECK(!page2.insert_leaf_cell(0, whole_cell(key, value2)));
 }
 
 void erase_and_compact() {
     PageImage image;
-    TreePage::init(image, PageType::kLeaf, 0, std::span<const std::byte>{});
+    TreePage::init(image, PageType::kLeaf, 0, KeyDescriptor{});
     TreePage page(image);
     const std::string keys = "abcd";
     for (std::size_t i = 0; i < keys.size(); ++i) {
         const auto k = bytes_of(std::string_view(&keys[i], 1));
         const std::vector<std::byte> v(900, static_cast<std::byte>('0' + i));
-        CHECK(page.insert_leaf_cell(i, k, v));
+        CHECK(page.insert_leaf_cell(i, whole_cell(k, v)));
     }
-    // Erase b and c: their content bytes become holes (905 bytes
+    // Erase b and c: their content bytes become holes (949 bytes
     // each) inside the content region; the free gap does not grow.
     page.erase_cell(1);  // b
     page.erase_cell(1);  // c (shifted into slot 1)
     CHECK(page.cell_count() == 2);
     CHECK(string_of(page.leaf_cell(0).key) == "a");
     CHECK(string_of(page.leaf_cell(1).key) == "d");
-    CHECK(page.live_content_bytes() == 2 * (4 + 1 + 900));
+    CHECK(page.live_content_bytes() == 2 * (48 + 1 + 900));
     const std::uint16_t gap_before = page.free_space();
-    CHECK(gap_before == 4096 - 64 - 2 * 2 - 4 * (4 + 1 + 900));
+    CHECK(gap_before == 4096 - 64 - 2 * 2 - 4 * (48 + 1 + 900));
 
     // A 500-byte value does not fit in the gap (holes do not count)
     // but fits after compaction reclaims the holes.
     const auto ke = bytes_of("e");
     const std::vector<std::byte> big(500, std::byte{'z'});
-    CHECK(big.size() + 4 + 1 + kSlotSize > gap_before);
-    CHECK(page.insert_leaf_cell(2, ke, big));
+    CHECK(big.size() + 48 + 1 + kSlotSize > gap_before);
+    CHECK(page.insert_leaf_cell(2, whole_cell(ke, big)));
     CHECK(page.cell_count() == 3);
     CHECK(string_of(page.leaf_cell(0).key) == "a");
     CHECK(string_of(page.leaf_cell(1).key) == "d");
@@ -288,8 +327,7 @@ void erase_and_compact() {
 
 void internal_round_trip() {
     PageImage image;
-    TreePage::init(image, PageType::kInternal, 1,
-                   std::span<const std::byte>{});
+    TreePage::init(image, PageType::kInternal, 1, KeyDescriptor{});
     TreePage page(image);
     CHECK(page.type() == PageType::kInternal);
     CHECK(page.level() == 1);
@@ -299,8 +337,8 @@ void internal_round_trip() {
     CHECK(page.internal_cell(0).key.empty());
 
     const auto kk = bytes_of("k"), ka = bytes_of("a");
-    CHECK(page.insert_internal_cell(1, kk, 9));
-    CHECK(page.insert_internal_cell(1, ka, 7));  // shifts "k" to slot 2
+    CHECK(page.insert_internal_cell(1, KeyDescriptor{kk, kk.size(), 0}, 9));
+    CHECK(page.insert_internal_cell(1, KeyDescriptor{ka, ka.size(), 0}, 7));  // shifts "k" to slot 2
     CHECK(page.cell_count() == 3);
     CHECK(page.internal_cell(0).child == 5);
     CHECK(string_of(page.internal_cell(1).key) == "a");
@@ -316,10 +354,10 @@ void internal_round_trip() {
 
 void checksum_behaviour() {
     PageImage image;
-    TreePage::init(image, PageType::kLeaf, 0, std::span<const std::byte>{});
+    TreePage::init(image, PageType::kLeaf, 0, KeyDescriptor{});
     TreePage page(image);
     const auto k = bytes_of("key"), v = bytes_of("value");
-    CHECK(page.insert_leaf_cell(0, k, v));
+    CHECK(page.insert_leaf_cell(0, whole_cell(k, v)));
     page.seal_checksum();
     CHECK(TreePage::verify_checksum(image));
 

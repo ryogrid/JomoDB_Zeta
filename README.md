@@ -237,8 +237,9 @@ transactions and locking, the public API, and the REPL client.
 
 Key design points:
 
-- Keys are UTF-8 strings up to 1,024 bytes; values up to 4,025 bytes
-  (1,978 bytes guaranteed for any key on any leaf).
+- Keys and values are arbitrary byte arrays — no encoding (UTF-8 or
+  otherwise) is imposed on either. Size limits are configuration
+  driven (10 GiB each by default).
 - Public API: `jomodb::Db::open`, `Db::begin`, `Tx::put`, `Tx::get`,
   `Tx::delete_`, `Tx::scan_range`, `Tx::commit`, `Tx::rollback` —
   fallible calls return `std::expected<T, ErrorState>`, and the database handle is
