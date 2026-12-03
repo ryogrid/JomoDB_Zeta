@@ -657,9 +657,16 @@ std::expected<bool, ErrorState> leaf_is_empty(DbInner& inner,
 // ------------------------------------------------------------------
 
 std::expected<VacuumRoundResult, ErrorState> run_vacuum_round(
-    DbInner& inner) {
+    DbInner& inner, std::string_view trigger) {
     const internal::Config& cfg = inner.config();
     const auto started = std::chrono::steady_clock::now();
+    // The start line of 00 section 5.3, symmetric with the
+    // checkpoint task's: every round names its trigger
+    // (interval, garbage-share, delete-count, or manual),
+    // whether or not it finds work; the summary line below
+    // still only follows a round that did work.
+    inner.text_log().info(
+        "vacuum", "start (trigger=" + std::string(trigger) + ")");
     Round round{inner,
                 inner.oldest_active_snapshot(),
                 started + std::chrono::milliseconds(cfg.vacuum_max_ms),
@@ -961,8 +968,36 @@ void register_vacuum_task(DbInner& inner) {
     // scheduler's evaluation lock.
     const std::uint64_t dead_percent = cfg.vacuum_dead_percent_threshold;
     const std::uint64_t delete_threshold = cfg.vacuum_delete_threshold;
-    spec.run = [&inner](TaskTrigger) -> std::expected<TaskOutcome, ErrorState> {
-        auto round = run_vacuum_round(inner);
+    spec.run = [&inner, dead_percent, delete_threshold](TaskTrigger trigger)
+        -> std::expected<TaskOutcome, ErrorState> {
+        // The trigger name the round's start line carries (00
+        // section 5.3): the scheduler's TaskTrigger distinguishes
+        // interval / workload / requested; for a workload run the
+        // specific arm is re-evaluated here — the predicate's own
+        // terms, garbage share first — so the line names the arm
+        // that actually fired (a tie or a just-cleared predicate
+        // degrades to the other arm, never to a wrong claim of
+        // manual or interval).
+        std::string_view trigger_name = "manual";
+        if (trigger == TaskTrigger::kInterval) {
+            trigger_name = "interval";
+        } else if (trigger == TaskTrigger::kWorkload) {
+            const std::uint64_t total_bytes =
+                inner.page_count() * static_cast<std::uint64_t>(kPageSize);
+            const bool garbage_due =
+                dead_percent > 0 && total_bytes > 0 &&
+                inner.fsm().total_garbage_bytes() * 100 >=
+                    total_bytes * dead_percent;
+            const bool deletes_due =
+                delete_threshold > 0 &&
+                inner.committed_delete_count() -
+                        inner.vacuum_delete_baseline() >=
+                    delete_threshold;
+            trigger_name = garbage_due    ? "garbage-share"
+                           : deletes_due  ? "delete-count"
+                                          : "garbage-share";
+        }
+        auto round = run_vacuum_round(inner, trigger_name);
         if (!round) return std::unexpected(round.error());
         return round.value().did_work() ? TaskOutcome::kDidWork
                                         : TaskOutcome::kIdle;

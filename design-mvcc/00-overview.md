@@ -453,7 +453,7 @@ One event per line, fields separated by single spaces:
   characters. Lines below the configured `log.level` are not
   written.
 - Component tag in brackets: `db`, `recovery`, `checkpoint`,
-  `vacuum`, `wal`, `deadlock`.
+  `vacuum`, `wal`, `deadlock`, `scheduler`.
 - Message: free text, written for a human. Measurements are
   appended as `key=value` pairs so the lines stay greppable.
 - Keys and values written through the API are never logged at

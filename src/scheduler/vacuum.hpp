@@ -68,9 +68,12 @@ struct VacuumRoundResult {
 // oldest-live-snapshot. An error aborts the round; work
 // already logged stays logged (each page's rewrite is atomic
 // via its PageRewrite record), so a failed round is safe to
-// retry.
+// retry. `trigger` names what summoned the round (interval,
+// garbage-share, delete-count, manual) for the start line of
+// 00 section 5.3; direct callers (tests, maintenance entry
+// points) pass "manual".
 std::expected<VacuumRoundResult, ErrorState> run_vacuum_round(
-    DbInner& inner);
+    DbInner& inner, std::string_view trigger = "manual");
 
 // Replaces the scheduler's placeholder "vacuum" registration
 // with the real task (05 section 6): same name, interval from

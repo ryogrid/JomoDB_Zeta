@@ -5,81 +5,40 @@ for x86-64 Linux and AArch64 macOS.
 
 JomoDB stores key/value pairs in a single namespace on top of a
 concurrent B-link tree whose nodes are 4 KiB pages, managed by a
-Clock-eviction buffer pool. All access happens inside transactions
-(SS2PL No-Wait: Strong Strict 2Phase Locking with No-Wait conflict resolution), and a
-write-ahead log provides crash recovery. The database consists of
-exactly two files: the database file and its append-only WAL file
-(`<dbfile>.wal`, never truncated).
+Clock-eviction buffer pool. All access happens inside
+transactions: reads run against an MVCC snapshot, writes take
+strict two-phase locks that wait (with deadlock detection), and
+an ARIES write-ahead log with fuzzy checkpoints provides crash
+recovery. A database is a small family of files: the database
+file plus a sequence of WAL segment files (see
+[Files](#files)).
 
 ## Status
 
-The implementation is complete: all six phases of the plan in
-[`jomodb-design/09-implementation-plan.md`](jomodb-design/09-implementation-plan.md)
-are implemented and tested, and the post-plan Phase 7 (the
-torn-page rebuild, decision D8(b)) is implemented as well;
-progress is tracked in [`TODO.md`](TODO.md).
+The implementation is complete and tested. The original build
+(phases 0–8 of [`jomodb-design/`](jomodb-design/README.md)) is
+complete, and so is the *mvcc-and-super-enhance* round
+([`design-mvcc/`](design-mvcc/00-overview.md), progress in
+[`TODO-ENHANCE.md`](TODO-ENHANCE.md)), which replaced the
+concurrency control and recovery machinery:
 
-- Implementation language is C++23 (The build
-  setting, `CMAKE_CXX_STANDARD 23`). Earlier starts
-  in Mojo and in Rust were retired before implementation (the Mojo
-  standard library lacks threading primitives; both attempts remain
-  in the git history).
-- Phase 1 (the storage layer) is implemented: page format with
-  checksums and compaction, the disk manager, the Clock buffer pool,
-  the page allocator and meta page, and `Db::open` / `Db::shutdown`.
-- Phase 2 (the B-link tree) is implemented as the internal,
-  transaction-less layer: descent with move-right and latch
-  coupling, insert with splits and separator posting by re-descent,
-  root installation, delete without merge, and range scans.
-- Phase 3 (WAL and transactions) is implemented: the log manager
-  with its durable-watermark flush discipline, the WAL rule wired
-  into buffer-pool write-back, page LSN stamping, the striped key
-  lock manager, the transaction API (`Db::begin`,
-  `Tx::put/get/delete_/scan_range/commit/rollback`) with runtime
-  rollback from the write set, and recovery in `Db::open`
-  (analysis, redo, per-key undo) that ignores a torn WAL tail.
-  Single-threaded semantics are complete and covered by unit,
-  recovery, and kill -9 crash-harness tests.
-- Phase 4 (concurrency hardening) is implemented: the shared
-  structures were audited against the concurrency model (five
-  defects found and fixed during the audit, plus a sixth, F6,
-  during the pre-commit review; the audit is recorded in
-  `jomodb-design/01-architecture.md` section 3), and a
-  multithreaded concurrency suite (serializability-checked stress,
-  contention behaviour, buffer-pool fetch storms, concurrent
-  log-manager appenders/flushers) passes, including 100
-  consecutive stress runs and a ThreadSanitizer run with no data
-  races. A throughput benchmark lives in `bench/` with results
-  and a scaling analysis in `bench/RESULTS.md`.
-- Phase 5 (the REPL client) is implemented: `jomodb-cli` opens
-  or creates a database and runs a command session, covered by
-  scripted end-to-end tests that drive it over a pipe — the
-  documented example session, persistence across processes, and
-  a kill -9 smoke test.
-- Phase 6 (hardening) is implemented: hand-rolled WAL fuzzing
-  (random truncation/corruption of the log tail against the
-  recovery scanner and `Db::open`, plus codec mutation fuzzing),
-  public-API boundary tests (size limits, empty value,
-  single-entry database, multi-level growth, scan edges), a
-  graceful shutdown API (`Db::shutdown`, with a CHECKPOINT record
-  written to the WAL), and a
-  full-suite pass under AddressSanitizer + UndefinedBehaviorSanitizer
-  complementing the Phase 4 ThreadSanitizer run. One acceptance
-  item remains open through no fault of the code: the
-  disjoint-key benchmark's near-linear scaling (decision D15)
-  cannot be demonstrated on the development VM, whose shared
-  ~1.5-CPU quota saturates first — see `bench/RESULTS.md` and
-  `TODO.md`.
-- Phase 7 (torn-page rebuild, decision D8(b)) is implemented: if
-  `Db::open`'s recovery detects a torn DB page — including a torn
-  meta page — it automatically rebuilds a fresh DB file by
-  replaying the WAL's valid prefix (committed transactions only),
-  atomically swaps it in, and opens normally; the WAL is never
-  truncated or rotated. Covered by a dedicated test suite that
-  corrupts data, internal, and meta pages between opens, plus the
-  refusal cases (an emptied or missing WAL still fails the open
-  with a corruption error rather than fabricating an empty
-  database).
+- MVCC snapshot reads combined with strict 2PL writes, waiting
+  locks, and deadlock detection (was: SS2PL-NoWait).
+- ARIES recovery with fuzzy checkpoints, full page images
+  (FPI), and WAL truncation (was: a single append-only log,
+  never truncated, scanned from offset 0 at every start).
+- Overflow storage for keys and values too large for a leaf
+  cell; size limits are configuration-driven (was: fixed
+  in-page limits).
+- A free space map, background vacuum, and a background
+  scheduler thread that runs checkpoints, vacuum, and deadlock
+  sweeps.
+- A configuration file (`jomodb.conf`) read at open, and an
+  optional human-readable text log.
+
+Earlier starts in Mojo and in Rust were retired before
+implementation (the Mojo standard library lacks threading
+primitives; both attempts remain in the git history).
 
 ## Building and running
 
@@ -96,21 +55,21 @@ cmake --build build-release -j
 ./build-release/jomodb-bench                 # the throughput benchmark
 ```
 
-The test suite (CTest, 20 tests) covers the page/WAL codecs,
-the buffer pool, the B-link tree against a model, transactions,
-recovery and a kill -9 crash harness, the concurrency suite,
-WAL fuzzing, API boundary tests, graceful shutdown, and the
-scripted REPL end-to-end test. The throughput benchmark is a
-standalone binary, not a CTest test: it runs the disjoint-write,
-disjoint-read, and shared-write workloads at 1, 2, 4, and 8
-threads and prints the median committed ops/sec of three runs
-per configuration. Always benchmark the Release build — a Debug
-build's numbers (unoptimized code, assertions checked on every
-operation) say nothing about throughput. Recorded runs are in
+The test suite (CTest, 29 tests) covers the page/WAL codecs,
+the buffer pool, the B-link tree against a model, transactions
+and MVCC visibility, the lock manager and deadlock detection,
+ARIES recovery and a kill -9 crash harness, checkpoints and
+restart cases, overflow storage, the memory limit and spill,
+the free space map, vacuum, the scheduler, WAL fuzzing, API
+boundary tests, graceful shutdown, configuration parsing, and
+the scripted REPL end-to-end test. The throughput benchmark is
+a standalone binary, not a CTest test. Always benchmark the
+Release build — a Debug build's numbers (unoptimized code,
+assertions checked on every operation) say nothing about
+throughput. Recorded runs are in
 [`bench/RESULTS.md`](bench/RESULTS.md).
 
-Sanitizer passes, as run for Phase 4 (ThreadSanitizer) and
-Phase 6 (AddressSanitizer + UndefinedBehaviorSanitizer):
+Sanitizer passes:
 
 ```sh
 cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=Debug \
@@ -128,88 +87,35 @@ ctest --test-dir build-tsan -R "stress|contention|storm|log_concurrency"
 (ThreadSanitizer needs ASLR disabled for its shadow mapping on
 some kernels — e.g. run the test binaries under `setarch -R`.)
 
-## Formal verification (Lean 4)
-
-The repository also contains a Lean 4 port of the implementation
-under [`lean/JomoDB/`](lean/JomoDB/), written as an executable
-specification: same on-disk formats, same WAL procedures, same
-locking rules. The two implementations produce byte-identical
-database/WAL files and can open each other's databases
-(correspondence record: [`lean/PORTING.md`](lean/PORTING.md)).
-
-On top of the port, the [`lean/Proofs/`](lean/Proofs/) development
-machine-checks the two headline properties of the model, with no
-`sorry` and no axioms beyond Lean's standard three (`propext`,
-`Classical.choice`, `Quot.sound`):
-
-1. **Isolation** — every execution satisfies ANSI REPEATABLE READ:
-   no dirty reads, and re-reading a key a transaction has read
-   returns the same value unless the transaction itself wrote it.
-   Phantoms on range rescans are permitted by the statement — and
-   do occur in the implementation (pinned by a regression test).
-2. **Crash recovery** — after a crash at any point, recovery
-   restores exactly the committed state of the WAL's decodable
-   valid prefix, both for the checkpoint-restart path and for the
-   D8(b) rebuild-from-scratch path.
-
-Both theorems' literal first formulations turned out to be false
-and were refuted by machine-checked counterexamples; what is
-proved is the strongest true form of each (for Theorem A the
-original statement is kept in the source with the strongest true
-form proved alongside it; Theorem B's statement was amended to
-the proved form). The step from the proved model to the IO code
-rests on the port correspondence above; the model↔IO refinement
-layer itself remains open — three items in
-[`lean/TODO-PROOF.md`](lean/TODO-PROOF.md), all standing on the
-missing IO execution semantics for tree operations.
-
-Two parallel lines: `lean/` (summarized above) and `lean-2/`, a
-snapshot of an independently developed proof line (branch
-`openrouter-lene` at commit `4af2056c`, where its development
-continues; it packages the remaining refinement obligations into
-a single explicitly labelled assumption). A comparison of the two
-lines is in [`lean/proof-comparison.md`](lean/proof-comparison.md).
-
-Pointers: Japanese overviews for non-experts —
-[`lean/PROOF_ABSTRACT_JA.md`](lean/PROOF_ABSTRACT_JA.md) and
-[`lean-2/PROOF_ABSTRACT_JA.md`](lean-2/PROOF_ABSTRACT_JA.md);
-proof scale reports —
-[`lean/ProofScaleReport.md`](lean/ProofScaleReport.md)
-(40 proof files, 39,346 lines) and
-[`lean-2/ProofScaleReport.md`](lean-2/ProofScaleReport.md)
-(25 proof files, 33,129 lines); progress and the full audit
-trail — [`lean/TODO-PROOF.md`](lean/TODO-PROOF.md).
-
-```sh
-cd lean        # or: cd lean-2
-lake build                             # lean/: 197 jobs; lean-2/: 167 jobs
-lake env lean Proofs/AxiomAudit.lean   # lean/: 222 theorems; lean-2/: 260 entries — standard axioms only
-lake exe jomodb-test                   # 1,281,142 checks, 0 failures (both lines)
-```
-
 ## API summary
 
 The public header is [`include/jomodb/jomodb.hpp`](include/jomodb/jomodb.hpp);
-the full contract is
-[`jomodb-design/07-public-api.md`](jomodb-design/07-public-api.md).
+the contract is [`jomodb-design/07-public-api.md`](jomodb-design/07-public-api.md),
+with the enhanced semantics in [`design-mvcc/`](design-mvcc/00-overview.md).
 
 - `Db::open(filepath)` / `Db::open_with_options(filepath, Options)`
-  — create the two files if neither exists, otherwise open and
-  run recovery. Exactly one file present is `Error::Corrupt`.
-  `Options` carries `frame_count` (buffer pool size).
-- `Db::begin()` — start a transaction. `Db` is a copyable
-  handle, safe to share across threads. `Db::shutdown()` is the
-  only public termination operation and the graceful stop: it
-  refuses new transactions, aborts the active ones, verifies
-  none remain, flushes all dirty pages, syncs the DB file,
-  appends a CHECKPOINT record to the WAL certifying the
-  recovery point, and closes the files (idempotent on success;
-  a failed shutdown leaves the files open and may be retried).
-- `Tx::put(key, value)` / `Tx::get(key)` / `Tx::delete_(key)` /
-  `Tx::scan_range(start, end)` — the operations. `scan_range`
-  returns all entries with `start <= key < end` in ascending
-  order; an empty `end` is unbounded and an empty `start`
-  scans from the first key.
+  — create the database files if none exist, otherwise open and
+  run recovery. `Options` carries `frame_count` (buffer pool
+  size) and `config_path` (an explicit configuration file; see
+  [Configuration](#configuration)).
+- `Db::begin()` — start a transaction, stamped with the current
+  MVCC snapshot. `Db` is a copyable handle, safe to share across
+  threads. `Db::shutdown()` is the only public termination
+  operation and the graceful stop: it refuses new transactions,
+  stops the background scheduler, aborts the active
+  transactions, takes a final checkpoint, and closes the files
+  (idempotent on success; a failed shutdown leaves the files
+  open and may be retried).
+- `Tx::get(key)` / `Tx::scan_range(start, end)` — read the
+  transaction's snapshot. Reads take no key locks and never
+  block on a lock conflict. `scan_range` returns all entries
+  with `start <= key < end` in ascending order; an empty `end`
+  is unbounded and an empty `start` scans from the first key.
+- `Tx::put(key, value)` / `Tx::delete_(key)` — take the key's
+  exclusive lock, waiting if another transaction holds it, and
+  act on the latest state. A lock wait that ends as a deadlock
+  victim or by timeout rolls the transaction back and reports
+  `Error::TxAborted`.
 - `Tx::commit()` — append the Commit record and flush the WAL
   past it (the durability point), then release all locks.
   `Tx::rollback()` — append an Abort record, undo the write
@@ -219,21 +125,51 @@ the full contract is
   (`NotFound`, `TxAborted`, `TxNotActive`, `DbClosed`,
   `InvalidArgument`, `KeyTooLarge`, `ValueTooLarge`,
   `BufferFull`, `Io`, `Corrupt`) plus the OS error preserved
-  behind `Io`. A no-wait lock conflict
-  aborts the calling transaction and reports `TxAborted`;
-  `NotFound` and the validation errors leave it active.
-- Limits: keys up to 1,024 bytes; values up to 1,978 bytes
-  guaranteed for any key (per-operation values up to 4,025
-  bytes may fit, depending on the key and the target leaf —
-  see `jomodb-design/02-files-and-pages.md` section 5). An
+  behind `Io`. `NotFound` and the validation errors leave the
+  transaction active.
+- Limits: keys and values are arbitrary byte arrays, each up to
+  a configuration-driven maximum (10 GiB by default for both;
+  `storage.max_key_bytes` / `storage.max_value_bytes`). An
   empty value is legal and distinct from a missing key.
+
+## Configuration
+
+The library reads a flat `key = value` configuration file at
+open: an explicit path from `Options::config_path` if given,
+else `<db file path>.conf` next to the database file if it
+exists, else the compiled-in defaults. The repository ships
+[`jomodb.conf`](jomodb.conf) with every key present at its
+default and explained by a comment — copy it next to a database
+file and edit the copy. An unknown or malformed key is a
+startup error naming the file and line; nothing is silently
+ignored. Keys cover, among others, the storage size limits
+above, the WAL segment size, checkpoint and vacuum triggers,
+the lock wait timeout, the transaction memory limit below, and
+the text log.
+
+The text log is an optional human-readable operations log
+(open/recovery summaries, checkpoint and vacuum runs, deadlock
+victims). It is not the WAL: nothing reads it back and it plays
+no part in durability. It is disabled by default and enabled
+through the `log.*` keys (`log.file`, `log.level`, rotation
+limits).
 
 ## Design
 
-The full design and implementation plan live in
-[`jomodb-design/`](jomodb-design/README.md): architecture, file and
-page formats, the B-link tree, the buffer pool, WAL and recovery,
-transactions and locking, the public API, and the REPL client.
+Two design sets live in this repository:
+
+- [`jomodb-design/`](jomodb-design/README.md) — the original
+  design: architecture, file and page formats, the B-link tree,
+  the buffer pool, the public API, and the REPL client. It
+  remains the specification of everything the enhancement round
+  does not touch.
+- [`design-mvcc/`](design-mvcc/00-overview.md) — the
+  *mvcc-and-super-enhance* design: the overview and component
+  map (00), MVCC and 2PL (01), deadlock detection (02), the WAL,
+  checkpoints, and the meta page (03), ARIES recovery (04),
+  vacuum and the free space map (05), overflow storage (06),
+  and the transaction memory limit and spill (07). Where the
+  two sets disagree, `design-mvcc/` wins.
 
 Key design points:
 
@@ -244,17 +180,83 @@ Key design points:
   `Tx::delete_`, `Tx::scan_range`, `Tx::commit`, `Tx::rollback` —
   fallible calls return `std::expected<T, ErrorState>`, and the database handle is
   safe to share across threads.
-- Concurrency control: SS2PL-NoWait. A transaction that hits a lock
-  conflict is rolled back immediately and reports an error.
+- Concurrency control: MVCC snapshot reads plus strict 2PL for
+  writes. A transaction reads a fixed snapshot (the last commit
+  timestamp at its begin) without locking, so reads are
+  repeatable and never dirty. Writers lock keys exclusively and
+  hold the locks to the end of the transaction; a conflicting
+  request waits, subject to deadlock detection and a lock wait
+  timeout. The resulting isolation is snapshot isolation:
+  concurrent transactions can exhibit write skew, which the
+  design accepts and documents (`design-mvcc/01`).
+- Recovery: ARIES. The WAL carries physiological update
+  records, compensation log records (CLR) for undo, and a full
+  page image (FPI) for the first modification of a page after
+  each checkpoint. Checkpoints are fuzzy — foreground work
+  continues while one runs — and record the active transaction
+  table and dirty page table; afterwards the log prefix they
+  make unnecessary is truncated away.
+- Fast restart: two meta pages inside the DB file (written
+  alternately, each generation CRC-protected) persist the
+  restart point. A cleanly shut-down database reopens by
+  verifying a single checkpoint record; after a crash,
+  recovery analysis starts from the last completed
+  checkpoint's begin point and reads only the retained log
+  tail — never the whole log.
+- Large keys and values: a key or value too large for a leaf
+  cell is held in a chain of overflow pages referenced from the
+  cell; `Tx::get` still returns the value whole. Oversized keys
+  index by a stored prefix plus their chain.
+- Transaction memory: staged writes are charged against a soft
+  limit over all live transactions (256 MiB by default,
+  `memory.transaction_limit_bytes`). Payloads that do not fit
+  are staged in a per-transaction spill file instead of memory
+  and applied at commit; no transaction fails for memory alone.
+  Only payloads of at least 1 MiB are spill-eligible — smaller
+  payloads always stay in memory, still charged to the budget.
+- Space reuse: a free space map tracks reusable space per page
+  (in-memory derived state: snapshotted into the WAL as
+  FsmSnapshot records at checkpoints and re-derived by a
+  reachability walk at open), and vacuum — run by the
+  background scheduler — reclaims versions no live snapshot
+  can still see and returns emptied pages to the map.
+- Background work: one scheduler thread per open `Db` runs the
+  checkpoint, vacuum, and deadlock-sweep tasks on configured
+  time and workload triggers. The thread starts only when some
+  task has a live trigger; with every trigger disabled no
+  thread runs, and maintenance can still be driven manually.
 - C++ standard library (including the STL) only; no third-party
   libraries. ISO C++ has no fsync, so file I/O goes through POSIX
   file descriptors (`::pread` / `::pwrite` / `::fsync`) behind the
   disk manager.
 
+### Files
+
+A database at `filepath` is a small file family:
+
+- `filepath` — the database file: 4 KiB pages holding the two
+  meta pages, the B-link tree, and overflow chains. (The free
+  space map is not stored here: it is derived state, carried
+  in the WAL as checkpoint snapshots — see below.)
+- `filepath.wal.NNNNNNNNNN` — the WAL segment files. An LSN is
+  a byte offset in the logical stream the segments concatenate;
+  a checkpoint deletes whole segments below its truncation
+  bound, so several segment files commonly exist at once.
+- `filepath.conf` — the optional configuration file (above).
+- A configured text log file (plus its rotations), and a
+  transient `filepath.spill.<txid>` file for each transaction
+  currently spilling staged writes; spill files are removed at
+  the transaction's end and are never recovery input.
+
+Source layout: the public header is the only file under
+`include/`; the implementation is organised by component under
+`src/` (`core`, `common`, `storage`, `tree`, `wal`, `recovery`,
+`tx`, `scheduler`, `cli`).
+
 ## REPL client
 
-`jomodb-cli <dbfile>` opens (or creates) a database and starts a
-command session:
+`jomodb-cli [--config <file>] <dbfile>` opens (or creates) a
+database and starts a command session:
 
 ```
 $ jomodb-cli /tmp/fruit.db
@@ -285,15 +287,19 @@ for the full specification.
 
 ## Known limitations (by design)
 
-- The WAL file grows without bound (no truncation, no checkpoints).
-- A torn database page after a power loss is detected by checksum
-  and rebuilt at open by replaying the WAL — but only up to the
-  WAL's valid prefix: if the WAL itself is empty or missing, the
-  open still fails with a corruption error rather than fabricating
-  an empty database, and a checksum failure during normal
-  operation (after a successful open) is reported, not rebuilt.
-- `scan_range` may observe phantoms under concurrent writers (no
-  snapshot is provided).
+- Snapshot isolation is not serializability: two concurrent
+  transactions can commit a write skew (each reads a snapshot
+  the other's writes would have changed). This is the
+  documented semantics of `design-mvcc/01`, not a defect.
+- One key's retained version chain must fit in one leaf page.
+  A `put` that would grow a chain past that bound fails with
+  `Error::BufferFull` until vacuum reclaims the dead versions
+  (vacuum is periodic, so a hot key updated in a tight loop can
+  hit the bound between vacuum rounds).
+- A torn database page after a power loss is repaired at open
+  only when a full page image for it survives in the retained
+  WAL; otherwise the open fails with a corruption error rather
+  than fabricating data.
 - One `Db`, one process: the database files are not locked
   against other processes, and opening the same database from
   two processes is outside the design's scope.

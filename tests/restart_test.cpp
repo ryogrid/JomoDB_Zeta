@@ -5,6 +5,14 @@
 //   - graceful restart takes the fast path: analysis of a
 //     cleanly shut-down database reports fast_path and a scan
 //     start at the shutdown checkpoint, never LSN 0.
+//   - recovery summary line (00 section 5.3): a clean reopen
+//     reports analysis_bytes=0 (the fast path read only the
+//     one checkpoint record, 04 section 8); a crash reopen
+//     reports the seeded scan's coverage and its redo/undo
+//     counts.
+//   - seeded torn tail: garbage after the last valid record
+//     ends the seeded scan there — the valid log end is the
+//     last valid record, not the stream end.
 //   - crash restart: a frozen mid-session state recovers its
 //     committed prefix and drops its loser.
 //   - crash during recovery: recovery is idempotent — the same
@@ -25,6 +33,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <map>
 #include <optional>
 #include <string>
@@ -566,10 +575,224 @@ void torn_page_without_page_image() {
     cleanup(base3);
 }
 
+void write_text_file(const std::string& path, const std::string& text) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    CHECK(out.good());
+    out << text;
+}
+
+std::string read_text_file(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return "";
+    return {std::istreambuf_iterator<char>(in),
+            std::istreambuf_iterator<char>()};
+}
+
+// The value of `key=` on the LAST text-log line carrying `tag`
+// (e.g. the last "[recovery]" line), parsed as an integer.
+std::optional<long> log_value(const std::string& text,
+                              const std::string& tag,
+                              const std::string& key) {
+    const std::size_t line = text.rfind(tag);
+    if (line == std::string::npos) return std::nullopt;
+    const std::size_t at = text.find(key + "=", line);
+    if (at == std::string::npos) return std::nullopt;
+    return std::strtol(text.c_str() + at + key.size() + 1, nullptr, 10);
+}
+
+// ----------------------------------------------------------------
+// Recovery summary line (00 section 5.3) and the fast path's
+// read bound (04 section 8): after a clean shutdown over a
+// large retained log, the reopening open emits ONE [recovery]
+// line whose analysis_bytes is 0 — the fast path verified the
+// meta-named EndCheckpoint by a direct positioned read plus
+// the stream-size check and scanned no log body at all. After
+// a crash, the same line reports the seeded scan's coverage
+// and the redo/undo counts of the recovery that ran.
+// ----------------------------------------------------------------
+void recovery_summary_line() {
+    // Clean shutdown → fast path.
+    const std::string base = scratch_path("summary");
+    cleanup(base);
+    ::unlink((base + ".conf").c_str());
+    ::unlink((base + ".log").c_str());
+    const std::string log_path = base + ".log";
+    write_text_file(base + ".conf",
+                    "log.file = " + log_path + "\n"
+                    "checkpoint.interval_seconds = 0\n"
+                    "checkpoint.wal_threshold_bytes = 0\n"
+                    "vacuum.interval_seconds = 0\n"
+                    "vacuum.dead_percent_threshold = 0\n"
+                    "vacuum.delete_threshold = 0\n");
+    {
+        auto db = Db::open(base);
+        CHECK(db.has_value());
+        if (!db) return;
+        for (int i = 0; i < 40; ++i) {
+            char key[16];
+            std::snprintf(key, sizeof(key), "key%02d", i);
+            commit_kv(db.value(), key, "value");
+        }
+        CHECK(db.value().shutdown().has_value());
+    }
+    {
+        auto db = Db::open(base);
+        CHECK(db.has_value());
+        if (!db) return;
+        CHECK(committed_get(db.value(), "key07") == "value");
+        CHECK(db.value().shutdown().has_value());
+    }
+    {
+        const std::string text = read_text_file(log_path);
+        // Exactly one [recovery] line: the create emitted none,
+        // the reopening open emitted its summary.
+        std::size_t occurrences = 0;
+        for (std::size_t pos = 0;
+             (pos = text.find("[recovery]", pos)) != std::string::npos;
+             pos += 10) {
+            ++occurrences;
+        }
+        CHECK(occurrences == 1);
+        auto restart = log_value(text, "[recovery]", "restart_lsn");
+        auto bytes = log_value(text, "[recovery]", "analysis_bytes");
+        auto redo = log_value(text, "[recovery]", "redo_count");
+        auto undo = log_value(text, "[recovery]", "undo_count");
+        CHECK(restart && *restart > 0);
+        CHECK(bytes && *bytes == 0);  // the fast path scans nothing
+        CHECK(redo && *redo == 0);
+        CHECK(undo && *undo == 0);
+    }
+    cleanup(base);
+    ::unlink((base + ".conf").c_str());
+    ::unlink((base + ".log").c_str());
+
+    // Crash → seeded recovery with a loser to undo.
+    const std::string base2 = scratch_path("summarycrash");
+    const std::string copy = scratch_path("summarycrash-copy");
+    cleanup(base2);
+    cleanup(copy);
+    ::unlink((copy + ".conf").c_str());
+    ::unlink((copy + ".log").c_str());
+    const std::string copy_log = copy + ".log";
+    write_text_file(copy + ".conf",
+                    "log.file = " + copy_log + "\n"
+                    "checkpoint.interval_seconds = 0\n"
+                    "checkpoint.wal_threshold_bytes = 0\n"
+                    "vacuum.interval_seconds = 0\n"
+                    "vacuum.dead_percent_threshold = 0\n"
+                    "vacuum.delete_threshold = 0\n");
+    {
+        auto db = Db::open(base2);
+        CHECK(db.has_value());
+        if (!db) return;
+        commit_kv(db.value(), "stay", "1");
+        auto loser = db.value().begin();
+        CHECK(loser.has_value());
+        if (!loser) return;
+        CHECK(loser.value().put("ghost", bytes_of("boo")).has_value());
+        // A later commit flushes the loser's records into the
+        // frozen log.
+        commit_kv(db.value(), "stay", "2");
+        copy_db_files(base2, copy);
+    }
+    {
+        auto db = Db::open(copy);
+        CHECK(db.has_value());
+        if (!db) return;
+        CHECK(committed_get(db.value(), "stay") == "2");
+        CHECK(committed_get(db.value(), "ghost") == std::nullopt);
+        CHECK(db.value().shutdown().has_value());
+    }
+    {
+        const std::string text = read_text_file(copy_log);
+        auto restart = log_value(text, "[recovery]", "restart_lsn");
+        auto bytes = log_value(text, "[recovery]", "analysis_bytes");
+        auto redo = log_value(text, "[recovery]", "redo_count");
+        auto undo = log_value(text, "[recovery]", "undo_count");
+        CHECK(restart && *restart > 0);
+        CHECK(bytes && *bytes > 0);   // the seeded scan covered the tail
+        CHECK(redo && *redo > 0);     // history was repeated
+        CHECK(undo && *undo == 1);    // exactly the one loser
+    }
+    cleanup(base2);
+    cleanup(copy);
+    ::unlink((copy + ".conf").c_str());
+    ::unlink((copy + ".log").c_str());
+}
+
+// ----------------------------------------------------------------
+// Seeded torn tail: garbage appended after the last valid
+// record of a crashed session's log. The seeded scan (from the
+// meta-named checkpoint's begin LSN) must stop at the garbage:
+// analysis reports the valid end at the last valid record, and
+// the reopened database holds exactly the committed prefix.
+// ----------------------------------------------------------------
+void seeded_torn_tail() {
+    const std::string base = scratch_path("torntail");
+    const std::string copy = scratch_path("torntail-copy");
+    cleanup(base);
+    cleanup(copy);
+    {
+        auto db = Db::open(base);
+        CHECK(db.has_value());
+        if (!db) return;
+        commit_kv(db.value(), "a", "1");
+        CHECK(db.value().shutdown().has_value());
+    }
+    std::uint64_t valid_end = 0;
+    {
+        auto db = Db::open(base);
+        CHECK(db.has_value());
+        if (!db) return;
+        commit_kv(db.value(), "tail", "kept");
+        copy_db_files(base, copy);
+        auto reader = LogReader::open(copy, kLogSegmentSize);
+        CHECK(reader.has_value());
+        if (reader) valid_end = reader.value().stream_size();
+    }
+    CHECK(segment_files(copy).size() == 1);
+    // Append garbage past the last valid record.
+    {
+        const std::string segment = copy + ".wal.0000000001";
+        std::vector<std::byte> bytes = read_whole_file(segment);
+        CHECK(bytes.size() == valid_end);
+        for (int i = 0; i < 37; ++i) {
+            bytes.push_back(static_cast<std::byte>(0xA5 + i));
+        }
+        write_whole_file(segment, bytes);
+    }
+    {
+        auto reader = LogReader::open(copy, kLogSegmentSize);
+        CHECK(reader.has_value());
+        if (!reader) return;
+        const MetaPage meta = read_meta_selection(copy).meta;
+        CHECK(!meta.clean_shutdown ||
+              reader.value().stream_size() != meta.log_end_at_shutdown);
+        auto analysis = analyze_log(reader.value(), meta);
+        CHECK(analysis.has_value());
+        if (analysis) {
+            CHECK(!analysis.value().fast_path);
+            CHECK(analysis.value().valid_log_end == valid_end);
+        }
+    }
+    {
+        auto db = Db::open(copy);
+        CHECK(db.has_value());
+        if (!db) return;
+        CHECK(committed_get(db.value(), "a") == "1");
+        CHECK(committed_get(db.value(), "tail") == "kept");
+        CHECK(db.value().shutdown().has_value());
+    }
+    cleanup(base);
+    cleanup(copy);
+}
+
 }  // namespace
 
 int main() {
     graceful_restart_fast_path();
+    recovery_summary_line();
+    seeded_torn_tail();
     crash_restart();
     crash_during_recovery_idempotent();
     torn_meta_one_copy();

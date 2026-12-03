@@ -2,10 +2,9 @@
 
 // JomoDB — a simple embedded on-disk key-value store.
 //
-// The design documents under `jomodb-design/` are the specification.
-// Implementation follows the phase plan in
-// `jomodb-design/09-implementation-plan.md`; progress is tracked in
-// `TODO.md`.
+// The design documents under `jomodb-design/` are the specification;
+// where the enhanced design under `design-mvcc/` disagrees with
+// them, `design-mvcc/` wins.
 //
 // Surface: the error taxonomy and the `std::expected` return
 // type (07-public-api.md section 3), `Db::open` / `Db::shutdown`
@@ -51,7 +50,7 @@ enum class Error {
     InvalidArgument, // Empty key, start/end misuse
     KeyTooLarge,     // Key longer than the storable key limit
     ValueTooLarge,   // Value longer than the applicable limit
-    BufferFull,      // No evictable buffer pool frame; the transaction was rolled back
+    BufferFull,      // No evictable buffer pool frame; the transaction was rolled back. Also the designated error when one key's version chain no longer fits in a single leaf page (design-mvcc/01 section 3.3) — vacuum reclaims the space
     Io,              // A file operation failed
     Corrupt,         // Checksum failure / inconsistent files
 };
@@ -164,14 +163,18 @@ class Db {
     std::expected<Tx, ErrorState> begin() const;
 
     // Graceful shutdown (07-public-api.md section 1) — the only
-    // public termination operation (decision D17): enter the
-    // closing state so no new transaction can begin, abort every
-    // active transaction, verify that none remains active, write
-    // back all dirty pages and sync the DB file, then append a
-    // CHECKPOINT record to the WAL and flush the WAL, and
-    // finally close both files. A successful shutdown is
-    // idempotent; a failed one reports the first error
-    // encountered, leaves the files open, and may be retried.
+    // public termination operation (decision D17): stop the
+    // background scheduler, enter the
+    // closing state so no new transaction can begin, abort every active transaction,
+    // verify that none remains active, then run a final
+    // checkpoint (design-mvcc/03 section 4) — which writes back
+    // all dirty pages, syncs the DB file, and appends the
+    // Begin/End checkpoint records to the WAL — followed by a
+    // final meta-page write that sets the clean-shutdown flag
+    // and records the log end, and finally close the files. A
+    // successful shutdown is idempotent; a failed one reports
+    // the first error encountered, leaves the files open, and
+    // may be retried.
     // After shutdown, begin() and every Tx operation return
     // Error::DbClosed. If the last handle is destroyed without a
     // successful shutdown, an internal close protocol runs

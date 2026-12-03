@@ -45,6 +45,10 @@
 //     make its inserts visible or its deletes effective, and
 //     the unit-level checks pin when an aborted outcome may
 //     be dropped at all (round-start set + complete pass).
+//   - the start line (00 section 5.3): every round opens with
+//     a [vacuum] start line naming its trigger (manual for
+//     run_task_now and direct rounds, garbage-share for a
+//     workload-summoned round).
 //
 // Suites alternate Db (public, for transactions) and DbInner
 // (internal, for the FSM / scheduler / vacuum entry points)
@@ -1438,6 +1442,84 @@ void status_outcome_drop_rule() {
     }
 }
 
+// ------------------------------------------------------------------
+// Start line (00 section 5.3): every round — scheduler-driven
+// or direct — opens with a [vacuum] start line naming its
+// trigger, symmetric with the checkpoint task's start line;
+// the summary line still follows a productive round.
+// ------------------------------------------------------------------
+void start_line_names_trigger() {
+    // Manual: run_task_now and a direct round both report
+    // trigger=manual.
+    const std::string base = scratch_path("startline");
+    cleanup(base);
+    const std::string log_path = base + ".log";
+    {
+        internal::LoadedConfig loaded;
+        loaded.config.vacuum_interval_seconds = 0;
+        loaded.config.vacuum_dead_percent_threshold = 0;
+        loaded.config.vacuum_delete_threshold = 0;
+        loaded.config.log_file = log_path;
+        auto inner = DbInner::create(base, Options{.frame_count = 64},
+                                     loaded);
+        CHECK(inner.has_value());
+        if (!inner) return;
+        DbInner& in = *inner.value();
+        auto ran = in.scheduler().run_task_now("vacuum");
+        CHECK(ran.has_value());
+        auto round = run_vacuum_round(in);
+        CHECK(round.has_value());
+        CHECK(in.shutdown().has_value());
+    }
+    {
+        const std::string text = read_text_file(log_path);
+        std::size_t occurrences = 0;
+        for (std::size_t pos = 0;
+             (pos = text.find("[vacuum] start (trigger=manual)", pos)) !=
+                 std::string::npos;
+             pos += 10) {
+            ++occurrences;
+        }
+        CHECK(occurrences == 2);  // run_task_now + the direct round
+    }
+    cleanup(base);
+
+    // Garbage-share: with the interval disabled and the delete
+    // arm parked, a garbage-heavy workload can only be summoned
+    // by the garbage-share arm, and the start line says so.
+    const std::string base2 = scratch_path("startshare");
+    cleanup(base2);
+    const std::string conf2 = base2 + ".test.conf";
+    const std::string log2 = base2 + ".log";
+    write_text_file(conf2,
+                    "vacuum.interval_seconds = 0\n"
+                    "vacuum.dead_percent_threshold = 1\n"
+                    "vacuum.delete_threshold = 100000000\n"
+                    "vacuum.max_pages = 10000\n"
+                    "vacuum.max_ms = 5000\n"
+                    "log.file = " +
+                        log2 + "\n");
+    {
+        auto db = Db::open_with_options(
+            base2, Options{.config_path = conf2});
+        CHECK(db.has_value());
+        if (!db) return;
+        for (int i = 0; i < 35; ++i) {
+            commit_put(db.value(), "J",
+                       bytes_of("j" + std::to_string(i)));
+        }
+        CHECK(wait_until(
+            [&] {
+                return read_text_file(log2).find(
+                           "[vacuum] start (trigger=garbage-share)") !=
+                       std::string::npos;
+            },
+            30000));
+        CHECK(db.value().shutdown().has_value());
+    }
+    cleanup(base2);
+}
+
 }  // namespace
 
 int main() {
@@ -1455,6 +1537,7 @@ int main() {
     aggregate_ranking();
     commit_phase1_failure_stays_invisible();
     status_outcome_drop_rule();
+    start_line_names_trigger();
     if (failures == 0) {
         std::printf("vacuum_test: all checks passed\n");
         return 0;

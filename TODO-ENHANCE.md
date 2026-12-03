@@ -102,6 +102,6 @@ instruction — its first incarnation pointed at the openrouter-lene line).
 
 ## Phase 4 — finish
 
-- [ ] README.md updated (concise; new features, config)
-- [ ] Full gates: ctest all green on Linux; new suites for Phases 1–3
-- [ ] Final independent review of the whole branch diff
+- [x] README.md updated (concise; new features, config)
+- [x] Full gates: ctest all green on Linux; new suites for Phases 1–3
+- [x] Final independent review of the whole branch diff

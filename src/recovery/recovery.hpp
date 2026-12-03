@@ -110,11 +110,23 @@ std::expected<LogAnalysis, ErrorState> analyze_log(const LogReader& reader,
 std::expected<std::optional<std::pair<Lsn, LogRecord>>, ErrorState>
 find_last_end_checkpoint(const LogReader& reader);
 
+// What one run_recovery pass did, reported to the caller for
+// the text-log recovery summary of 00 section 5.3.
+struct RecoveryResult {
+    // Records redo actually applied: a record counts when the
+    // pageLSN test admitted it and its image/spans were
+    // installed (records the test skipped — already reflected
+    // in the page — do not count).
+    std::uint64_t redo_count = 0;
+    // Loser transactions whose undo the pass completed (the
+    // ATT entries analysis left in Running or Aborting).
+    std::uint64_t undo_count = 0;
+};
+
 // Redo + undo + the recovery-end checkpoint, against a
 // constructed DbInner whose log manager starts at
 // analysis.valid_log_end. Not called on the fast path.
-std::expected<void, ErrorState> run_recovery(DbInner& inner,
-                                             const LogReader& reader,
-                                             const LogAnalysis& analysis);
+std::expected<RecoveryResult, ErrorState> run_recovery(
+    DbInner& inner, const LogReader& reader, const LogAnalysis& analysis);
 
 }  // namespace jomodb

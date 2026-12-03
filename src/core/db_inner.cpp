@@ -251,7 +251,7 @@ DbInner::DbInner(DiskManager&& disk_manager, std::size_t frame_count,
         return 0;
     });
     locks.set_event_fn([this](std::string_view message) {
-        text_log_.warn("lock", message);
+        text_log_.warn("deadlock", message);
     });
 }
 
@@ -641,10 +641,17 @@ std::expected<std::shared_ptr<DbInner>, ErrorState> DbInner::open_existing(
                                          meta.page_count);
     }
 
-    // Analysis (04 section 2–3): from the meta page's checkpoint,
-    // never a blind rescan of the whole log when a checkpoint
-    // exists. Also finds the valid prefix end the log manager
-    // resumes appending at.
+    // Analysis (04 sections 4.1 and 8): the EndCheckpoint the
+    // meta page names is verified by a direct positioned read
+    // at its LSN; on the clean-shutdown fast path that record
+    // and the stream size are all that is read, and otherwise
+    // the seeded scan runs from that checkpoint's begin LSN to
+    // the torn tail, which is also where the valid log end
+    // comes from — the retained log before the begin LSN is
+    // never walked. Only a database with no usable checkpoint
+    // is scanned from the retained log's start. Analysis also
+    // finds the valid prefix end the log manager resumes
+    // appending at.
     auto analysis = analyze_log(reader.value(), meta);
     if (!analysis) {
         return std::unexpected(analysis.error());
@@ -677,12 +684,14 @@ std::expected<std::shared_ptr<DbInner>, ErrorState> DbInner::open_existing(
         inner->fsm().install(std::move(fsm_snapshot).value());
     }
 
+    RecoveryResult recovery_counts;
     if (!analysis.value().fast_path) {
         auto recovered =
             run_recovery(*inner, reader.value(), analysis.value());
         if (!recovered) {
             return std::unexpected(recovered.error());
         }
+        recovery_counts = recovered.value();
         if (ladder) {
             // The ladder promises both meta copies rewritten
             // (03 section 6.5): the recovery-end checkpoint's
@@ -693,6 +702,21 @@ std::expected<std::shared_ptr<DbInner>, ErrorState> DbInner::open_existing(
                 return std::unexpected(republished.error());
             }
         }
+    }
+    // The recovery summary of 00 section 5.3: one line per open,
+    // on the fast path too (its counts are zero and analysis
+    // covered no log bytes — the directly read checkpoint
+    // record of 04 section 8 is the whole of its work).
+    {
+        const LogAnalysis& a = analysis.value();
+        const std::uint64_t analysis_bytes =
+            a.fast_path ? 0 : a.valid_log_end - a.scan_start_lsn;
+        inner->text_log().info(
+            "recovery",
+            "recovered restart_lsn=" + std::to_string(a.redo_start_lsn) +
+                " analysis_bytes=" + std::to_string(analysis_bytes) +
+                " redo_count=" + std::to_string(recovery_counts.redo_count) +
+                " undo_count=" + std::to_string(recovery_counts.undo_count));
     }
 
     // The open-time FSM correction (05 section 7): rebuild the

@@ -267,8 +267,10 @@ std::expected<PageGuard, ErrorState> fetch_for_recovery(DbInner& inner,
 // past the record, the disk image is at least as new and nothing
 // happens; a torn or missing page is filled from the record via
 // load_image. The installed page is stamped with the record's
-// LSN.
-std::expected<void, ErrorState> install_page_image(DbInner& inner, Lsn lsn,
+// LSN. Returns true when the image was installed, false when the
+// pageLSN test skipped the record (the redo counter of
+// RecoveryResult counts only installations).
+std::expected<bool, ErrorState> install_page_image(DbInner& inner, Lsn lsn,
                                                    const LogRecord& record) {
     std::optional<PageGuard> guard;
     auto fetched = inner.pool.fetch(record.page_id, LatchMode::kWrite);
@@ -276,43 +278,45 @@ std::expected<void, ErrorState> install_page_image(DbInner& inner, Lsn lsn,
         guard = std::move(fetched.value());
     } else {
         auto loaded = inner.pool.load_image(record.page_id, record.page_image);
-        if (!loaded) return fail_like<void>(loaded);
+        if (!loaded) return fail_like<bool>(loaded);
         guard = std::move(loaded.value());
     }
-    if (TreePage::page_lsn_of(guard->bytes()) >= lsn) return {};
+    if (TreePage::page_lsn_of(guard->bytes()) >= lsn) return false;
     const auto bytes = guard->bytes();
     std::copy(record.page_image.begin(), record.page_image.end(),
               const_cast<std::byte*>(bytes.data()));
     TreePage(guard->bytes()).set_page_lsn(lsn);
     guard->mark_dirty();
     inner.pool.note_page_record(record.page_id, lsn);
-    return {};
+    return true;
 }
 
 // Applies one Update/CLR record to its page in the forward
 // direction, gated by the pageLSN test (04 section 5): a page
-// already stamped at or past the record needs nothing.
-std::expected<void, ErrorState> apply_forward(DbInner& inner, Lsn lsn,
+// already stamped at or past the record needs nothing. Returns
+// true when the record was applied, false when the test
+// skipped it.
+std::expected<bool, ErrorState> apply_forward(DbInner& inner, Lsn lsn,
                                               const LogRecord& record) {
     if (record.type == LogRecordType::kPageImage ||
         record.type == LogRecordType::kPageRewrite) {
         return install_page_image(inner, lsn, record);
     }
     auto guard = fetch_for_recovery(inner, record.page_id);
-    if (!guard) return fail_like<void>(guard);
+    if (!guard) return fail_like<bool>(guard);
     TreePage page(guard.value().bytes());
-    if (page.page_lsn() >= lsn) return {};
+    if (page.page_lsn() >= lsn) return false;
     PageImage current;
     const auto bytes = guard.value().bytes();
     std::copy(bytes.begin(), bytes.end(), current.begin());
     auto spliced = splice_spans(current, record, /*forward=*/true);
-    if (!spliced) return fail_like<void>(spliced);
+    if (!spliced) return fail_like<bool>(spliced);
     std::copy(spliced.value().begin(), spliced.value().end(),
               const_cast<std::byte*>(bytes.data()));
     TreePage(guard.value().bytes()).set_page_lsn(lsn);
     guard.value().mark_dirty();
     inner.pool.note_page_record(record.page_id, lsn);
-    return {};
+    return true;
 }
 
 // Appends one record for a transaction during recovery undo,
@@ -678,37 +682,27 @@ std::expected<LogAnalysis, ErrorState> analyze_log(const LogReader& reader,
         return std::unexpected(ErrorState{Error::Corrupt});
     }
 
-    // The prefix walk: the stream is valid only up to the first
-    // undecodable record (a torn tail or mid-stream damage ends
-    // it — bytes beyond the break are not part of the log,
-    // however plausible they look). The EndCheckpoint the meta
-    // page names is adopted only if this walk reaches it as a
-    // decodable record: a checkpoint beyond a break cannot be
-    // substantiated by the log, and analysis then falls back to
-    // an unseeded scan of the valid prefix.
-    Lsn prefix_end = prefix_start;
-    bool named_in_prefix = false;
-    {
-        auto scanner = reader.scanner_from(prefix_start);
-        for (;;) {
-            auto item = scanner.next();
-            if (!item) return std::unexpected(item.error());
-            if (!item.value()) break;
-            prefix_end =
-                item.value()->lsn + item.value()->decoded.total_length;
-            if (item.value()->lsn == meta.last_checkpoint_lsn &&
-                item.value()->decoded.record.type ==
-                    LogRecordType::kEndCheckpoint) {
-                named_in_prefix = true;
-            }
-        }
-    }
-    analysis.valid_log_end = prefix_end;
-
-    // Read the EndCheckpoint the meta page names (known to be
-    // inside the valid prefix now, so the direct read is sound).
+    // The EndCheckpoint the meta page names. How it is
+    // substantiated depends on the path (04 sections 4.1 and 8):
+    //
+    //   * Clean-shutdown fast path (section 8): the record is
+    //     verified by a DIRECT positioned read at its LSN —
+    //     CRC-checked by the codec — together with the
+    //     stream-size check, and nothing else is read: no other
+    //     log record, no data page.
+    //   * The general path: a bounded walk from the retained
+    //     log's start steps record to record only until it has
+    //     stepped over the named record (the walk stops there;
+    //     the truncation bound keeps the named checkpoint
+    //     within a segment or so of the log start). The walk
+    //     does NOT find the valid log end — that is the seeded
+    //     scan's job, below — it only establishes that the
+    //     checkpoint lies inside the valid prefix: a checkpoint
+    //     beyond a break (torn or damaged bytes before it)
+    //     cannot be substantiated, and analysis then falls back
+    //     to an unseeded scan of the valid prefix.
     std::optional<std::pair<Lsn, LogRecord>> named;
-    if (meta.last_checkpoint_lsn != 0 && named_in_prefix) {
+    if (meta.last_checkpoint_lsn != 0 && meta.clean_shutdown) {
         auto record = read_record_at(reader, meta.last_checkpoint_lsn);
         if (record && record.value().type == LogRecordType::kEndCheckpoint) {
             named = std::pair{meta.last_checkpoint_lsn, std::move(record).value()};
@@ -719,7 +713,10 @@ std::expected<LogAnalysis, ErrorState> analyze_log(const LogReader& reader,
     // the flag is set, the stream still ends exactly where
     // shutdown left it, and the named checkpoint's snapshots are
     // empty — no transaction was active and no page was dirty,
-    // so there is nothing to redo or undo.
+    // so there is nothing to redo or undo. The checks are exactly
+    // section 8's three: the meta page (already validated by the
+    // caller), the stream-size equality, and the one directly
+    // read checkpoint record above.
     if (named && meta.clean_shutdown &&
         reader.stream_size() == meta.log_end_at_shutdown &&
         named->second.att.empty() && named->second.dpt.empty()) {
@@ -731,6 +728,24 @@ std::expected<LogAnalysis, ErrorState> analyze_log(const LogReader& reader,
         return analysis;
     }
 
+    if (!named && meta.last_checkpoint_lsn != 0 &&
+        meta.last_checkpoint_lsn >= prefix_start) {
+        auto scanner = reader.scanner_from(prefix_start);
+        for (;;) {
+            auto item = scanner.next();
+            if (!item) return std::unexpected(item.error());
+            if (!item.value()) break;
+            if (item.value()->lsn == meta.last_checkpoint_lsn &&
+                item.value()->decoded.record.type ==
+                    LogRecordType::kEndCheckpoint) {
+                named = std::pair{meta.last_checkpoint_lsn,
+                                  std::move(item.value()->decoded.record)};
+                break;
+            }
+            if (item.value()->lsn > meta.last_checkpoint_lsn) break;
+        }
+    }
+
     bool seeded_from_named = false;
     bool reached_named = false;
     if (named) {
@@ -740,6 +755,14 @@ std::expected<LogAnalysis, ErrorState> analyze_log(const LogReader& reader,
         analysis.last_checkpoint_end_lsn = meta.last_checkpoint_lsn;
         seeded_from_named = true;
     }
+    // The valid log end is whatever the forward scan below
+    // reaches: seeded, it scans from the checkpoint's begin LSN
+    // (04 section 4.1 step 4); unseeded (no checkpoint, or the
+    // named record unreadable), from the retained log's start.
+    // Either way the scan itself — stepping record to record and
+    // stopping at the first undecodable one, the torn tail —
+    // fixes valid_log_end; no other walk of the log happens.
+    analysis.valid_log_end = analysis.scan_start_lsn;
 
     // The forward scan, with the restart rule of 04 section
     // 4.2: an EndCheckpoint NEWER than the one the scan started
@@ -924,15 +947,18 @@ void free_unreferenced_loser_chains(
 // Redo + undo (04 sections 5–6)
 // ------------------------------------------------------------------
 
-std::expected<void, ErrorState> run_recovery(DbInner& inner,
-                                             const LogReader& reader,
-                                             const LogAnalysis& analysis) {
+std::expected<RecoveryResult, ErrorState> run_recovery(
+    DbInner& inner, const LogReader& reader, const LogAnalysis& analysis) {
+    RecoveryResult result;
     // The losers: ATT entries still Running or Aborting. The
     // Committing ones are winners whose End is merely missing.
     std::set<TxId> losers;
     for (const auto& [tx, state] : analysis.att) {
         if (state.status != AttStatus::kCommitting) losers.insert(tx);
     }
+    // Every loser in the set is undone to completion below (any
+    // failure returns an error instead), so the count is the set.
+    result.undo_count = losers.size();
 
     // The undo-aware range: the reconstruction below needs
     // every record undo can reach, and that reaches further
@@ -1050,7 +1076,8 @@ std::expected<void, ErrorState> run_recovery(DbInner& inner,
             const auto dit = analysis.dpt.find(record.page_id);
             if (dit == analysis.dpt.end() || lsn < dit->second) continue;
             auto applied = apply_forward(inner, lsn, record);
-            if (!applied) return applied;
+            if (!applied) return fail_like<RecoveryResult>(applied);
+            if (applied.value()) ++result.redo_count;
         }
     }
 
@@ -1105,7 +1132,7 @@ std::expected<void, ErrorState> run_recovery(DbInner& inner,
             std::map<std::string, std::vector<CellSnap>> chains_before;
             if (reconstruct) {
                 auto before = leaf_chains_of(inner, state);
-                if (!before) return fail_like<void>(before);
+                if (!before) return fail_like<RecoveryResult>(before);
                 chains_before = std::move(before).value();
             }
             if (record.type == LogRecordType::kPageImage ||
@@ -1115,13 +1142,13 @@ std::expected<void, ErrorState> run_recovery(DbInner& inner,
                        record.type == LogRecordType::kCLR) {
                 auto spliced =
                     splice_spans(state, record, /*forward=*/true);
-                if (!spliced) return fail_like<void>(spliced);
+                if (!spliced) return fail_like<RecoveryResult>(spliced);
                 state = spliced.value();
             }
             TreePage(state).set_page_lsn(lsn);
             if (!reconstruct) continue;
             auto after = leaf_chains_of(inner, state);
-            if (!after) return fail_like<void>(after);
+            if (!after) return fail_like<RecoveryResult>(after);
             const auto& chains_after = after.value();
             std::vector<KeyChange> changes;
             for (const auto& [key, chain_after] : chains_after) {
@@ -1167,7 +1194,7 @@ std::expected<void, ErrorState> run_recovery(DbInner& inner,
             heap.pop();
             if (next_of[tx] != lsn) continue;  // stale heap entry
             auto record = read_record_at(reader, lsn);
-            if (!record) return fail_like<void>(record);
+            if (!record) return fail_like<RecoveryResult>(record);
             const LogRecord& current = record.value();
             if (current.tx_id != tx) {
                 return std::unexpected(ErrorState{Error::Corrupt});
@@ -1235,7 +1262,7 @@ std::expected<void, ErrorState> run_recovery(DbInner& inner,
                                 break;
                         }
                         if (!applied) {
-                            return fail_like<void>(applied);
+                            return fail_like<RecoveryResult>(applied);
                         }
                         if (!sink.wrote_clr) {
                             LogRecord fallback;
@@ -1245,7 +1272,7 @@ std::expected<void, ErrorState> run_recovery(DbInner& inner,
                             auto appended = append_undo_record(
                                 inner, tx, last_of[tx], fallback);
                             if (!appended) {
-                                return fail_like<void>(appended);
+                                return fail_like<RecoveryResult>(appended);
                             }
                         }
                         if (sink.split_happened) {
@@ -1260,7 +1287,7 @@ std::expected<void, ErrorState> run_recovery(DbInner& inner,
                             auto appended =
                                 inner.append_log_record(dummy);
                             if (!appended) {
-                                return fail_like<void>(appended);
+                                return fail_like<RecoveryResult>(appended);
                             }
                         }
                     }
@@ -1310,18 +1337,18 @@ std::expected<void, ErrorState> run_recovery(DbInner& inner,
                     }
                     return true;
                 });
-            if (!scanned) return fail_like<void>(scanned);
+            if (!scanned) return fail_like<RecoveryResult>(scanned);
             for (const auto& [key, owner] : removals) {
                 RecoveryUndoSink sink(inner, owner, last_of[owner],
                                       /*undo_target=*/0);
                 auto removed = tree.erase_version(key, owner, sink);
-                if (!removed) return fail_like<void>(removed);
+                if (!removed) return fail_like<RecoveryResult>(removed);
             }
             for (const auto& [key, owner] : clears) {
                 RecoveryUndoSink sink(inner, owner, last_of[owner],
                                       /*undo_target=*/0);
                 auto cleared = tree.clear_deleter(key, owner, sink);
-                if (!cleared) return fail_like<void>(cleared);
+                if (!cleared) return fail_like<RecoveryResult>(cleared);
             }
         }
 
@@ -1339,12 +1366,12 @@ std::expected<void, ErrorState> run_recovery(DbInner& inner,
                 abort.type = LogRecordType::kAbort;
                 auto appended =
                     append_undo_record(inner, tx, last_of[tx], abort);
-                if (!appended) return fail_like<void>(appended);
+                if (!appended) return fail_like<RecoveryResult>(appended);
             }
             LogRecord end;
             end.type = LogRecordType::kEnd;
             auto appended = append_undo_record(inner, tx, last_of[tx], end);
-            if (!appended) return fail_like<void>(appended);
+            if (!appended) return fail_like<RecoveryResult>(appended);
         }
     }
     // Winners that were Committing get their missing End.
@@ -1354,13 +1381,15 @@ std::expected<void, ErrorState> run_recovery(DbInner& inner,
         LogRecord end;
         end.type = LogRecordType::kEnd;
         auto appended = append_undo_record(inner, tx, last, end);
-        if (!appended) return fail_like<void>(appended);
+        if (!appended) return fail_like<RecoveryResult>(appended);
     }
 
     // The recovery-end checkpoint (04 section 6.4): makes the
     // recovered state the new restart point and sets the FPI
     // reference point for the session that follows.
-    return inner.take_checkpoint(/*clean_shutdown=*/false);
+    auto checkpoint = inner.take_checkpoint(/*clean_shutdown=*/false);
+    if (!checkpoint) return fail_like<RecoveryResult>(checkpoint);
+    return result;
 }
 
 }  // namespace jomodb
