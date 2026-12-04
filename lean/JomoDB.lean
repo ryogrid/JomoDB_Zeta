@@ -30,5 +30,6 @@ import JomoDB.VersionStore
 import JomoDB.Spill
 import JomoDB.LockManager
 import JomoDB.Tx
+import JomoDB.Stream
 import JomoDB.Scheduler
 import JomoDB.Vacuum

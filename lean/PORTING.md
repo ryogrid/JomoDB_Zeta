@@ -770,3 +770,54 @@ Deviations and notes:
   `page_rewrite` in the C++, so the port's sink omits the
   field and the `PageChangeSink` refusing default stands,
   as recorded there.
+
+- Stream (`JomoDB/Stream.lean`): the streaming write path
+  of 08 — `ChainWriter` (deferred here from the overflow
+  task), `PutStreamState`, `Tx.streamPut`, and the
+  `PutStream` handle's `write` / `finish` / `bytesWritten` /
+  `destroy`. Surface notes, no semantic deviation: (1) The
+  C++ keeps the state behind the slot's owner pointer
+  (`StreamSlot.owner` as `void*`); the port mints a UInt64
+  owner token per open from a module-level counter, and the
+  state lives in the handle's `IO.Ref`. Stream liveness —
+  the C++'s dereference of that pointer after
+  `discard_open_stream` — is the three-part check the
+  methods already assume: the state's own open flag, the
+  slot still naming the token, the transaction active.
+  Discarding (abort, commit's put-stream refusal) needs no
+  change in Tx.lean: it empties the slot and aborts, and the
+  handle's next call observes the dead stream and reports
+  TxNotActive, never touching freed state. (2) The C++
+  file-local helpers of tx.cpp serve both the Tx methods
+  and the stream methods (one translation unit); the port
+  splits them across two modules, so ten helpers were
+  de-privatized in Tx.lean (visibility only, no behaviour
+  change): the usable check, lock acquisition and its error
+  mapping, the spill-file pair, the staged lookup, and the
+  capture-sink / put-application pair the finish path
+  reuses. `CaptureSinkState` stays private; the stream
+  module binds it opaquely. (3) The C++'s scratch
+  `sink_entry` — a write-set entry the sink's index-based
+  `modify_entry` needs in hand before the streamed entry
+  exists — has no counterpart: the port's `modifyEntry`
+  bounds-checks, so the sink is built against the
+  one-past-end index and never stores; the records still
+  chain through the state's `lastLsn`, as the C++'s do
+  through the scratch entry's. The deferred staged entry
+  finish creates is appended by `stageStreamed` at its real
+  index, mirroring where the C++'s finish writes the
+  scratch entry's contents. (4) The staged-entry deferral
+  at finish is contagion alone, as in the C++: a stream
+  never stages its key to the spill file on its own behalf,
+  only a deferred predecessor's spilled key carries the
+  streamed entry's key with it. Chain-resident staged
+  entries carry no payload charge, and the finish path
+  discharges the staged entry's payload charge after a
+  non-deferred application, as the C++'s finish does; the
+  fixed stream-state charge taken at open is released by
+  `destroy` and by the open's own failure paths, the C++
+  close()/destructor placement.
+  (5) `ChainWriter` takes the page-publication callback
+  (`pageCreated`) as a function value, the OverflowChains
+  precedent; it is the only sink operation the writer
+  calls, so no sink type is named in its state.

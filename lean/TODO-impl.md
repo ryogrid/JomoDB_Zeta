@@ -90,7 +90,7 @@ with `lake exe jomodb-test` once Phase 10 lands the harness.
 
 ## Phase 8 — streaming API
 
-- [ ] StreamState + stream_put — overflow-chain assembly with the
+- [x] StreamState + stream_put — overflow-chain assembly with the
       one-page publication lag; values ≤ 1,024 bytes stay inline
       (`src/core/stream_state.hpp`, `design-mvcc/08-streaming-api.md`)
 - [ ] stream_get — sequential reads, total length known at open

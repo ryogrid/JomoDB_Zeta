@@ -295,7 +295,7 @@ aborted fails here instead of starting work the abort is
 about to undo; a finished transaction answers TxNotActive;
 and once the log manager's sticky I/O error has latched,
 the Db is poisoned and every operation answers it. -/
-private def checkUsable (db : TxDb) (stateRef : IO.Ref TxState) :
+def checkUsable (db : TxDb) (stateRef : IO.Ref TxState) :
     IO (Result Unit) := do
   if (← db.isClosed) || (← db.isClosing) then
     return .error { error := .dbClosed }
@@ -311,7 +311,7 @@ the caller has run the abort procedure (02 sections 5.2 and
 5.3): a deadlock victim or a lock-wait timeout surfaces as
 TxAborted, an interruption (the Db is shutting down) as
 DbClosed. -/
-private def lockFailureError (result : LockResult) : Error :=
+def lockFailureError (result : LockResult) : Error :=
   if result == .interrupted then .dbClosed else .txAborted
 
 /-- Acquires the key lock (design-mvcc/02: requests WAIT —
@@ -319,7 +319,7 @@ the no-wait rule is retired). On `granted`, records the key
 in the transaction's lock list (first acquisition only) and
 returns. Any other outcome means the lock is not held and
 the caller runs the abort procedure. -/
-private def acquireLock (db : TxDb) (stateRef : IO.Ref TxState)
+def acquireLock (db : TxDb) (stateRef : IO.Ref TxState)
     (key : ByteArray) (mode : LockMode) : IO LockResult := do
   let s ← stateRef.get
   let result ← db.locks.acquire s.id key mode
@@ -365,7 +365,7 @@ private def noteChainWrite (stateRef : IO.Ref TxState)
 
 /-- Creates the transaction's spill file on first use (07
 section 6.1: lazily, at its first spill). -/
-private def ensureSpillFile (db : TxDb) (stateRef : IO.Ref TxState) :
+def ensureSpillFile (db : TxDb) (stateRef : IO.Ref TxState) :
     IO (Result Unit) := do
   let s ← stateRef.get
   if s.spillFile.isSome then return .ok ()
@@ -400,7 +400,7 @@ private def spillAppendPut (stateRef : IO.Ref TxState)
       return .ok r
 
 /-- Appends one key-only record to the spill file. -/
-private def spillAppendKeyOnly (stateRef : IO.Ref TxState)
+def spillAppendKeyOnly (stateRef : IO.Ref TxState)
     (key : ByteArray) : IO (Result SpillReference) := do
   match ← spillFileOf stateRef with
   | .error e => return .error e
@@ -430,7 +430,7 @@ private def stagedKeyEquals (stateRef : IO.Ref TxState)
 (07 section 7.2); earlier entries are never consulted by
 reads. The IO form of TxState's resident-only core — a
 spilled key is compared through its spill record. -/
-private def findLatestStaged (stateRef : IO.Ref TxState)
+def findLatestStaged (stateRef : IO.Ref TxState)
     (key : ByteArray) : IO (Result (Option Nat)) := do
   let s ← stateRef.get
   match s.stagedIndex.get? (TxState.hashKey key) with
@@ -722,7 +722,7 @@ private def stageDelete (db : TxDb) (stateRef : IO.Ref TxState)
 
 /-- The capture sink's mode: a forward operation, or one
 write-set entry's undo inside the abort procedure. -/
-private inductive CaptureMode where
+inductive CaptureMode where
   | update
   | clr
   deriving DecidableEq, BEq, Inhabited
@@ -766,7 +766,7 @@ The C++ sink holds `TxState&` and `WriteEntry&`; here the
 state is the transaction's state reference and the entry
 is named by its write-set index (see the module comment).
 Returns the sink and its out-flag cell. -/
-private def mkCaptureSink (db : TxDb) (stateRef : IO.Ref TxState)
+def mkCaptureSink (db : TxDb) (stateRef : IO.Ref TxState)
     (entryIndex : Nat) (mode : CaptureMode) (undoTarget : Lsn) :
     IO (PageChangeSink × IO.Ref CaptureSinkState) := do
   let st ← IO.mkRef ({} : CaptureSinkState)
@@ -1008,7 +1008,7 @@ whole, 07 section 7.3). `keySpill` likewise names the key's
 spill record when the key itself is spilled, so its key
 chain can stream from the file; the key string itself is
 materialised by the caller for the tree's lookup path. -/
-private structure PutPayload where
+structure PutPayload where
   memory : ByteArray := ByteArray.empty
   valueSpill : Option SpillReference := none
   keySpill : Option SpillReference := none
@@ -1028,7 +1028,7 @@ and by the commit path (for a deferred entry, in operation
 order). On failure the caller decides the transaction's
 fate (abort at operation time; the commit failure rules of
 07 section 7.3 at commit). -/
-private def applyPut (db : TxDb) (stateRef : IO.Ref TxState)
+def applyPut (db : TxDb) (stateRef : IO.Ref TxState)
     (key : ByteArray) (payload : PutPayload) :
     IO (Result Unit) := do
   let tree := db.tree
