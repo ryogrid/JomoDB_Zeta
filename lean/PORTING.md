@@ -485,3 +485,61 @@ semantics is recorded here with its reason._
   `PageChangeSink` value plus a state reference carrying the
   C++ sink's two public out-flags (`wrote_clr`,
   `split_happened`).
+- Concurrency representation (OD-I1 in TODO-impl.md, resolved
+  with the TxState task, before Phase 6): the approach the
+  port has used since Phase 2, following the original JomoDB
+  port. Subsystem state is explicit structures threaded
+  through IO operations (in an `IO.Ref` where the C++ object
+  is shared and mutable); where the C++ synchronises, the port
+  uses the real `Std.BaseMutex` / `Std.Condvar` structure, not
+  a sequential stand-in — the buffer pool's per-frame latches
+  and load/evict waits, the log manager's append/flush mutex
+  pair and claim discipline, and the FSM's locked map are the
+  C++'s structure, step for step. Page images are pure values
+  throughout. Operations an owner performs for a subsystem
+  (DbInner's, above all) are injected function values — the
+  WAL flush hook, `ChainDb`, `TreeDb`, `CheckpointDb`,
+  `RecoveryDb` — supplied by the Phase 9 assembly. No thread
+  interleaving is modelled beyond what this structure
+  expresses; the remaining concurrency semantics (lock waits,
+  deadlock cycles) are modelled explicitly by the components
+  that own them (the lock manager, Phase 6).
+- TxState (`JomoDB/TxState.lean`): the state struct and its
+  pure transitions; the procedures of tx.cpp land in
+  `JomoDB/Tx.lean`. Surface notes, no semantic deviation:
+  (1) The C++ `DbInner* db` back-pointer is omitted — it is
+  wiring, and the Tx handle and every operation receive the
+  DbInner slices they need, as with the `DbInner&` members of
+  the classes ported earlier. (2) The two `std::atomic<bool>`
+  terminal-transition flags and the `std::atomic` update
+  record counter are plain fields: the claim is the pure
+  transition `claimAbort` (a second caller gets `none` and
+  waits — the spin on `terminalDone` is part of the abort
+  procedure in Tx.lean), and the counter is incremented at
+  the capture sink's append site in Tx.lean. (3) Three types
+  the header includes land here with their first consumer
+  (the `LogSpan` / `PageKind` precedent): `MemoryCharge`,
+  the RAII charge handle of `src/tx/memory_budget.hpp`, as
+  its data carrier — byte count plus whether a budget stands
+  behind it, which is all `bytes()` / `active()` observe;
+  `MemoryBudget` itself and the counter effects land in
+  `JomoDB/Spill.lean`, and charge/discharge sites reach the
+  budget through the DbInner slices, with `heldChargeBytes`
+  naming the total a staged-set clear releases. Likewise
+  `SpillReference` and the `SpillFile` state land here; the
+  spill file's operations land in `JomoDB/Spill.lean`.
+  (4) The one-stream slot's `void* owner` becomes a
+  `StreamOwner` identity token, minted one per stream state
+  and stored in both the state and the slot, so the C++'s
+  pointer-identity comparison (release only by the holding
+  stream) is preserved; the dereference at the terminal
+  transitions is over the concrete stream states and lands
+  with them in Phase 8. (5) The overlay lookup is split at
+  the IO boundary: `findLatestStagedResident` is the pure
+  core (resident keys compare directly, as in the C++);
+  spilled keys compare only through the spill file, so the
+  full `find_latest_staged` is the transaction layer's IO
+  form in Tx.lean, and the pure core skips — never matches —
+  a spilled entry. `discardStaged` likewise hands a retired
+  spill file back to its caller to unlink, where the C++
+  closes it inline.

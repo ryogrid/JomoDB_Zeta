@@ -69,7 +69,7 @@ with `lake exe jomodb-test` once Phase 10 lands the harness.
 
 ## Phase 6 — transactions
 
-- [ ] TxState — transaction state, staged writes, read-your-writes
+- [x] TxState — transaction state, staged writes, read-your-writes
       (`src/core/tx_state.hpp`)
 - [ ] VersionStore — in-leaf version segments, version-batch spill,
       snapshot visibility (`src/tx/version_store.hpp/.cpp`)
@@ -114,11 +114,12 @@ with `lake exe jomodb-test` once Phase 10 lands the harness.
 
 ## Open decisions
 
-- OD-I1: concurrency representation. The C++ is multithreaded
-  (waiting locks, background scheduler); Lean has no direct thread
-  model for this. Default: follow the original JomoDB port's
-  representation choices, modelling concurrency explicitly where the
-  semantics require it (lock waits, deadlock cycles); record the
-  final choice in PORTING.md before Phase 6.
+- OD-I1: RESOLVED (recorded in PORTING.md with the TxState task,
+  before Phase 6). Concurrency representation: follow the original
+  JomoDB port — subsystem state as explicit structures threaded
+  through IO operations, real `Std.BaseMutex` / `Std.Condvar`
+  where the C++ synchronises, page images as pure values, and
+  injected function-value interfaces (ChainDb / TreeDb /
+  CheckpointDb / RecoveryDb) for DbInner-owned operations.
 - OD-I2: formal proofs are out of scope for this file. This TODO is
   the implementation port only.
