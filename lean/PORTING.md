@@ -144,3 +144,12 @@ semantics is recorded here with its reason._
   the operation set, the loop-until-transferred positioned I/O
   with EINTR retries inside the shim, the 0644 creation mode,
   and errno preserved in `os_error` — is the C++'s.
+- DiskManager (`JomoDB/DiskManager.lean`): a pure delegation,
+  exactly as in the C++, and no deviation of its own — the
+  `read_page` span/image difference is `File`'s, recorded above.
+  Despite the TODO-impl.md wording, the C++ class does no page
+  allocation and no file-growth management: allocation is
+  `DbInner`'s (free-space map plus the meta page's
+  `page_count`), and growth is implicit in positioned writes
+  past EOF. The class owns the DB file and maps page ids to
+  offsets (`id * kPageSize`); nothing else.

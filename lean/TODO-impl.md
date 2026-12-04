@@ -36,8 +36,9 @@ with `lake exe jomodb-test` once Phase 10 lands the harness.
 - [x] Page — format v2 page images: header, cell layout, leaf and
       internal pages (`src/storage/page.hpp/.cpp`)
 - [x] File — positioned I/O over the POSIX shim (`src/storage/file.hpp/.cpp`)
-- [ ] DiskManager — page allocation and file growth
-      (`src/storage/disk_manager.hpp/.cpp`)
+- [x] DiskManager — pure pass-through over File (page-id × 4096
+      offsets; allocation lives in DbInner, growth is implicit in
+      positioned writes) (`src/storage/disk_manager.hpp/.cpp`)
 - [ ] BufferPool — Clock eviction (`src/storage/buffer_pool.hpp/.cpp`)
 - [ ] MetaPage — A/B meta pages and fast restart
       (`src/storage/meta_page.hpp/.cpp`)
