@@ -690,3 +690,48 @@ Deviations and notes:
   `discardOpenStream` takes the slot only — dereferencing
   and closing the concrete stream state lands with
   StreamState in Phase 8, as recorded in TxState.lean.
+
+- Scheduler (`JomoDB/Scheduler.lean`): a step-for-step port
+  of the generic trigger/backoff loop of 00 section 6; the
+  framework knows nothing about checkpoints or wait-for
+  graphs, exactly as in the C++ — DbInner (Phase 9) builds
+  the three built-in registrations (checkpoint: interval
+  plus the WAL-bytes workload predicate, priority 1,
+  WAL-dependent, its body wrapping `runCheckpoint`;
+  vacuum: priority 0, WAL-dependent; deadlock sweep:
+  interval only, priority 2, not WAL-dependent, its body
+  wrapping `LockManager.detectDeadlocks`) and the vacuum
+  task replaces its placeholder registration by name when
+  it lands. Surface notes, no semantic deviation:
+  (1) The C++ guards all state with one `std::mutex` +
+  `std::condition_variable`; the port keeps the state in
+  an `IO.Ref` behind a `Std.BaseMutex` with a
+  `Std.Condvar`, per OD-I1, and the C++ `std::atomic<bool>`
+  stop flag is a separate `IO.Ref Bool` so task bodies
+  poll it without the mutex, as they do in the C++.
+  (2) Times are Nat milliseconds from `IO.monoMsNow` (the
+  port's `steady_clock`) and intervals are Nat
+  milliseconds; the "no gate" sentinel is 0, the C++'s
+  default `time_point` epoch. (3) Lean's condvar has no
+  timed wait, so the loop's `cv_.wait_until(deadline)`
+  is rendered by a detached timer task that calls
+  `notify` when the deadline passes (the LockManager
+  pattern); every wakeup re-evaluates from scratch, so
+  the extra wakeups are harmless by construction, as in
+  the C++. (4) The thread is an `IO.asTask` handle
+  (dedicated priority) joined by `stop` via `IO.wait`,
+  where the C++ has a `std::thread` it moves out and
+  joins; `threadRunning` therefore returns `IO Bool`.
+  (5) `TaskSpec.workloadDue` and the WAL-poison check are
+  `IO Bool` and `TaskSpec.run` is a
+  `TaskTrigger → IO (Result TaskOutcome)` where the C++
+  takes plain `std::function`s: the predicates read
+  counters behind the port's IO state (the LockManager
+  provider precedent). The C++ `catch (...)` guards carry
+  over as exception handlers at the same points — a
+  throwing body becomes a failed run with
+  `ErrorState{Error::Io}` plus the "threw an exception"
+  ERROR line, and a throwing predicate reads as not due.
+  (6) The C++ destructor stops and joins the thread; the
+  port has no destructor, so DbInner calls `stop`
+  explicitly at shutdown (the TextLog `close` convention).

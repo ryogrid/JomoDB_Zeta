@@ -83,7 +83,7 @@ with `lake exe jomodb-test` once Phase 10 lands the harness.
 
 ## Phase 7 — background processing
 
-- [ ] Scheduler — checkpoint / vacuum triggers
+- [x] Scheduler — checkpoint / vacuum triggers
       (`src/scheduler/scheduler.hpp/.cpp`)
 - [ ] Vacuum — version garbage collection, batch collection,
       quarantine (`src/scheduler/vacuum.hpp/.cpp`)
