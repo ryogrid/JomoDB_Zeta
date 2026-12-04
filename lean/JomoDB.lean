@@ -1,0 +1,9 @@
+-- JomoDB_Zeta — Lean 4 port of the C++23 embedded key-value store
+-- (MVCC + ARIES enhance line).
+--
+-- The C++ implementation in ../src and ../include is the ground
+-- truth; ../design-mvcc records the design. Module-by-module progress
+-- is tracked in TODO-impl.md; the module mapping and every deliberate
+-- deviation from the C++ semantics are recorded in PORTING.md.
+--
+-- Modules are imported here as they land, in dependency order.

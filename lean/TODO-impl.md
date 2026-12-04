@@ -1,0 +1,123 @@
+# JomoDB_Zeta Lean port — implementation TODO
+
+Lean 4 port of the C++23 JomoDB_Zeta embedded key-value store (the
+MVCC + ARIES enhance line). The C++ implementation in `../src` and
+`../include` is the ground truth; `../design-mvcc/` records the
+design. The governing instruction is to preserve the C++ semantics as
+far as possible; every deliberate deviation is recorded in
+PORTING.md.
+
+Progress is managed in this file: one task (or a few small ones) per
+commit, each commit pushed with the checkbox ticked.
+
+Toolchain: leanprover/lean4:v4.36.0 (same as the original JomoDB
+port). Build with `lake build` in this directory; run the test suite
+with `lake exe jomodb-test` once Phase 10 lands the harness.
+
+## Phase 0 — scaffold
+
+- [x] Lake project scaffold (lean-toolchain, lakefile.lean, native
+      POSIX shim, library root) — builds green
+- [ ] PORTING.md with the module-mapping table (filled in as modules
+      land) and the representation choices
+
+## Phase 1 — common
+
+- [ ] Crc32c — table-driven CRC-32C, byte-identical
+      (`src/common/crc32c.hpp`)
+- [ ] Config — `jomodb.conf` parsing, defaults and overrides
+      (`src/common/config.hpp/.cpp`)
+- [ ] TextLog — the human-readable text log (`src/common/text_log.hpp/.cpp`)
+- [ ] Api — error taxonomy, `Options`, `Entry`, public constants
+      (`include/jomodb/jomodb.hpp` surface types)
+
+## Phase 2 — storage
+
+- [ ] Page — format v2 page images: header, cell layout, leaf and
+      internal pages (`src/storage/page.hpp/.cpp`)
+- [ ] File — positioned I/O over the POSIX shim (`src/storage/file.hpp/.cpp`)
+- [ ] DiskManager — page allocation and file growth
+      (`src/storage/disk_manager.hpp/.cpp`)
+- [ ] BufferPool — Clock eviction (`src/storage/buffer_pool.hpp/.cpp`)
+- [ ] MetaPage — A/B meta pages and fast restart
+      (`src/storage/meta_page.hpp/.cpp`)
+- [ ] FreeSpaceMap — free-space tracking (`src/storage/free_space_map.hpp/.cpp`)
+
+## Phase 3 — tree and overflow
+
+- [ ] OverflowChain — chains of kind 1 (value), 2 (key), 3 (version
+      batch): read, write, free (`src/tree/overflow_chain.hpp/.cpp`)
+- [ ] PageDiff / PageChangeSink — page-image diffs for WAL logging
+      (`src/tree/page_diff.hpp`, `src/tree/page_change_sink.hpp`)
+- [ ] Tree — B-link tree: search, insert, delete, split/merge, scan
+      cursor (`src/tree/tree.hpp/.cpp`)
+
+## Phase 4 — WAL
+
+- [ ] LogRecord — the ARIES record set: page writes with FPI, CLR,
+      transaction and checkpoint records (`src/wal/log_record.hpp/.cpp`)
+- [ ] LogManager — segment files, append/flush, truncation
+      (`src/wal/log_manager.hpp/.cpp`)
+
+## Phase 5 — checkpoint and recovery
+
+- [ ] Checkpoint — fuzzy checkpoint with ATT/DPT and EndCheckpoint
+      (`src/wal/checkpoint.hpp/.cpp`)
+- [ ] Recovery — ARIES analysis / redo / undo and the fast-restart
+      path (`src/recovery/recovery.hpp/.cpp`)
+
+## Phase 6 — transactions
+
+- [ ] TxState — transaction state, staged writes, read-your-writes
+      (`src/core/tx_state.hpp`)
+- [ ] VersionStore — in-leaf version segments, version-batch spill,
+      snapshot visibility (`src/tx/version_store.hpp/.cpp`)
+- [ ] MemoryBudget + SpillFile — the per-database soft memory limit
+      and spill staging (`src/tx/memory_budget.hpp`,
+      `src/tx/spill_file.hpp/.cpp`)
+- [ ] LockManager — waiting locks with deadlock detection and victim
+      selection (`src/tx/lock_manager.hpp/.cpp`)
+- [ ] Tx — put/get/delete/scan, commit/abort with undo; strict 2PL
+      writes + snapshot-isolation reads (`src/core/tx.cpp`)
+
+## Phase 7 — background processing
+
+- [ ] Scheduler — checkpoint / vacuum triggers
+      (`src/scheduler/scheduler.hpp/.cpp`)
+- [ ] Vacuum — version garbage collection, batch collection,
+      quarantine (`src/scheduler/vacuum.hpp/.cpp`)
+
+## Phase 8 — streaming API
+
+- [ ] StreamState + stream_put — overflow-chain assembly with the
+      one-page publication lag; values ≤ 1,024 bytes stay inline
+      (`src/core/stream_state.hpp`, `design-mvcc/08-streaming-api.md`)
+- [ ] stream_get — sequential reads, total length known at open
+- [ ] stream_scan_range — streamed scan keys, in-range write refusal
+
+## Phase 9 — assembly
+
+- [ ] DbInner — composition: allocator, registries, subsystem wiring
+      (`src/core/db_inner.hpp/.cpp`)
+- [ ] Open — create / open-existing / recovery dispatch
+      (`src/core/jomodb.cpp`, `Db::open`)
+- [ ] Db / Tx public handles — the Api surface completed
+
+## Phase 10 — CLI and tests
+
+- [ ] Cli — the REPL client (`src/cli/main.cpp` → `Cli/Main.lean`)
+- [ ] Test harness — counted checks mirroring the C++ `CHECK`
+      discipline (`Test/Main.lean`)
+- [ ] Port the C++ test suites (`../tests/*.cpp` → `Test/*Test.lean`);
+      suite green
+
+## Open decisions
+
+- OD-I1: concurrency representation. The C++ is multithreaded
+  (waiting locks, background scheduler); Lean has no direct thread
+  model for this. Default: follow the original JomoDB port's
+  representation choices, modelling concurrency explicitly where the
+  semantics require it (lock waits, deadlock cycles); record the
+  final choice in PORTING.md before Phase 6.
+- OD-I2: formal proofs are out of scope for this file. This TODO is
+  the implementation port only.
