@@ -34,3 +34,4 @@ import JomoDB.Stream
 import JomoDB.Scheduler
 import JomoDB.Vacuum
 import JomoDB.Db
+import JomoDB.Open

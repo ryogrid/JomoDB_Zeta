@@ -918,3 +918,43 @@ Deviations and notes:
   way at each use site (`OverflowChains(inner)`,
   `run_checkpoint(*this, ...)`, `run_vacuum_round(*this,
   ...)`).
+
+- Open (`JomoDB/Open.lean`): `Db::open` — the statics the
+  DbInner entry's deviation (1) deferred here
+  (`check_options`, `defaults_loaded`, `write_fresh_database`,
+  `create`, `open_existing` from db_inner.cpp) plus
+  `openDatabase`, jomodb.cpp's `open_with_options` without
+  the handle: existence adjudication (database file vs a
+  legacy `<path>.wal` or any `<file>.wal.` + exactly-ten-
+  digits segment in the parent directory; disagreement is
+  Corrupt), configuration discovery through
+  `Config.loadForDatabase` with the `Options::frame_count`
+  stamp applied over the loaded configuration, and dispatch
+  to create / open-existing. Create writes the fresh meta
+  copies (generation 0 to copy A, generation 1 to copy B)
+  and the sealed empty root leaf at page 2, syncs, assembles
+  through `DbInner.new` with log start 0 and TxId seed 1,
+  takes the initial checkpoint, logs the open line, and
+  starts the scheduler with the vacuum task registered.
+  Open-existing runs the meta selection, the segment-size
+  determination and cross-check, the design 03 section 6.5
+  ladder when both copies are invalid (reconstruct the meta
+  from the retained log's last EndCheckpoint — root page,
+  page count and redo point from the record, nextTxId 1,
+  fsmSnapshotLsn 0 — and republish both copies after
+  recovery; Corrupt when the retained log holds no
+  EndCheckpoint), analysis, TxId seeding from
+  max(meta.nextTxId, analysis.maxTxId + 1), fast-restart vs
+  full recovery dispatch on the analysis' fastPath flag,
+  the FSM snapshot load / rebuild and quarantine seeding,
+  and the same open line and scheduler start. Deviations:
+  (1) `openDatabase` returns the assembled `DbInner`; the
+  public `Db` handle lands with the next task, which wraps
+  it. (2) The three-argument C++ overloads of `create` /
+  `open_existing` take an `options` parameter they never
+  read; the port drops it (the with-options variants carry
+  the parameter and run `check_options` / `defaults_loaded`
+  exactly as the C++). (3) A configuration load failure
+  surfaces through the Config entry's existing
+  ConfigError-to-ErrorState mapping, so the C++'s
+  `os_error` payload on that path is not reproduced.

@@ -288,7 +288,7 @@ meta page's `nextTxId` is refreshed from it whenever the
 meta page is rewritten, and the open path seeds the counter
 past the log's maximum, so an ID is never reused. -/
 def allocateTxId (inner : DbInner) : IO TxId :=
-  inner.nextTxIdRef.modifyGet fun n => (n + 1, n)
+  inner.nextTxIdRef.modifyGet fun n => (n, n + 1)
 
 /-- The FPI reference point of 03 section 3.1: the end LSN
 of the last completed checkpoint (C++

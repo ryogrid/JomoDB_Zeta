@@ -100,7 +100,7 @@ with `lake exe jomodb-test` once Phase 10 lands the harness.
 
 - [x] DbInner — composition: allocator, registries, subsystem wiring
       (`src/core/db_inner.hpp/.cpp`)
-- [ ] Open — create / open-existing / recovery dispatch
+- [x] Open — create / open-existing / recovery dispatch
       (`src/core/jomodb.cpp`, `Db::open`)
 - [ ] Db / Tx public handles — the Api surface completed
 
