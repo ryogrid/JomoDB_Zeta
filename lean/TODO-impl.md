@@ -119,9 +119,35 @@ with `lake exe jomodb-test` once Phase 10 lands the harness.
       the get and the set was silently reverted (a reverted status
       entry made an aborted version read as committed@0; a reverted
       pageCount handed one PageID out twice). All sites now use
-      atomic modifyGet / modify; concurrency suite 5/5 clean, full
-      suite green. Batch 5 (stream / repl / fuzz) remains, after the
-      FCW mirror.
+      atomic modifyGet / modify.
+      The FCW mirror has landed (2026-12-05): the
+      first-committer-wins check (C++ ba5c32d, design-mvcc/09,
+      OD-F1–F7) is in Tx's apply paths and stream_put's open, and
+      the deferred chain frees of the chain-free race fix (C++
+      74364fc, design-mvcc/06 section 5.3) are mirrored in DbInner
+      — the audit found the hazard live in the port (VersionStore
+      materialises chains after the leaf latch, over shared
+      buffer-pool frames), so abort cleanup defers instead of
+      freeing on the spot; see PORTING.md ("Post-adoption
+      mirrors"). Test deltas re-ported: MvccTest (interposed
+      delete reworked + five fcw_* scenarios), TxTest (deferred
+      commit conflict), ConcurrencyTest (contention retry form,
+      fcwrace, chainfree), RecoveryTest (loser replay with the
+      draining commit and the new loser E). Verified so far:
+      concurrency suite standalone green (634 checks; chainfree
+      1,984,502 reads, 0 bad) and storm+logmt standalone green.
+      OPEN: the FULL suite hangs (2/2) at the tail of the
+      concurrency suite in full-suite context (main thread blocked
+      after chainfree/storm cleanup, before scenarioLogmt) — the
+      same suite passes standalone, so the trigger is state from
+      the preceding suites; pre-existing infrastructure is the
+      suspect (Scheduler deadline-timer tasks are spawned per
+      idle-wait and never cancelled; a file-handle leak leaves
+      hundreds of FDs open to deleted scratch files). A debugging
+      round is required before the Phase 10 gate can be claimed.
+      Batch 5 (stream / repl / fuzz) remains — its stream
+      scenarios land with the fcw_stream_put and stream_locking
+      reworks, whose implementation-side check is already in.
 
 ## Open decisions
 

@@ -339,9 +339,15 @@ structure TxState where
   /-- Overflow chains this transaction created (design-mvcc/06
   sections 5.3 and 5.4): the heads of the key chains, value
   chains and conversion chains its operations wrote, in
-  creation order. On abort they are freed after the undo
-  completes; on commit they stay — the committed cells
-  reference them. -/
+  creation order. On abort they are released after the undo
+  completes (the undo may still read them — a conversion's
+  undo restores the inline representation, after which the
+  conversion chain is unreferenced) — released, not freed:
+  DbInner's deferred-free rule (06 section 5.3) frees each
+  one only once every transaction that was active at the
+  abort has ended, because a reader may hold a conversion
+  chain's address under no latch. On commit they stay: the
+  committed cells reference them. -/
   createdChains : Array PageId := #[]
   /-- Overflow chains this transaction's operations detached
   from their cells (the superseded value chain of an in-place

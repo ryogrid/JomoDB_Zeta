@@ -1011,3 +1011,146 @@ Deviations and notes:
   --config cases match byte-for-byte on stdout, stderr,
   and exit code, as does an interactive (pty) session's
   prompt placement.
+
+## Post-adoption mirrors: FCW and the deferred chain frees
+
+After the port landed, the C++ adopted first-committer-wins
+(FCW; design-mvcc/09, all of OD-F1–F7 as recommended) on top
+of the chain-free race fix (design-mvcc/06 sections 3.4 and
+5.3). Both changes are mirrored here; this section records
+the mirror and the chain-free audit behind it.
+
+### The FCW check
+
+`Tx.checkWriteConflict` (`JomoDB/Tx.lean`) is
+`check_write_conflict` step for step: the creator arm for
+Put and Delete, the deleter arm for Put only, the raw
+`TxStatus` read through the already-injected
+`TxDb.statusOf` (aborted and unknown pass; committed with
+csn > S(T) returns `Error.txAborted`). Call sites, as in
+the C++: `applyPut` after the head read, before the
+conversion step and any write-set push; `applyDelete`
+guarded by the head's existence, before the NotFound
+return; `Tx.streamPut` (`JomoDB/Stream.lean`) after the
+lock grant and before the slot claim — a head-read failure
+there aborts and reports the read error, a conflict aborts
+and reports TxAborted, both as in the C++. The funnels
+needed no changes: `Tx.put` aborts on any apply error,
+`Tx.delete_` on any but NotFound, deferred entries surface
+a commit-phase conflict through the existing non-I/O
+phase-1 failure path (the ordinary abort), and
+`PutStream.finish` re-runs the check inside `applyPut` as
+the vacuous backstop. No placement deviation was forced
+by the port's structure.
+
+### The chain-free audit, and the deferral mirror
+
+The C++ fix was declared to need no behavioural mirror; the
+audit below is why the port mirrors it anyway. **The hazard
+exists here, in the same shape.** `VersionStore.get` (and
+`resolve`, which `stream_get` binds at open) copies the
+visible version's representation out from under the leaf
+latch and materialises its overflow chain *after* the latch
+is released — the port carried the C++'s own rationale
+("the chain is write-once, so its bytes are stable") — and
+scan paths materialise key chains the same way. Page images
+are pure values in the port, but buffer-pool frames are
+not: a frame's bytes are the pool's shared mutable state,
+and a page the FSM hands to a new chain is overwritten in
+that frame. A reader fetching a resolved chain's pages one
+by one across an abort's immediate free could therefore
+read another key's bytes (or a non-overflow page, and fail
+with Corrupt) — exactly the C++ failure. The pre-mirror
+abort cleanup freed `createdChains` immediately, so the
+exposure was live, not theoretical.
+
+The port's chain-release sites, classified as design 06
+section 5.3 classifies the C++'s:
+
+1. **Runtime abort cleanup** (`Tx.abortTransactionImpl`) —
+   the hazardous site. Now deferred: every head in
+   `createdChains` goes to `DbInner.deferChainFree`, the
+   whole list riding the deferral as in the C++.
+2. **Detached chains at commit** (`Tx.commit`) — immediate,
+   as in the C++; the versions were never visible, and the
+   free follows publication.
+3. **Vacuum collection** (`Vacuum.freeChainPages`) — the
+   horizon argument of 05 section 4; collectable means
+   visible to no live snapshot, and a reader that resolved
+   a version holds a snapshot that sees it.
+4. **Recovery loser cleanup** (`Recovery.lean`) —
+   immediate; recovery runs before any reader exists.
+5. **Never-referenced partials** — the write-failure
+   cleanups in `Tree` (spill, batch copy, batch promotion),
+   `Tree.put`'s failure cleanup, and `Vacuum`'s batch-copy
+   failure cleanup: the chain was never named by any cell,
+   so no reader can hold its address.
+6. **Version-batch unlinks** — never freed directly; they
+   pass through the operation-epoch quarantine (05 section
+   5.3), as before.
+
+The deferral itself is `DbInner.deferChainFree` /
+`DbInner.releaseDeferredChainFrees` (`JomoDB/Db.lean`):
+the bound is the transaction-ID counter's current value;
+a chain drains once the status table holds no active entry
+below its bound; the list is in-memory only (a crash leaks,
+never corrupts — the open-time FSM rebuild reclaims). The
+list lives in `DbInnerState` behind its own
+`deferredChainMutex`, mirroring `deferred_chain_mutex_`.
+Pump points mirror the C++: the page allocator, the start
+of a vacuum round (through `VacuumDb`), the end of every
+abort and of both commit paths, and shutdown after the
+abort pass. Three structural notes, none semantic:
+
+- The release is split into `takeDrainedDeferredChainFrees`
+  (the bookkeeping partition) and
+  `releaseDeferredChainFrees` (the chain walk), because the
+  walk needs the allocator and page-kind definitions that
+  sit later in `Db.lean` than the quarantine section the
+  bookkeeping belongs with (Lean has no forward
+  references).
+- The allocator pumps sit in the `treeDb` / `chainDb`
+  allocation wrappers — the boundary every allocation in
+  the port crosses — rather than inside
+  `DbInner.allocatePage` / `allocatePages` themselves.
+- The drain partition exploits the prefix property (bounds
+  are non-decreasing along the list, so drained entries
+  form a prefix) and the oldest-active scan stops at the
+  first active entry in ID order, where the C++ walks its
+  whole vector per pump. The results are identical; on
+  this port's allocation path the whole-list walk was
+  quadratic in the deferred list's length (in the
+  chainfree scenario below, long-lived readers keep every
+  deferral undrained for the scenario's whole duration).
+  Measured effect of the prefix rule: the scenario's
+  readers completed 2.2M gets over the same writer work
+  that previously stretched to 22.2M.
+
+### Tests re-ported with the two changes
+
+- `Test/MvccTest.lean`: `interposed_delete_hides_key` in
+  its post-FCW form (the delete aborts; the walk case it
+  guarded is unreachable through the API), plus the five
+  `fcw_*` scenarios (the section 2 example inverted, no
+  false positives including the deleter csn == S(T)
+  boundary, the deleter arm and Delete ordering, own
+  writes, the recovered head).
+- `Test/TxTest.lean`: `fcw_deferred_conflict_aborts_commit`
+  (a spill-staged put's conflict surfaces at commit, and
+  the earlier immediate write is undone with it).
+- `Test/ConcurrencyTest.lean`: `scenario_contention`'s
+  wait-then-write in its retry-under-fresh-snapshot form;
+  new `scenario_fcw_race` (60 rounds, exactly one winner)
+  and `scenario_chainfree` (the deferred-free regression:
+  long-lived readers, a converting-then-rolling-back
+  writer, a page-churn thread; every read must return the
+  seeded bytes exactly).
+- `Test/RecoveryTest.lean`:
+  `loser_replay_tolerates_reused_key_chain_page` in its
+  post-fix form — B commits, which is what drains the
+  deferral and frees A's key chain page for C's reuse, and
+  the new transaction E is the crash-time loser.
+- The stream suite is batch 5 (not yet ported); its
+  `fcw_stream_put` scenario and the `stream_locking`
+  rework land with it. The `streamPut` check they exercise
+  is implemented now (above).

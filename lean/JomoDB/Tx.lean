@@ -215,6 +215,17 @@ structure TxDb where
   delete-pressure bookkeeping (05 section 6) — the deletes
   committed since vacuum last ran. -/
   noteCommittedDeletes : UInt64 → IO Unit
+  /-- `DbInner::defer_chain_free`: records a chain for
+  deferred freeing under the deferred-free rule of 06
+  section 5.3 — runtime abort cleanup frees no chain on
+  the spot, because a reader may hold a conversion chain's
+  address under no latch, pinned only by its liveness as
+  an active transaction. -/
+  deferChainFree : PageId → IO Unit
+  /-- `DbInner::release_deferred_chain_frees`: frees every
+  deferred chain whose transaction-ID bound has drained;
+  returns how many chains were freed. -/
+  releaseDeferredChainFrees : IO UInt64
 
 namespace TxDb
 
@@ -1020,6 +1031,49 @@ structure PutPayload where
   registered it at its first page). -/
   valueChain : PageId := 0
 
+/-- The first-committer-wins check (design-mvcc/09
+section 2; the rule of 01 section 6): before a write
+supersedes or marks the chain head read under the key's
+exclusive lock, the head's creator must not have committed
+after this transaction's snapshot S(T) — and, for a Put,
+neither must its deleter mark (the resurrection arm of 09
+section 2.2). A conflict returns `Error.txAborted`; every
+caller treats it as an apply failure and aborts the
+transaction whole (09 section 3.1). The check runs before
+anything is applied, so the conflicting operation itself
+leaves nothing for the abort to undo on this key.
+
+The reachability argument of 09 section 2.3 is what makes
+the predicate this small. Under the lock, a non-own
+creator or deleter is never active: both fields are
+written only by the lock holder, and an outcome is
+published before the holder's terminal transition releases
+the lock. An aborted creator is reachable only as the
+commit-phase-1 I/O-failure residue (07 section 7.3) and
+must pass — its versions are invisible to every snapshot,
+and superseding them is the only way the key becomes
+writable before vacuum passes. An unknown creator reads
+as committed at sequence 0 and passes. Only the
+committed-after-snapshot case conflicts — which is why
+the check reads the raw `TxStatus`: the version store's
+`committedBy` cannot distinguish that case from active
+and aborted. -/
+def checkWriteConflict (db : TxDb) (state : TxState)
+    (head : Tree.HeadState) (put : Bool) :
+    IO (Result Unit) := do
+  if !head.«exists» then return .ok ()
+  if head.creator != state.id then
+    let status ← db.statusOf head.creator
+    if status.kind == .committed &&
+        status.commitSequence > state.snapshot then
+      return .error { error := .txAborted }
+  if put && head.deleter != 0 && head.deleter != state.id then
+    let status ← db.statusOf head.deleter
+    if status.kind == .committed &&
+        status.commitSequence > state.snapshot then
+      return .error { error := .txAborted }
+  return .ok ()
+
 /-- Applies one Put to the tree, assuming the caller holds
 the key's exclusive lock and has staged the entry. This is
 the apply-at-operation-time path of 01 sections 5–6, shared
@@ -1036,6 +1090,12 @@ def applyPut (db : TxDb) (stateRef : IO.Ref TxState)
   match ← tree.headState key with
   | .error e => return .error e
   | .ok hs =>
+  -- The FCW check (09 section 2.4), before the conversion
+  -- step and before any write-set entry is pushed: a
+  -- conflicted Put has applied nothing.
+  match ← checkWriteConflict db (← stateRef.get) hs true with
+  | .error e => return .error e
+  | .ok () => pure ()
   -- The writer's-view decision of 01 section 5.3:
   -- overwriting the transaction's own live version rewrites
   -- that cell in place (the chain does not grow); every
@@ -1222,6 +1282,17 @@ private def applyDelete (db : TxDb) (stateRef : IO.Ref TxState)
   match ← tree.headState key with
   | .error e => return .error e
   | .ok hs =>
+  -- The FCW creator arm runs before the NotFound return
+  -- (09 section 2.2): a head created after this
+  -- transaction's snapshot aborts the transaction even
+  -- when the head also carries a deleter mark — the key
+  -- saw committed write activity after the snapshot. (The
+  -- deleter arm is Put-only: a Delete over a tombstone is
+  -- the NotFound below, never a mark over a mark.)
+  if hs.«exists» then
+    match ← checkWriteConflict db (← stateRef.get) hs false with
+    | .error e => return .error e
+    | .ok () => pure ()
   if !hs.«exists» || hs.deleter != 0 then
     return .error { error := .notFound }
   let s ← stateRef.get
@@ -1550,22 +1621,28 @@ private def abortTransactionImpl (db : TxDb)
         firstError := .error e
         haveError := true
     | .ok _ => pure ()
-  -- Free the overflow chains this transaction created
-  -- (design-mvcc/06 section 5.4): the undo has removed or
+  -- Release the overflow chains this transaction created
+  -- (design-mvcc/06 section 5.3): the undo has removed or
   -- de-converted every cell that referenced them, and this
   -- transaction still holds all its key locks, so no other
-  -- writer can have adopted them. Freeing is the unlogged
-  -- bookkeeping update of 06 section 5.3; a failure is
-  -- ignored (a chain that stays marked in use is a leak,
-  -- never a corruption). The DETACHED chains are
-  -- deliberately not freed here: the undo restored the
-  -- representations that reference them.
+  -- writer can have adopted them. The release is DEFERRED,
+  -- not immediate: a conversion chain was referenced, until
+  -- the undo above de-converted it, by a committed
+  -- version's cell, and a reader may have copied its head
+  -- PageID out of that cell and still be streaming it
+  -- under no latch — its only pin is its liveness as an
+  -- active transaction. DbInner frees each chain once
+  -- every transaction that was active at this abort has
+  -- ended (the deferred-free rule of 06 section 5.3). The
+  -- DETACHED chains are deliberately not released here:
+  -- the undo restored the representations that reference
+  -- them (and a detached chain whose creating insert was
+  -- itself undone is on createdChains already, so it rides
+  -- the same deferral).
   let created := (← stateRef.get).createdChains
-  if !created.isEmpty then
-    let tree := db.tree
-    for head in created do
-      let _ ← tree.chains.freeChain head
-    stateRef.modify fun st => { st with createdChains := #[] }
+  for head in created do
+    db.deferChainFree head
+  stateRef.modify fun st => { st with createdChains := #[] }
   -- Publish the outcome (design-mvcc/01 section 4.3): a
   -- writer's aborted outcome is published only now, after
   -- the undo has fully run — a reader resolving this
@@ -1588,6 +1665,12 @@ private def abortTransactionImpl (db : TxDb)
   closeSpillFile stateRef
   clearStagedCharges db stateRef
   stateRef.modify TxState.markTerminalDone
+  -- Pump the deferred chain frees (06 section 5.3): this
+  -- transaction's outcome is published and it is no longer
+  -- active, so deferrals whose only remaining witness was
+  -- this transaction — including, when no contemporary is
+  -- left, the ones recorded above — drain now.
+  let _ ← db.releaseDeferredChainFrees
   return firstError
 
 namespace Tx
@@ -2188,7 +2271,13 @@ def commit (tx : Tx) : IO (Result Unit) := do
     stateRef.modify TxState.markTerminalDone
     match endAppended with
     | .error e => return .error e
-    | .ok _ => return .ok ()
+    | .ok _ =>
+      -- The commit is complete. Pump the deferred chain
+      -- frees (06 section 5.3): this transaction has
+      -- ended, so deferrals that were waiting on it drain
+      -- now.
+      let _ ← db.releaseDeferredChainFrees
+      return .ok ()
   -- A read-only commit is a no-op apart from lock release
   -- (06 section 7); its status entry is retired — it
   -- published no versions and no deleter marks, so no
@@ -2200,6 +2289,10 @@ def commit (tx : Tx) : IO (Result Unit) := do
   closeSpillFile stateRef
   clearStagedCharges db stateRef
   stateRef.modify TxState.markTerminalDone
+  -- A read-only transaction is exactly the witness
+  -- deferred chain frees wait on (06 section 5.3): pump
+  -- them now that it has ended.
+  let _ ← db.releaseDeferredChainFrees
   return .ok ()
 
 /-- `Tx::rollback`: the abort procedure, run under the

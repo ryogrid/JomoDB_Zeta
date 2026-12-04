@@ -156,6 +156,13 @@ private structure DbInnerState where
   /-- Quarantined tree PageID → its release point (under
   quarantineMutex). -/
   quarantine : Std.TreeMap PageId UInt64 := ∅
+  /-- Deferred chain frees (06 section 5.3, under
+  deferredChainMutex): chain heads an abort released, each
+  with the transaction-ID bound of its deferral — a chain
+  is freed once no active transaction below the bound
+  remains. In-memory only, like the quarantine's release
+  points. -/
+  deferredChainFrees : Array (PageId × TxId) := #[]
   /-- The highest append end the append path has already
   notified the scheduler about (under attMutex). -/
   walNotifiedLsn : Lsn := 0
@@ -205,6 +212,7 @@ structure DbInner where
   statusMutex : Std.BaseMutex
   opTicketMutex : Std.BaseMutex
   quarantineMutex : Std.BaseMutex
+  deferredChainMutex : Std.BaseMutex
   closeMutex : Std.BaseMutex
   /-- The root latch (the C++ `std::shared_mutex`; the port
   takes it exclusively for reads too — see PORTING.md). -/
@@ -258,6 +266,11 @@ private def withQuarantineLock (inner : DbInner) (k : IO α) :
     IO α := do
   inner.quarantineMutex.lock
   try k finally inner.quarantineMutex.unlock
+
+private def withDeferredChainLock (inner : DbInner)
+    (k : IO α) : IO α := do
+  inner.deferredChainMutex.lock
+  try k finally inner.deferredChainMutex.unlock
 
 private def withCloseLock (inner : DbInner) (k : IO α) :
     IO α := do
@@ -470,6 +483,7 @@ def new (disk : DiskManager) (frameCount : Nat)
       statusMutex := ← Std.BaseMutex.new
       opTicketMutex := ← Std.BaseMutex.new
       quarantineMutex := ← Std.BaseMutex.new
+      deferredChainMutex := ← Std.BaseMutex.new
       closeMutex := ← Std.BaseMutex.new
       rootMutex := ← Std.BaseMutex.new
       closedRef := ← IO.mkRef false
@@ -597,6 +611,102 @@ def seedQuarantineFromFsm (inner : DbInner) : IO Unit := do
             q.insert i.toUInt64 0
           else q) s.quarantine
       { s with quarantine := quarantine }
+
+-- ------------------------------------------------------------------
+-- Deferred chain frees (06 section 5.3)
+-- ------------------------------------------------------------------
+
+/-- Records a chain for deferred freeing (C++
+`defer_chain_free`): runtime abort cleanup frees no chain
+on the spot. A conversion chain was referenced, between
+the conversion and the abort's undo, by a committed
+version's cell, and a reader may have copied its head
+PageID out of that cell and still be streaming the chain
+under no latch — its only pin is its liveness as an active
+transaction. The chain is therefore recorded with the
+transaction-ID bound of the moment (every transaction then
+in existence has a smaller ID), and
+`releaseDeferredChainFrees` frees it only once the status
+table holds no active transaction below its bound — every
+transaction that was active at the abort has ended, so no
+such reader remains. (The whole cleanup list rides the
+same deferral, not just the conversion chains that
+strictly need it: the distinction would cost more
+bookkeeping than the delay costs pages.) In-memory only: a
+crash forgets the list, the chains stay marked in use, and
+the open-time FSM rebuild reclaims them by reachability —
+a leak, never a corruption. -/
+def deferChainFree (inner : DbInner) (head : PageId) :
+    IO Unit := do
+  if head == kNoPage then return
+  -- The bound is the ID counter's current value: every
+  -- transaction in existence was handed a smaller ID, and
+  -- every transaction created later gets one at or past
+  -- it — and can never resolve the chain form, because the
+  -- abort that records this deferral has already undone
+  -- the representation that named the chain.
+  let bound ← inner.nextTxIdRef.get
+  inner.withDeferredChainLock do
+    inner.state.modify fun s =>
+      { s with deferredChainFrees :=
+          s.deferredChainFrees.push (head, bound) }
+
+/-- The length of the drained prefix of a deferred-free
+list at the given oldest-active ID (`none` = no active
+transaction, everything drains): an entry drains iff its
+bound is at or below the smallest active ID. Bounds are
+non-decreasing along the list (each is the ID counter's
+value at its deferral, and the counter never decreases)
+and the test is monotone in the bound, so the drained
+entries always form a prefix — and a pump that can drain
+nothing costs one comparison. (The C++ walks the whole
+vector per pump; on this port's allocation path that is
+the difference between a constant and a quadratic in the
+list's length, for identical results.) -/
+private def drainedPrefixLength (list : Array (PageId × TxId))
+    (oldestActive : Option TxId) : Nat := Id.run do
+  let mut n := 0
+  while n < list.size &&
+      (match oldestActive with
+       | none => true
+       | some o => list[n]!.2 <= o) do
+    n := n + 1
+  return n
+
+/-- Removes and returns every deferred chain whose bound
+has drained — the bookkeeping half of C++
+`release_deferred_chain_frees`, split from the freeing
+half (`releaseDeferredChainFrees`, beside the page-kind
+bookkeeping below) because the chain walk needs the
+allocator and page-kind definitions this section predates.
+The drain test, per entry: no active status below its
+bound. Activeness only shrinks as IDs grow, so the whole
+list is decided by the smallest active ID (or none). The
+partition is computed inside the atomic modifyGet, as in
+`releaseQuarantinedPages`, so no second releaser can pick
+the same chain up. -/
+def takeDrainedDeferredChainFrees (inner : DbInner) :
+    IO (Array PageId) := do
+  -- The table is ordered by ID, so the first active entry
+  -- met is the smallest active ID — the scan stops there,
+  -- as the C++'s does.
+  let oldestActive ← inner.withStatusLock do
+    let table := (← inner.state.get).statusTable
+    let mut oldest : Option TxId := none
+    for (id, entry) in table.toList do
+      if entry.kind == .active then
+        oldest := some id
+        break
+    return oldest
+  inner.withDeferredChainLock do
+    inner.state.modifyGet fun s =>
+      let n := drainedPrefixLength s.deferredChainFrees
+        oldestActive
+      let ready :=
+        (s.deferredChainFrees.extract 0 n).map (·.1)
+      let kept := s.deferredChainFrees.extract n
+        s.deferredChainFrees.size
+      (ready, { s with deferredChainFrees := kept })
 
 -- ------------------------------------------------------------------
 -- MVCC status table and snapshots (01 section 4)
@@ -1206,6 +1316,37 @@ def pageKind (inner : DbInner) (id : PageId) :
       { kind := toPageKind entry.kind,
         state := toPageState entry.state }
 
+/-- Frees every deferred chain whose bound has drained;
+returns how many chains were freed (C++
+`release_deferred_chain_frees`). The freeing half of the
+pair whose bookkeeping half is
+`takeDrainedDeferredChainFrees` above: the chains are
+walked through the buffer pool and marked Free in the
+FSM, outside both mutexes. A failure is ignored, as at
+every chain free — a chain that stays marked in use is a
+leak the open-time FSM rebuild reclaims, never a
+corruption. Pumped wherever `releaseQuarantinedPages` is
+pumped — the page allocator (through the `treeDb` /
+`chainDb` allocation wrappers below, the boundary every
+allocation crosses) and the start of a vacuum round — and
+additionally at the end of every abort and commit and
+once at shutdown, after the abort pass has brought the
+active count to zero and every entry drains. -/
+def releaseDeferredChainFrees (inner : DbInner) :
+    IO UInt64 := do
+  let ready ← inner.takeDrainedDeferredChainFrees
+  if !ready.isEmpty then
+    let chains : OverflowChains :=
+      { db := { pool := inner.pool
+                allocatePages := fun n => inner.allocatePages n
+                notePageKind := fun id kind state =>
+                  inner.notePageKind id kind state
+                markPageFree := fun id => inner.markPageFree id
+                pageCount := inner.pageCount } }
+    for head in ready do
+      let _ ← chains.freeChain head
+  return ready.size.toUInt64
+
 -- ------------------------------------------------------------------
 -- The open-time FSM correction (05 section 7)
 -- ------------------------------------------------------------------
@@ -1524,7 +1665,17 @@ batch allocator, the page-kind bookkeeping and the page
 count. -/
 def chainDb (inner : DbInner) : ChainDb :=
   { pool := inner.pool
-    allocatePages := fun n => inner.allocatePages n
+    allocatePages := fun n => do
+      -- The deferred chain frees of 06 section 5.3 are
+      -- pumped at the allocator, as in the C++
+      -- `allocate_pages`: a drained chain's pages rejoin
+      -- the free set before it is consulted, so they are
+      -- never stranded behind a quiet database. (The C++
+      -- pumps inside the allocator; every allocation in
+      -- the port crosses this wrapper, which is the same
+      -- boundary.)
+      let _ ← inner.releaseDeferredChainFrees
+      inner.allocatePages n
     notePageKind := fun id kind state =>
       inner.notePageKind id kind state
     markPageFree := fun id => inner.markPageFree id
@@ -1538,7 +1689,11 @@ stream that holds a ticket across calls), the quarantine
 bookkeeping, and the closed flag. -/
 def treeDb (inner : DbInner) : TreeDb :=
   { chainDb := inner.chainDb
-    allocatePage := inner.allocatePage
+    allocatePage := do
+      -- The deferred-free pump of the single-page
+      -- allocator, as in chainDb.allocatePages above.
+      let _ ← inner.releaseDeferredChainFrees
+      inner.allocatePage
     rootPageId := inner.rootPageId
     swapRootPageId := fun expected newRoot =>
       inner.swapRootPageId expected newRoot
@@ -1587,7 +1742,9 @@ def txDb (inner : DbInner) : TxDb :=
     publishCommitted := fun id => inner.publishCommitted id
     publishAborted := fun id => inner.publishAborted id
     retireTxStatus := fun id => inner.retireTxStatus id
-    noteCommittedDeletes := fun n => inner.noteCommittedDeletes n }
+    noteCommittedDeletes := fun n => inner.noteCommittedDeletes n
+    deferChainFree := fun head => inner.deferChainFree head
+    releaseDeferredChainFrees := inner.releaseDeferredChainFrees }
 
 /-- One vacuum round's slice of this instance (the C++
 `run_vacuum_round(*this, ...)` parameter). -/
@@ -1608,6 +1765,7 @@ def vacuumDb (inner : DbInner) : VacuumDb :=
     deferAbortedOutcomeDrop := fun id point =>
       inner.deferAbortedOutcomeDrop id point
     releaseQuarantinedPages := inner.releaseQuarantinedPages
+    releaseDeferredChainFrees := inner.releaseDeferredChainFrees
     committedDeleteCount := inner.committedDeleteCount
     vacuumDeleteBaseline := inner.vacuumDeleteBaseline
     setVacuumDeleteBaseline := fun value =>
@@ -1760,6 +1918,13 @@ def shutdown (inner : DbInner) : IO (Result Unit) := do
     let remaining ← inner.activeTxCount
     if remaining != 0 then
       return .error { error := .corrupt }
+    -- Deferred chain frees (06 section 5.3): with no
+    -- active transaction left, every deferral the abort
+    -- pass recorded drains here, before the checkpoint
+    -- below snapshots the FSM. (Anything a failed free
+    -- leaves behind stays marked in use and is reclaimed
+    -- by the next open's FSM rebuild.)
+    let _ ← inner.releaseDeferredChainFrees
     -- Spill files (07 section 8): every live transaction has
     -- been rolled back above, and each rollback unlinks its
     -- own spill file — so a spill file still present now is

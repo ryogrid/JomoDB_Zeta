@@ -1,12 +1,15 @@
 /-
   JomoDB — Test/ConcurrencyTest.lean
 
-  Port of tests/concurrency_test.cpp (Phase 10, batch 4):
-  multi-threaded stress with a history-checked model,
-  same-key contention with prompt snapshot reads, a
-  pre-seeded key storm under a tiny buffer pool, and a
-  multi-threaded LogManager append/flush workload with
-  watermark invariants.
+  Port of tests/concurrency_test.cpp (Phase 10, batch 4;
+  the FCW and chain-free scenarios re-ported with the FCW
+  adoption): multi-threaded stress with a history-checked
+  model, same-key contention with prompt snapshot reads, a
+  two-writer first-committer-wins race, the
+  deferred-chain-free reader race, a pre-seeded key storm
+  under a tiny buffer pool, and a multi-threaded
+  LogManager append/flush workload with watermark
+  invariants.
 
   Conventions, mirroring the C++ suite:
   - Values are 24-byte records: counter (u64 LE) at 0,
@@ -102,6 +105,9 @@ private def aGet (c : ACounter) : IO UInt64 :=
 
 private def aFetchAdd (c : ACounter) : IO UInt64 :=
   withMutex c.mutex (c.value.modifyGet (fun n => (n, n + 1)))
+
+private def aStore (c : ACounter) (v : UInt64) : IO Unit :=
+  withMutex c.mutex (c.value.set v)
 
 /-! ## MT19937-64 (copied from TreeTest's port) -/
 
@@ -218,6 +224,23 @@ private def recordCommit (history : History)
   withMutex history.mutex do
     history.writes.modify (· ++ writes)
     history.reads.modify (· ++ reads)
+
+-- On the history's witnesses (the C++ suite's note, in its
+-- post-FCW form): (counter, writer) pairs are NOT required
+-- to be unique per key, and deliberately so. Historically a
+-- Put acted on the latest state of the key, not on the
+-- writer's snapshot (the writer's-view table in section
+-- 5.3): a writer whose lock wait spanned another writer's
+-- commit superseded the new head with a value computed from
+-- its older snapshot — interposition — so the visible
+-- counter could move backwards and a (counter, writer) pair
+-- could repeat in a key's history. First-committer-wins
+-- (01 section 6; OD-5 as decided 2026-12-04) has since
+-- removed interposition: such a writer now aborts and its
+-- retry re-reads the new head. The witnesses below are
+-- unchanged: they were chosen as the sound forms under the
+-- weaker semantics, and they remain sound — and sufficient
+-- — under the stronger one.
 
 /-- Replays the C++ suite's witnesses over the history and
 derives the expected model (the C++
@@ -639,7 +662,14 @@ private def scenarioContention (h : Test.Harness) : IO Unit := do
     let history ← historyNew
     let fails ← failLogNew
     -- Part 1: an uncommitted hot write must not block or
-    -- leak into snapshot reads, and writers queue in turn.
+    -- leak into snapshot reads, while writers wait on its
+    -- key lock (strict 2PL, design-mvcc/02) and proceed in
+    -- turn once it commits: the first waiter's snapshot
+    -- predates the holder's commit, so first-committer-wins
+    -- aborts its first attempt and it retries under a fresh
+    -- snapshot (the pattern 01 section 6 prescribes); later
+    -- writers begin after the previous commit and proceed
+    -- directly. Disjoint keys proceed throughout.
     match ← db.begin with
     | .error e => Test.check h false s!"begin failed: {repr e.error}"
     | .ok parts =>
@@ -676,30 +706,53 @@ private def scenarioContention (h : Test.Harness) : IO Unit := do
             withMutex maxReadMs.mutex
               (maxReadMs.value.modify (fun m => max m elapsed.toUInt64))
           aInc ready
-          -- Writers proceed strictly in turn order.
+          -- The hot write, in turn order so the committed
+          -- history's put order is deterministic: it waits
+          -- on the holder's lock (and then on each earlier
+          -- worker's) before it can proceed, and the first
+          -- writer's first attempt aborts under
+          -- first-committer-wins — its snapshot predates
+          -- the holder's commit — so it retries under a
+          -- fresh snapshot, in turn, until it lands.
           while (← aGet turn) != t.toUInt64 do
             IO.sleep 1
-          match ← db.begin with
-          | .error e =>
-            flFail fails s!"contention write begin: {repr e.error}"
-          | .ok wparts =>
-            let writerTx := Tx.ofParts db.txDb wparts
-            match ← writerTx.put (bytesOf "hot")
-                (encodeValue 1 (t.toUInt64 + 1) false) with
+          let mut wrote := false
+          let mut gaveUp := false
+          let mut attempts : Nat := 0
+          while !wrote && !gaveUp && attempts < 100 do
+            attempts := attempts + 1
+            match ← db.begin with
             | .error e =>
-              flFail fails s!"contention write put: {repr e.error}"
-            | .ok () =>
-              match ← writerTx.commit with
+              flFail fails s!"contention write begin: {repr e.error}"
+              gaveUp := true
+            | .ok wparts =>
+              let writerTx := Tx.ofParts db.txDb wparts
+              match ← writerTx.put (bytesOf "hot")
+                  (encodeValue 1 (t.toUInt64 + 1) false) with
               | .error e =>
-                flFail fails s!"contention write commit: {repr e.error}"
+                if e.error != .txAborted then
+                  flFail fails s!"contention write put: {repr e.error}"
+                  gaveUp := true
+                -- TxAborted: FCW abort — retry fresh.
               | .ok () =>
-                recordCommit history
-                  #[(bytesOf "hot",
-                     { counter := 1, deleted := false,
-                       writer := t.toUInt64 + 1,
-                       putSeq := t.toUInt64 + 2,
-                       readCounter := 0, readWriter := 0 })] #[]
-            writerTx.destroy
+                match ← writerTx.commit with
+                | .error e =>
+                  if e.error != .txAborted then
+                    flFail fails
+                      s!"contention write commit: {repr e.error}"
+                    gaveUp := true
+                  -- TxAborted: FCW abort — retry fresh.
+                | .ok () =>
+                  recordCommit history
+                    #[(bytesOf "hot",
+                       { counter := 1, deleted := false,
+                         writer := t.toUInt64 + 1,
+                         putSeq := t.toUInt64 + 2,
+                         readCounter := 0, readWriter := 0 })] #[]
+                  wrote := true
+              writerTx.destroy
+          if !wrote then
+            flFail fails "contention: hot-key write never landed"
           aInc hotDone
           aInc turn)
       while (← aGet ready) != 4 do
@@ -777,6 +830,227 @@ private def scenarioContention (h : Test.Harness) : IO Unit := do
         "hammer: a batch made no progress"
     drainFails h engine.fails
     checkLiveScan h engine "contention hammer"
+    match ← db.shutdown with
+    | .error e => Test.check h false s!"shutdown failed: {repr e.error}"
+    | .ok () => pure ()
+    db.destroy
+  cleanup base
+
+/-- Scenario: FCW race (design-mvcc/01 section 6). Two
+writers race one key from the same snapshot: exactly one
+commits; the loser's write aborts with TxAborted
+(first-committer-wins) instead of silently superseding a
+version its snapshot never saw. Repeated over many rounds;
+after each round the committed value is the winner's. -/
+private def scenarioFcwRace (h : Test.Harness) : IO Unit := do
+  let base := ← scratchPath "fcwrace"
+  if let some db ← openDb h base then
+    let fails ← failLogNew
+    match ← db.begin with
+    | .error e => Test.check h false s!"begin failed: {repr e.error}"
+    | .ok parts =>
+      let seed := Tx.ofParts db.txDb parts
+      match ← seed.put (bytesOf "race") (encodeValue 1 0 false) with
+      | .error e => Test.check h false s!"seed put failed: {repr e.error}"
+      | .ok () => pure ()
+      match ← seed.commit with
+      | .error e => Test.check h false s!"seed commit failed: {repr e.error}"
+      | .ok () => pure ()
+      seed.destroy
+    for round in [0:60] do
+      let begunCount ← aCounterNew
+      let winner ← aCounterNew  -- 0 = none yet, else me + 1
+      let loserAborted ← aCounterNew
+      let racer : UInt64 → IO Unit := fun me => do
+        match ← db.begin with
+        | .error _ => flFail fails "fcw race: begin failed"
+        | .ok parts =>
+          let tx := Tx.ofParts db.txDb parts
+          let _ ← aFetchAdd begunCount
+          while (← aGet begunCount) < 2 do
+            IO.sleep 1
+          let value := round.toUInt64 * 2 + me + 1
+          match ← tx.put (bytesOf "race") (encodeValue 1 value false) with
+          | .error e =>
+            if e.error == .txAborted then
+              aInc loserAborted
+            else
+              flFail fails "fcw race: put failed unexpectedly"
+          | .ok () =>
+            match ← tx.commit with
+            | .error e =>
+              if e.error == .txAborted then
+                aInc loserAborted
+              else
+                flFail fails "fcw race: commit failed unexpectedly"
+            | .ok () => aStore winner (me + 1)
+          tx.destroy
+      let ta ← spawnWorker (racer 0)
+      let tb ← spawnWorker (racer 1)
+      let _ ← IO.wait ta
+      let _ ← IO.wait tb
+      let w ← aGet winner
+      Test.check h (w != 0) "fcw race: no winner"
+      Test.checkEq h (← aGet loserAborted) 1 "fcw race: loser count"
+      match ← db.begin with
+      | .error e => Test.check h false s!"begin failed: {repr e.error}"
+      | .ok parts =>
+        let tx := Tx.ofParts db.txDb parts
+        match ← tx.get (bytesOf "race") with
+        | .error e =>
+          Test.check h false s!"fcw race: get failed: {repr e.error}"
+        | .ok value =>
+          match decodeValue value with
+          | some (counter, writer, _) =>
+            if w != 0 then
+              Test.checkEq h counter 1 "fcw race: counter"
+              Test.checkEq h writer (round.toUInt64 * 2 + w)
+                "fcw race: winner's value stands"
+          | none => Test.check h false "fcw race: value corrupt"
+        match ← tx.commit with
+        | .error e =>
+          Test.check h false s!"fcw race: read commit failed: {repr e.error}"
+        | .ok () => pure ()
+        tx.destroy
+    drainFails h fails
+    match ← db.shutdown with
+    | .error e => Test.check h false s!"shutdown failed: {repr e.error}"
+    | .ok () => pure ()
+    db.destroy
+  cleanup base
+
+/-- Scenario: chainfree (deferred chain frees, 06 section
+5.3). Regression scenario for the chain-free race the FCW
+round exposed: long-lived snapshot readers resolve a
+committed version whose inline value a concurrent writer
+converts into an overflow chain; the writer then rolls
+back (undo restores the inline cell) while a churn thread
+reallocates pages for other keys' chains. A reader that
+materialises the chain after an immediate free would read
+freed/reused pages — Corrupt, or another key's bytes. The
+writer never commits, so every read must return the seeded
+value exactly; any error or byte mismatch is a failure.
+Abort cleanup's deferred-free rule (06 section 5.3) is
+what makes the readers' liveness the pin: no chain a
+reader can hold is freed while its transaction is
+active. -/
+private def scenarioChainfree (h : Test.Harness) : IO Unit := do
+  let base := ← scratchPath "chainfree"
+  if let some db ← openDb h base then
+    let fails ← failLogNew
+    let keys : Array ByteArray :=
+      (List.range 64).map (fun i => numberedKey "victim-" i 3) |>.toArray
+    let v0 := Test.filled 1000 'A'.toUInt8
+    let v1 := Test.filled 1000 'B'.toUInt8
+    let churnValue := Test.filled 5000 'C'.toUInt8
+    match ← db.begin with
+    | .error e => Test.check h false s!"begin failed: {repr e.error}"
+    | .ok parts =>
+      let seed := Tx.ofParts db.txDb parts
+      for key in keys do
+        match ← seed.put key v0 with
+        | .error e =>
+          Test.check h false s!"seed put failed: {repr e.error}"
+        | .ok () => pure ()
+      match ← seed.commit with
+      | .error e => Test.check h false s!"seed commit failed: {repr e.error}"
+      | .ok () => pure ()
+      seed.destroy
+    let stop ← IO.mkRef false
+    let bad ← aCounterNew
+    let reads ← aCounterNew
+    let mut readers : Array (Task (Except IO.Error Unit)) := #[]
+    for _ in [0:4] do
+      readers := readers.push (← spawnWorker do
+        match ← db.begin with
+        | .error _ => pure ()
+        | .ok parts =>
+          let tx := Tx.ofParts db.txDb parts
+          let mut i : Nat := 0
+          let mut running := true
+          while running do
+            if (← stop.get) || (← aGet bad) != 0 then
+              running := false
+            else
+              match ← tx.get keys[i % keys.size]! with
+              | .error _ =>
+                flFail fails "chainfree: reader get failed"
+                aInc bad
+                running := false
+              | .ok value =>
+                aInc reads
+                if value != v0 then
+                  flFail fails "chainfree: reader saw foreign bytes"
+                  aInc bad
+                  running := false
+              i := i + 1
+          match ← tx.rollback with
+          | .error _ => flFail fails "chainfree: reader rollback failed"
+          | .ok () => pure ()
+          tx.destroy)
+    let churn ← spawnWorker do
+      let mut n : Nat := 0
+      let mut running := true
+      while running do
+        if (← stop.get) || (← aGet bad) != 0 then
+          running := false
+        else
+          match ← db.begin with
+          | .error _ => running := false
+          | .ok parts =>
+            let tx := Tx.ofParts db.txDb parts
+            let key := numberedKey "churn-" (n % 8) 1
+            n := n + 1
+            match ← tx.put key churnValue with
+            | .error _ => running := false
+            | .ok () =>
+              match ← tx.commit with
+              | .error _ => running := false
+              | .ok () => pure ()
+            tx.destroy
+    for _ in [0:300] do
+      if (← aGet bad) == 0 then
+        match ← db.begin with
+        | .error e =>
+          Test.check h false s!"chainfree: writer begin failed: {repr e.error}"
+        | .ok parts =>
+          let tx := Tx.ofParts db.txDb parts
+          let mut ok := true
+          for key in keys do
+            if ok then
+              match ← tx.put key v1 with
+              | .error _ => ok := false
+              | .ok () => pure ()
+          Test.check h ok "chainfree: writer put failed"
+          match ← tx.rollback with
+          | .error e =>
+            Test.check h false
+              s!"chainfree: writer rollback failed: {repr e.error}"
+          | .ok () => pure ()
+          tx.destroy
+    stop.set true
+    for t in readers do
+      let _ ← IO.wait t
+    let _ ← IO.wait churn
+    drainFails h fails
+    IO.println s!"chainfree: {← aGet reads} reads, {← aGet bad} bad"
+    Test.checkEq h (← aGet bad) 0 "chainfree: bad reads"
+    Test.check h ((← aGet reads) > 0) "chainfree: no reads"
+    match ← db.begin with
+    | .error e => Test.check h false s!"begin failed: {repr e.error}"
+    | .ok parts =>
+      let tx := Tx.ofParts db.txDb parts
+      for key in keys do
+        match ← tx.get key with
+        | .error e =>
+          Test.check h false s!"chainfree: final get failed: {repr e.error}"
+        | .ok value =>
+          Test.check h (value == v0) "chainfree: final value is the seed"
+      match ← tx.rollback with
+      | .error e =>
+        Test.check h false s!"chainfree: final rollback failed: {repr e.error}"
+      | .ok () => pure ()
+      tx.destroy
     match ← db.shutdown with
     | .error e => Test.check h false s!"shutdown failed: {repr e.error}"
     | .ok () => pure ()
@@ -969,6 +1243,8 @@ private def scenarioLogmt (h : Test.Harness) : IO Unit := do
 def run (h : Test.Harness) : IO Unit := do
   scenarioStress h
   scenarioContention h
+  scenarioFcwRace h
+  scenarioChainfree h
   scenarioStorm h
   scenarioLogmt h
 

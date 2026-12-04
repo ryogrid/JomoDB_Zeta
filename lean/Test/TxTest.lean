@@ -332,6 +332,36 @@ private def forcedAbortRollsBackEarlierWrites (h : Harness) :
     checkCommitted h db "held" (some "by-other") "tx-forced: held stands"
     checkDbShutdown h db
 
+/-- FCW on the deferred path (01 sections 5.2 and 6,
+OD-F1): a put staged to the spill file applies only at
+commit, so the conflict check runs then. The small
+configured memory limit makes a spill-granularity value
+stage deterministically (the fuzz campaign's trick). The
+put itself succeeds; commit() returns TxAborted, and the
+transaction's earlier immediate write is undone with the
+rest. -/
+private def fcwDeferredConflictAbortsCommit (h : Harness) :
+    IO Unit := do
+  match ← openFreshWithConfig h "fcwdeferred"
+      "memory.transaction_limit_bytes = 4096\n" with
+  | none => return
+  | some db =>
+    commitKv h db "k" "v0"
+    match ← beginParts h db with
+    | none => return
+    | some tp =>
+      let t := Tx.ofParts db.txDb tp
+      commitKv h db "k" "u"  -- head committed after S(t)
+      expectOk h (← t.put (bytesOf "other") (bytesOf "mine"))
+        "tx-fcw: put other"
+      expectOk h (← t.put (bytesOf "k")
+        (filled 1100000 'x'.toUInt8)) "tx-fcw: put staged"
+      expectErr h (← t.commit) .txAborted "tx-fcw: commit aborts"
+      t.destroy
+    checkCommitted h db "k" (some "u") "tx-fcw: k stands"
+    checkCommitted h db "other" none "tx-fcw: other undone"
+    checkDbShutdown h db
+
 private def rollbackCorrectness (h : Harness) : IO Unit := do
   match ← openFresh h "rollback" with
   | none => return
@@ -938,6 +968,7 @@ def run (h : Harness) : IO Unit := do
   abortConsistency h
   configSizeLimits h
   forcedAbortRollsBackEarlierWrites h
+  fcwDeferredConflictAbortsCommit h
   rollbackCorrectness h
   finishedTxIsInert h
   destructorRollsBack h

@@ -700,7 +700,11 @@ the slot is claimed only when the lock is granted and the
 stream created). A transaction that already holds the
 key's lock proceeds without waiting, as put does. A failed
 lock wait aborts the transaction, as in put, and reports
-through the same mapping. Returns the stream's parts;
+through the same mapping. The first-committer-wins check
+runs at open, under the just-granted lock and before the
+slot is claimed (design-mvcc/09 section 2.5, OD-F3): a
+conflict aborts the transaction whole, before any byte is
+streamed. Returns the stream's parts;
 `PutStream.ofParts` assembles the handle. -/
 def streamPut (tx : Tx) (key : ByteArray) :
     IO (Result PutStreamParts) := do
@@ -716,6 +720,25 @@ def streamPut (tx : Tx) (key : ByteArray) :
   if lock != .granted then
     let _ ← tx.abortTransaction
     return .error { error := lockFailureError lock }
+  -- The FCW check at open (design-mvcc/09 section 2.5):
+  -- the lock is held from here to the transaction's
+  -- terminal transition, so the head read now still holds
+  -- at finish — the re-check inside applyPut there is a
+  -- backstop that cannot fire. Failing here costs one head
+  -- read and no chain pages, instead of discovering the
+  -- conflict after the whole value has streamed. (The C++
+  -- reads the head through a fresh `Tree` over the inner;
+  -- the port's is `db.tree`, the same construction.)
+  match ← db.tree.headState key with
+  | .error e =>
+    let _ ← tx.abortTransaction
+    return .error e
+  | .ok hs =>
+    match ← checkWriteConflict db (← stateRef.get) hs true with
+    | .error e =>
+      let _ ← tx.abortTransaction
+      return .error e
+    | .ok () => pure ()
   let owner ← mintStreamOwner
   let charge ← db.budget.charge kPutStreamChargeBytes
   let streamRef ← IO.mkRef

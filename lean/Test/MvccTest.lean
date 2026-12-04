@@ -18,6 +18,10 @@ Adaptations:
   `TxState` in an `IO.Ref` and registers it through
   `DbInner.tryRegisterTx` / `unregisterTx`, the port's form
   of the C++ `TxState` + `try_register_tx` pair.
+- The interposed-delete scenario and the `fcw_*` scenarios
+  are the C++ suite's post-FCW form (the FCW adoption,
+  design-mvcc/09): interposition now aborts the writer
+  instead of standing.
 -/
 import JomoDB.Api
 import JomoDB.Config
@@ -334,11 +338,27 @@ private def hotKeyUpdatesUnbounded (h : Harness) : IO Unit := do
     expectOk h (← db.shutdown) "mvcc: hotkey shutdown"
   cleanup base
 
-/-- Interposed delete (01 sections 2 and 5.1): a transaction
-whose snapshot predates the current head deletes the key —
-the delete is applied to the newest version standing, whose
-creator committed after the deleter's snapshot. The deleter's
-own reads must still see the key as absent. -/
+/-- Gets `key` on `tx` and checks the value's string form. -/
+private def expectGet (h : Harness) (tx : Tx) (key expected : String) :
+    IO Unit := do
+  match ← tx.get (bytesOf key) with
+  | .ok v => checkEq h (stringOf v) expected s!"mvcc: get {key}"
+  | .error _ => check h false s!"mvcc: get {key}"
+
+/-- Interposed delete, under first-committer-wins (01
+section 6, OD-5 as decided 2026-12-04): a transaction whose
+snapshot predates the current head tries to delete the key.
+Before FCW the delete was applied to the newest version
+standing, whose creator committed after the deleter's
+snapshot, and the deleter's own reads then had to see the
+key as absent — the walk's deleter-reject (deleter ==
+reader) stopping at that head rather than falling back to
+the version the snapshot can see (the regression found by
+fuzz_ops_test seed 3). That walk case is no longer
+reachable through the public API: the mark can no longer
+be placed, because the delete itself now aborts the
+deleter with TxAborted, the transaction ends, and the
+interposed version stands untouched. -/
 private def interposedDeleteHidesKey (h : Harness) : IO Unit := do
   let base ← scratchPath "interposed"
   cleanup base
@@ -351,25 +371,255 @@ private def interposedDeleteHidesKey (h : Harness) : IO Unit := do
     | none => return
     | some rp =>
       let reader := Tx.ofParts db.txDb rp
+      -- The snapshot read still works before the write.
+      expectGet h reader "K" "v0"
       commitPut h db "K" "v1"  -- new head, after snapshot
-      expectOk h (← reader.delete_ (bytesOf "K")) "mvcc: interposed delete"
-      expectErr h (← reader.get (bytesOf "K")) .notFound
-        "mvcc: deleter get is NotFound"
-      match ← reader.scanRange ByteArray.empty ByteArray.empty with
-      | .error _ => check h false "mvcc: deleter scan"
-      | .ok entries =>
-        check h (entries.all fun e => e.key != bytesOf "K")
-          "mvcc: deleter scan hides K"
-      expectOk h (← reader.commit) "mvcc: deleter commit"
-    -- And the delete itself stands for later transactions.
+      expectErr h (← reader.delete_ (bytesOf "K")) .txAborted
+        "mvcc: interposed delete aborts"
+      -- The abort is whole-transaction: the handle is
+      -- ended, so commit reports it no longer active.
+      expectErr h (← reader.commit) .txNotActive
+        "mvcc: aborted handle commit"
+    -- The delete did not stand: a fresh transaction reads v1.
     match ← beginTx h db with
     | none => return
     | some fp =>
       let fresh := Tx.ofParts db.txDb fp
-      expectErr h (← fresh.get (bytesOf "K")) .notFound
-        "mvcc: fresh get is NotFound"
+      expectGet h fresh "K" "v1"
       expectOk h (← fresh.commit) "mvcc: fresh commit"
     expectOk h (← db.shutdown) "mvcc: interposed shutdown"
+  cleanup base
+
+/-- FCW, the section 2 example inverted (01 sections 2 and
+6): T reads acct = 10; U overwrites acct = 100 and commits;
+T's put of acct — which the pre-FCW rules allowed, silently
+superseding a version T's snapshot never saw — now aborts T
+with TxAborted, and the abort takes T's earlier successful
+write to a disjoint key with it (whole-transaction abort,
+OD-F6). -/
+private def fcwInterposedPutAborts (h : Harness) : IO Unit := do
+  let base ← scratchPath "fcwput"
+  cleanup base
+  match ← Db.open base with
+  | .error _ => check h false "mvcc: fcwput open"
+  | .ok db =>
+    check h true "mvcc: fcwput open"
+    commitPut h db "acct" "10"
+    match ← beginTx h db with
+    | none => return
+    | some tp =>
+      let t := Tx.ofParts db.txDb tp
+      expectGet h t "acct" "10"
+      commitPut h db "acct" "100"
+      -- A disjoint write first: it succeeds on its own...
+      expectOk h (← t.put (bytesOf "other") (bytesOf "x"))
+        "mvcc: fcwput disjoint put"
+      -- ...but the conflicting put aborts the whole
+      -- transaction, so it does not stand either.
+      expectErr h (← t.put (bytesOf "acct") (bytesOf "200")) .txAborted
+        "mvcc: fcwput conflicting put aborts"
+      expectErr h (← t.commit) .txNotActive "mvcc: fcwput commit"
+    match ← beginTx h db with
+    | none => return
+    | some fp =>
+      let fresh := Tx.ofParts db.txDb fp
+      expectGet h fresh "acct" "100"
+      expectErr h (← fresh.get (bytesOf "other")) .notFound
+        "mvcc: fcwput other rolled back"
+      expectOk h (← fresh.commit) "mvcc: fcwput fresh commit"
+    expectOk h (← db.shutdown) "mvcc: fcwput shutdown"
+  cleanup base
+
+/-- FCW, no false positives: a put over a head committed at
+or before the writer's snapshot proceeds — both when the
+head is a live version and when it carries a deleter mark
+committed at or before the snapshot (the deleter arm
+compares strictly greater, OD-F2 — the mark's csn here is
+exactly the writer's snapshot, the boundary case). -/
+private def fcwPreSnapshotHeadWritable (h : Harness) : IO Unit := do
+  let base ← scratchPath "fcwcalm"
+  cleanup base
+  match ← Db.open base with
+  | .error _ => check h false "mvcc: fcwcalm open"
+  | .ok db =>
+    check h true "mvcc: fcwcalm open"
+    commitPut h db "k" "v0"
+    commitPut h db "k" "v1"
+    match ← beginTx h db with  -- snapshot covers v1
+    | none => return
+    | some tp =>
+      let t := Tx.ofParts db.txDb tp
+      expectOk h (← t.put (bytesOf "k") (bytesOf "v2")) "mvcc: fcwcalm put"
+      expectOk h (← t.commit) "mvcc: fcwcalm commit"
+    -- Tombstone committed before the writer begins.
+    commitPut h db "a" "x"
+    match ← beginTx h db with
+    | none => return
+    | some dp =>
+      let del := Tx.ofParts db.txDb dp
+      expectOk h (← del.delete_ (bytesOf "a")) "mvcc: fcwcalm delete"
+      expectOk h (← del.commit) "mvcc: fcwcalm delete commit"
+    match ← beginTx h db with  -- snapshot covers the mark
+    | none => return
+    | some tp =>
+      let t2 := Tx.ofParts db.txDb tp
+      expectOk h (← t2.put (bytesOf "a") (bytesOf "back"))
+        "mvcc: fcwcalm resurrect-at-boundary"
+      expectOk h (← t2.commit) "mvcc: fcwcalm t2 commit"
+    match ← beginTx h db with
+    | none => return
+    | some fp =>
+      let fresh := Tx.ofParts db.txDb fp
+      expectGet h fresh "k" "v2"
+      expectGet h fresh "a" "back"
+      expectOk h (← fresh.commit) "mvcc: fcwcalm fresh commit"
+    expectOk h (← db.shutdown) "mvcc: fcwcalm shutdown"
+  cleanup base
+
+/-- FCW, the deleter arm and the Delete ordering (01
+section 6, OD-F2):
+- a put over a tombstone whose deleter committed after the
+  writer's snapshot aborts — no resurrection of a key
+  deleted after the snapshot;
+- a delete_ of a key whose head creator postdates the
+  snapshot aborts with TxAborted rather than answering
+  NotFound (the creator arm runs before the NotFound
+  return);
+- a delete_ of a key tombstoned after the snapshot whose
+  creator predates it answers NotFound and the transaction
+  lives on. -/
+private def fcwDeleterArmAndDeleteOrdering (h : Harness) :
+    IO Unit := do
+  let base ← scratchPath "fcwdel"
+  cleanup base
+  match ← Db.open base with
+  | .error _ => check h false "mvcc: fcwdel open"
+  | .ok db =>
+    check h true "mvcc: fcwdel open"
+    -- Resurrection case.
+    commitPut h db "k" "v0"
+    match ← beginTx h db with
+    | none => return
+    | some tp =>
+      let t := Tx.ofParts db.txDb tp
+      match ← beginTx h db with
+      | none => return
+      | some dp =>
+        let del := Tx.ofParts db.txDb dp
+        expectOk h (← del.delete_ (bytesOf "k")) "mvcc: fcwdel delete"
+        expectOk h (← del.commit) "mvcc: fcwdel delete commit"
+      expectErr h (← t.put (bytesOf "k") (bytesOf "zombie")) .txAborted
+        "mvcc: fcwdel resurrection aborts"
+    -- Creator-arm ordering: the key was created after the
+    -- deleter's snapshot, so its snapshot says "absent" —
+    -- the answer is the abort, not NotFound.
+    match ← beginTx h db with
+    | none => return
+    | some tp =>
+      let t2 := Tx.ofParts db.txDb tp
+      commitPut h db "new" "v"
+      expectErr h (← t2.delete_ (bytesOf "new")) .txAborted
+        "mvcc: fcwdel delete of post-snapshot head aborts"
+    -- NotFound case: creator at or before the snapshot,
+    -- deleter after it — the key is absent for this
+    -- transaction already, and delete_ says so without
+    -- aborting.
+    commitPut h db "m" "v0"
+    match ← beginTx h db with
+    | none => return
+    | some tp =>
+      let t3 := Tx.ofParts db.txDb tp
+      match ← beginTx h db with
+      | none => return
+      | some dp =>
+        let del3 := Tx.ofParts db.txDb dp
+        expectOk h (← del3.delete_ (bytesOf "m")) "mvcc: fcwdel delete m"
+        expectOk h (← del3.commit) "mvcc: fcwdel delete m commit"
+      expectErr h (← t3.delete_ (bytesOf "m")) .notFound
+        "mvcc: fcwdel delete of tombstone is NotFound"
+      expectOk h (← t3.commit) "mvcc: fcwdel t3 still alive"
+    expectOk h (← db.shutdown) "mvcc: fcwdel shutdown"
+  cleanup base
+
+/-- FCW, own writes never trip the check: overwriting the
+transaction's own head, deleting its own version, and
+putting again after its own delete all proceed — the
+check's creator/deleter tests exclude the writer itself,
+as does the lock it already holds. -/
+private def fcwOwnWritesUnaffected (h : Harness) : IO Unit := do
+  let base ← scratchPath "fcwown"
+  cleanup base
+  match ← Db.open base with
+  | .error _ => check h false "mvcc: fcwown open"
+  | .ok db =>
+    check h true "mvcc: fcwown open"
+    commitPut h db "k" "v0"
+    match ← beginTx h db with
+    | none => return
+    | some tp =>
+      let t := Tx.ofParts db.txDb tp
+      expectOk h (← t.put (bytesOf "k") (bytesOf "mine1")) "mvcc: fcwown put 1"
+      expectOk h (← t.put (bytesOf "k") (bytesOf "mine2")) "mvcc: fcwown put 2"
+      expectOk h (← t.delete_ (bytesOf "k")) "mvcc: fcwown delete"
+      expectOk h (← t.put (bytesOf "k") (bytesOf "back")) "mvcc: fcwown put back"
+      expectGet h t "k" "back"
+      expectOk h (← t.commit) "mvcc: fcwown commit"
+    match ← beginTx h db with
+    | none => return
+    | some tp =>
+      let t2 := Tx.ofParts db.txDb tp
+      expectOk h (← t2.put (bytesOf "fresh") (bytesOf "x")) "mvcc: fcwown put fresh"
+      expectOk h (← t2.delete_ (bytesOf "fresh")) "mvcc: fcwown delete fresh"
+      expectOk h (← t2.commit) "mvcc: fcwown t2 commit"
+    match ← beginTx h db with
+    | none => return
+    | some fp =>
+      let fresh := Tx.ofParts db.txDb fp
+      expectGet h fresh "k" "back"
+      expectErr h (← fresh.get (bytesOf "fresh")) .notFound
+        "mvcc: fcwown fresh absent"
+      expectOk h (← fresh.commit) "mvcc: fcwown fresh commit"
+    expectOk h (← db.shutdown) "mvcc: fcwown shutdown"
+  cleanup base
+
+/-- FCW across a restart: recovered versions carry unknown
+status, which the check reads as committed at sequence 0,
+so writing over a recovered head proceeds; conflicts among
+transactions begun after the recovery still fire. -/
+private def fcwRecoveredHeadWritable (h : Harness) : IO Unit := do
+  let base ← scratchPath "fcwrestart"
+  cleanup base
+  match ← Db.open base with
+  | .error _ => check h false "mvcc: fcwrestart open"
+  | .ok db =>
+    check h true "mvcc: fcwrestart open"
+    commitPut h db "k" "v0"
+    expectOk h (← db.shutdown) "mvcc: fcwrestart shutdown"
+  match ← Db.open base with
+  | .error _ => check h false "mvcc: fcwrestart reopen"
+  | .ok db =>
+    check h true "mvcc: fcwrestart reopen"
+    match ← beginTx h db with
+    | none => return
+    | some tp =>
+      let t := Tx.ofParts db.txDb tp
+      expectOk h (← t.put (bytesOf "k") (bytesOf "v1"))
+        "mvcc: fcwrestart put over recovered head"
+      expectOk h (← t.commit) "mvcc: fcwrestart commit"
+    match ← beginTx h db with
+    | none => return
+    | some tp =>
+      let t2 := Tx.ofParts db.txDb tp
+      commitPut h db "k" "v2"  -- after S(t2)
+      expectErr h (← t2.put (bytesOf "k") (bytesOf "v3")) .txAborted
+        "mvcc: fcwrestart post-recovery conflict aborts"
+    match ← beginTx h db with
+    | none => return
+    | some fp =>
+      let fresh := Tx.ofParts db.txDb fp
+      expectGet h fresh "k" "v2"
+      expectOk h (← fresh.commit) "mvcc: fcwrestart fresh commit"
+    expectOk h (← db.shutdown) "mvcc: fcwrestart shutdown 2"
   cleanup base
 
 def run (h : Harness) : IO Unit := do
@@ -379,5 +629,10 @@ def run (h : Harness) : IO Unit := do
   oldestSnapshotRegistry h
   hotKeyUpdatesUnbounded h
   interposedDeleteHidesKey h
+  fcwInterposedPutAborts h
+  fcwPreSnapshotHeadWritable h
+  fcwDeleterArmAndDeleteOrdering h
+  fcwOwnWritesUnaffected h
+  fcwRecoveredHeadWritable h
 
 end Test.MvccTest

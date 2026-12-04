@@ -439,11 +439,15 @@ private def rawValueChainHead (base : String) (key : ByteArray) :
 an aborted transaction's key descriptor must not be
 materialised through a chain page that has since been reused
 for another key's chain. A creates the long key (its key
-chain takes the first overflow page) and stays open; B, the
-future loser, writes another key on the same leaf and stays
-open; A aborts (undo frees the key chain page); C commits a
-one-chain-page value, reusing the freed page as a VALUE
-chain; the crash copy is frozen with B still open. -/
+chain takes the first overflow page) and stays open; B writes
+another key on the same leaf; A aborts (undo removes the long
+key's cell, and the abort cleanup releases its key chain —
+deferred, per 06 section 5.3, until every transaction that
+was active at the abort has ended: B is the last witness, and
+its commit is what drains the deferral and actually frees the
+page); C commits a one-chain-page value, reusing the freed
+page as a VALUE chain; E, the loser, writes and stays open;
+the crash copy is frozen with E still open. -/
 private def loserReplayToleratesReusedKeyChainPage
     (h : Test.Harness) : IO Unit := do
   let base := ← scratchPath "seed14"
@@ -461,34 +465,56 @@ private def loserReplayToleratesReusedKeyChainPage
       match ← a.put (Test.bytesOf longKey) (Test.bytesOf "v1") with
       | .error e => Test.check h false s!"A put failed: {repr e.error}"
       | .ok () => pure ()
-      -- B, the future loser, writes another key on the same
-      -- leaf and stays open across the freeze.
+      -- B writes another key on the same leaf: its Update's
+      -- before-state is the leaf still holding A's cell.
       match ← db.begin with
       | .error e => Test.check h false s!"begin B failed: {repr e.error}"
       | .ok partsB =>
         let b := Tx.ofParts db.txDb partsB
-        match ← b.put (Test.bytesOf "k2") (Test.bytesOf "loser-value") with
+        match ← b.put (Test.bytesOf "k2") (Test.bytesOf "b-value") with
         | .error e => Test.check h false s!"B put failed: {repr e.error}"
         | .ok () => pure ()
-        -- A aborts: undo removes the long key's cell and the
-        -- abort cleanup frees its key chain page.
+        -- A aborts: undo removes the long key's cell, and the
+        -- abort cleanup releases its key chain — deferred
+        -- until B, the last witness active at the abort, ends.
         match ← a.rollback with
         | .error e =>
           Test.check h false s!"A rollback failed: {repr e.error}"
         | .ok () => pure ()
         a.destroy
-        -- C commits a value of exactly one chain page: the
-        -- allocator reuses the freed page as a value chain.
-        commitKv h db "c" (Test.stringOf (Test.filled 4032 'z'.toUInt8))
-        copyDbFiles base copy
-        -- A's key chain head, from the chain's first
-        -- publication in the frozen log.
-        aKeyHead ← firstPublishedChainHead h copy kChainKindKey
+        -- B's commit drains the deferral and actually frees
+        -- the page. (While B stayed open the page would
+        -- remain allocated, however many allocations passed.)
+        match ← b.commit with
+        | .error e =>
+          Test.check h false s!"B commit failed: {repr e.error}"
+        | .ok () => pure ()
         b.destroy
+        -- C commits a value of exactly one chain page: the
+        -- allocator reuses the freed page as a VALUE chain.
+        commitKv h db "c" (Test.stringOf (Test.filled 4032 'z'.toUInt8))
+        -- E, the loser, writes and stays open.
+        match ← db.begin with
+        | .error e => Test.check h false s!"begin E failed: {repr e.error}"
+        | .ok partsE =>
+          let e := Tx.ofParts db.txDb partsE
+          match ← e.put (Test.bytesOf "e") (Test.bytesOf "loser-value") with
+          | .error e =>
+            Test.check h false s!"E put failed: {repr e.error}"
+          | .ok () => pure ()
+          copyDbFiles base copy
+          -- A's key chain head, from the chain's first
+          -- publication in the frozen log — the page A's
+          -- rollback released and C's commit then reused.
+          aKeyHead ← firstPublishedChainHead h copy kChainKindKey
+          -- The session is destroyed without shutdown — for
+          -- the copy, this is the crash, with E still open.
+          e.destroy
     db.destroy
   if let some db ← openDb h copy then
     expectMissing h db longKey
-    expectMissing h db "k2"
+    expectGet h db "k2" "b-value"
+    expectMissing h db "e"
     expectGet h db "c" (Test.stringOf (Test.filled 4032 'z'.toUInt8))
     match ← db.shutdown with
     | .error e => Test.check h false s!"shutdown failed: {repr e.error}"

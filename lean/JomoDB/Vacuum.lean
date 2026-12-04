@@ -140,6 +140,11 @@ structure VacuumDb where
   quarantined page whose release point has passed to Free;
   returns how many moved. -/
   releaseQuarantinedPages : IO UInt64
+  /-- `DbInner::release_deferred_chain_frees`: frees every
+  deferred chain free whose transaction-ID bound has
+  drained (06 section 5.3); returns how many chains were
+  freed. -/
+  releaseDeferredChainFrees : IO UInt64
   /-- `DbInner::committed_delete_count`: the delete-count
   trigger's counter. -/
   committedDeleteCount : IO UInt64
@@ -1399,6 +1404,11 @@ def runVacuumRound (db : VacuumDb) (trigger : String := "manual") :
   let released ← db.releaseQuarantinedPages
   round.modify (fun st =>
     { st with result := { st.result with quarantinedReleased := released } })
+  -- The deferred chain frees of 06 section 5.3 are pumped
+  -- at the same point (their pages likewise carry no
+  -- garbage once freed; the count is not tallied — the
+  -- chains were never this round's work).
+  let _ ← db.releaseDeferredChainFrees
   -- Phase 0 — evaluation and the overflow refresh (05
   -- section 3). An overflow page's garbage figure is not
   -- image-derived: it follows its referencing version's
