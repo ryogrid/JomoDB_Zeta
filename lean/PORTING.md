@@ -58,3 +58,17 @@ semantics is recorded here with its reason._
   behaviour matches: parse failures are `invalidArgument` with the
   `<file>:<line>: <detail>` message, and an unreadable file is `io`
   with the path as the message.
+- TextLog (`JomoDB/TextLog.lean`): the C++ class owns a
+  `std::FILE*` behind a `std::mutex` and closes it from its
+  destructor. The Lean `TextLog` holds an `IO.FS.Handle` in a
+  `Std.Mutex`-guarded state record and has an explicit, idempotent
+  `close` standing in for the destructor (logging after `close` is
+  a no-op); callers close where the C++ object would go out of
+  scope, and dropping the last reference closes the file as well.
+  One observable difference remains: when a rotation step fails,
+  the C++ stderr report embeds `std::error_code::message()` — the
+  OS error text — while the port embeds Lean's rendering of the
+  `IO.Error`, because Lean's IO layer does not expose the raw
+  errno string (the same limitation recorded for Config above).
+  The line format, the other failure reports, and the rotation
+  behaviour are byte-identical.

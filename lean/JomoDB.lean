@@ -10,3 +10,4 @@
 
 import JomoDB.Crc32c
 import JomoDB.Config
+import JomoDB.TextLog
