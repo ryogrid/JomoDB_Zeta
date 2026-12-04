@@ -570,3 +570,32 @@ semantics is recorded here with its reason._
   (4) `scan_first_visible`'s `end` parameter is spelled
   `finish` — `end` is a Lean keyword; the Tree's scan uses
   the same spelling.
+- Spill (`JomoDB/Spill.lean`): the memory budget's counter
+  effects and the spill file's operations; the per-transaction
+  data (the `MemoryCharge` carriers, `SpillReference`, the
+  `SpillFile` state) stays in `TxState.lean`, where it landed
+  with its first consumer. Surface notes, no semantic
+  deviation: (1) The C++ `MemoryCharge` is an RAII handle whose
+  destructor discharges it; Lean has no destructor, so
+  discharge is the explicit `MemoryBudget.discharge` the
+  owning site calls on the carrier — the same explicit-close
+  convention as `File`. The budget itself is an `IO.Ref` total
+  behind a `Std.BaseMutex`, the port's rendering of the C++
+  class's mutex and counter. (2) The spill operations thread
+  the `SpillFile` state by value: an append returns the state
+  with its append point advanced, where the C++ mutates the
+  object in place; the out-span reads (`read_key_at` /
+  `read_value_at`) return the bytes read. (3) The C++
+  `std::string_view` key arguments are `ByteArray`, as
+  everywhere in this port (keys are byte strings; see the Api
+  entry). (4) `unlink_and_close`'s `::unlink` is
+  `IO.FS.removeFile`, with the C++'s ENOENT-is-success rule
+  rendered as: a removal failure whose file is gone afterwards
+  is success, any other is `Error.io` with the OS error where
+  the runtime exposes one. The open-time cleanup's
+  `std::filesystem` walk is `System.FilePath.readDir`, and its
+  regular-file test is the path metadata's file type. (5)
+  `cleanupSpillFiles` takes the text log as an `Option` where
+  the C++ takes a nullable pointer; a directory that cannot be
+  listed ends the scan silently, as the C++'s error-code
+  iterator does.

@@ -73,7 +73,7 @@ with `lake exe jomodb-test` once Phase 10 lands the harness.
       (`src/core/tx_state.hpp`)
 - [x] VersionStore — in-leaf version segments, version-batch spill,
       snapshot visibility (`src/tx/version_store.hpp/.cpp`)
-- [ ] MemoryBudget + SpillFile — the per-database soft memory limit
+- [x] MemoryBudget + SpillFile — the per-database soft memory limit
       and spill staging (`src/tx/memory_budget.hpp`,
       `src/tx/spill_file.hpp/.cpp`)
 - [ ] LockManager — waiting locks with deadlock detection and victim
