@@ -23,3 +23,4 @@ import JomoDB.PageDiff
 import JomoDB.Tree
 import JomoDB.LogRecord
 import JomoDB.LogManager
+import JomoDB.Checkpoint

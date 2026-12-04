@@ -410,3 +410,36 @@ semantics is recorded here with its reason._
   chunk or the first non-chunk record, wire kind/state bytes
   validated through `FsmKind.ofByte?` / `FsmState.ofByte?`,
   and coverage beyond the meta page's `page_count` rejected.
+- Checkpoint (`JomoDB/Checkpoint.lean`): a step-for-step port
+  of `run_checkpoint` — sharp pre-flush, Begin + flush, ATT/DPT
+  snapshot, snapshot-page flush + DB sync, FsmSnapshot chunks,
+  End + flush, FPI note, step 5 meta publish, step 6
+  truncation, with the fuzzy-only stop-flag polls at exactly
+  the C++'s points (after Begin, after the snapshot, after
+  the page flush, before each chunk, and as the last poll
+  before the End append). Three surface notes, no semantic
+  deviation: (1) The C++ runs over `DbInner&`; the port runs
+  over a `CheckpointDb`, the DbInner slice in the
+  injected-interface style of `ChainDb` / `TreeDb` — the
+  landed subsystems (pool, disk, log, FSM, text log) are
+  carried as values, and DbInner's own operations (the
+  ATT-maintaining appends, `att_snapshot`, root / page-count
+  reads, the scheduler stop flag, `note_checkpoint_end`, and
+  `publish_checkpoint_meta` — whose publish-to-the-other-copy,
+  next-generation, fsync-before-return mechanics stay inside
+  it, as they stay inside DbInner's `write_meta_locked` in
+  the C++) are injected as functions for the Phase 9 assembly
+  to supply. The ATT snapshot is the injected
+  `attSnapshot : IO (Array AttEntry)` returning the log
+  codec's entry type, exactly `DbInner::att_snapshot`'s
+  contract. (2) The step sequence runs in
+  `ExceptT ErrorState IO`, with `runCheckpoint` as the one
+  boundary that logs a failure once at ERROR — the C++
+  `fail` lambda's home; no step catches an error, so a run
+  aborts at the failing step and leaves exactly what the C++
+  leaves (a durable Begin and any FsmSnapshot chunks stand,
+  the previous meta page and the untruncated log stay in
+  place). (3) The done line's `duration_ms` is an
+  `IO.monoMsNow` difference where the C++ reads
+  `std::chrono::steady_clock`; the text log lines are
+  otherwise byte-identical in content.
