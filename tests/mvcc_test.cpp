@@ -324,17 +324,20 @@ void hot_key_updates_unbounded() {
     cleanup(base);
 }
 
-// Interposed delete (01 sections 2 and 5.1): a transaction
-// whose snapshot predates the current head deletes the key —
-// the delete is applied to the newest version standing, whose
-// creator committed after the deleter's snapshot. The deleter's
-// own reads must still see the key as absent: the walk's
-// deleter-reject (deleter == reader) stops at that head and
-// never falls back to the version the snapshot can see.
-// (Regression: the walk once evaluated the creator test first
-// and skipped the interposed head, returning the pre-snapshot
-// value to the deleter's Get and ScanRange; found by
-// fuzz_ops_test seed 3.)
+// Interposed delete, under first-committer-wins (01 section
+// 6, OD-5 as decided 2026-12-04): a transaction whose
+// snapshot predates the current head tries to delete the
+// key. Before FCW the delete was applied to the newest
+// version standing, whose creator committed after the
+// deleter's snapshot, and the deleter's own reads then had
+// to see the key as absent — the walk's deleter-reject
+// (deleter == reader) stopping at that head rather than
+// falling back to the version the snapshot can see (the
+// regression found by fuzz_ops_test seed 3). That walk case
+// is no longer reachable through the public API: the mark
+// can no longer be placed, because the delete itself now
+// aborts the deleter with TxAborted, the transaction ends,
+// and the interposed version stands untouched.
 void interposed_delete_hides_key() {
     const std::string base = scratch_path("interposed");
     cleanup(base);
@@ -345,27 +348,247 @@ void interposed_delete_hides_key() {
     auto reader = db.value().begin();  // snapshot: K = v0
     CHECK(reader.has_value());
     if (!reader) return;
+    // The snapshot read still works before the write.
+    auto before = reader.value().get("K");
+    CHECK(before.has_value() && string_of(before.value()) == "v0");
     commit_put(db.value(), "K", "v1");  // new head, after snapshot
-    CHECK(reader.value().delete_("K").has_value());
-    auto got = reader.value().get("K");
-    CHECK(!got && got.error().error == Error::NotFound);
-    auto entries = reader.value().scan_range("", "");
-    CHECK(entries.has_value());
-    if (entries) {
-        bool seen = false;
-        for (const auto& e : entries.value()) seen |= e.key == "K";
-        CHECK(!seen);
-    }
-    CHECK(reader.value().commit().has_value());
-    // And the delete itself stands for later transactions.
+    auto deleted = reader.value().delete_("K");
+    CHECK(!deleted && deleted.error().error == Error::TxAborted);
+    // The abort is whole-transaction: the handle is ended,
+    // so commit reports it no longer active.
+    auto committed = reader.value().commit();
+    CHECK(!committed && committed.error().error == Error::TxNotActive);
+    // The delete did not stand: a fresh transaction reads v1.
     auto fresh = db.value().begin();
     CHECK(fresh.has_value());
     if (fresh) {
         auto got2 = fresh.value().get("K");
-        CHECK(!got2 && got2.error().error == Error::NotFound);
+        CHECK(got2.has_value() && string_of(got2.value()) == "v1");
         CHECK(fresh.value().commit().has_value());
     }
     CHECK(db.value().shutdown().has_value());
+    cleanup(base);
+}
+
+// FCW, the section 2 example inverted (01 sections 2 and
+// 6): T reads acct = 10; U overwrites acct = 100 and
+// commits; T's put of acct — which the pre-FCW rules
+// allowed, silently superseding a version T's snapshot
+// never saw — now aborts T with TxAborted, and the abort
+// takes T's earlier successful write to a disjoint key
+// with it (whole-transaction abort, OD-F6).
+void fcw_interposed_put_aborts() {
+    const std::string base = scratch_path("fcwput");
+    cleanup(base);
+    auto db = Db::open(base);
+    CHECK(db.has_value());
+    if (!db) return;
+    commit_put(db.value(), "acct", "10");
+    auto t = db.value().begin();
+    CHECK(t.has_value());
+    if (!t) return;
+    auto seen = t.value().get("acct");
+    CHECK(seen.has_value() && string_of(seen.value()) == "10");
+    commit_put(db.value(), "acct", "100");
+    // A disjoint write first: it succeeds on its own...
+    CHECK(t.value().put("other", bytes_of("x")).has_value());
+    // ...but the conflicting put aborts the whole
+    // transaction, so it does not stand either.
+    auto bad = t.value().put("acct", bytes_of("200"));
+    CHECK(!bad && bad.error().error == Error::TxAborted);
+    auto committed = t.value().commit();
+    CHECK(!committed && committed.error().error == Error::TxNotActive);
+    auto fresh = db.value().begin();
+    CHECK(fresh.has_value());
+    if (fresh) {
+        auto acct = fresh.value().get("acct");
+        CHECK(acct.has_value() && string_of(acct.value()) == "100");
+        auto other = fresh.value().get("other");
+        CHECK(!other && other.error().error == Error::NotFound);
+        CHECK(fresh.value().commit().has_value());
+    }
+    CHECK(db.value().shutdown().has_value());
+    cleanup(base);
+}
+
+// FCW, no false positives: a put over a head committed at
+// or before the writer's snapshot proceeds — both when the
+// head is a live version and when it carries a deleter
+// mark committed at or before the snapshot (the deleter
+// arm compares strictly greater, OD-F2).
+void fcw_pre_snapshot_head_writable() {
+    const std::string base = scratch_path("fcwcalm");
+    cleanup(base);
+    auto db = Db::open(base);
+    CHECK(db.has_value());
+    if (!db) return;
+    commit_put(db.value(), "k", "v0");
+    commit_put(db.value(), "k", "v1");
+    auto t = db.value().begin();  // snapshot covers v1
+    CHECK(t.has_value());
+    if (!t) return;
+    CHECK(t.value().put("k", bytes_of("v2")).has_value());
+    CHECK(t.value().commit().has_value());
+    // Tombstone committed before the writer begins.
+    commit_put(db.value(), "a", "x");
+    auto del = db.value().begin();
+    CHECK(del.has_value());
+    CHECK(del.value().delete_("a").has_value());
+    CHECK(del.value().commit().has_value());
+    auto t2 = db.value().begin();  // snapshot covers the mark
+    CHECK(t2.has_value());
+    if (!t2) return;
+    CHECK(t2.value().put("a", bytes_of("back")).has_value());
+    CHECK(t2.value().commit().has_value());
+    auto fresh = db.value().begin();
+    CHECK(fresh.has_value());
+    if (fresh) {
+        auto k = fresh.value().get("k");
+        CHECK(k.has_value() && string_of(k.value()) == "v2");
+        auto a = fresh.value().get("a");
+        CHECK(a.has_value() && string_of(a.value()) == "back");
+        CHECK(fresh.value().commit().has_value());
+    }
+    CHECK(db.value().shutdown().has_value());
+    cleanup(base);
+}
+
+// FCW, the deleter arm and the Delete ordering (01 section
+// 6, OD-F2):
+//  - a put over a tombstone whose deleter committed after
+//    the writer's snapshot aborts — no resurrection of a
+//    key deleted after the snapshot;
+//  - a delete_ of a key whose head creator postdates the
+//    snapshot aborts with TxAborted rather than answering
+//    NotFound (the creator arm runs before the NotFound
+//    return);
+//  - a delete_ of a key tombstoned after the snapshot
+//    whose creator predates it answers NotFound and the
+//    transaction lives on.
+void fcw_deleter_arm_and_delete_ordering() {
+    const std::string base = scratch_path("fcwdel");
+    cleanup(base);
+    auto db = Db::open(base);
+    CHECK(db.has_value());
+    if (!db) return;
+    // Resurrection case.
+    commit_put(db.value(), "k", "v0");
+    auto t = db.value().begin();
+    CHECK(t.has_value());
+    if (!t) return;
+    auto del = db.value().begin();
+    CHECK(del.has_value());
+    CHECK(del.value().delete_("k").has_value());
+    CHECK(del.value().commit().has_value());  // mark after S(t)
+    auto bad = t.value().put("k", bytes_of("zombie"));
+    CHECK(!bad && bad.error().error == Error::TxAborted);
+    // Creator-arm ordering: the key was created after the
+    // deleter's snapshot, so its snapshot says "absent" —
+    // the answer is the abort, not NotFound.
+    auto t2 = db.value().begin();
+    CHECK(t2.has_value());
+    if (!t2) return;
+    commit_put(db.value(), "new", "v");
+    auto del2 = t2.value().delete_("new");
+    CHECK(!del2 && del2.error().error == Error::TxAborted);
+    // NotFound case: creator at or before the snapshot,
+    // deleter after it — the key is absent for this
+    // transaction already, and delete_ says so without
+    // aborting.
+    commit_put(db.value(), "m", "v0");
+    auto t3 = db.value().begin();
+    CHECK(t3.has_value());
+    if (!t3) return;
+    auto del3 = db.value().begin();
+    CHECK(del3.has_value());
+    CHECK(del3.value().delete_("m").has_value());
+    CHECK(del3.value().commit().has_value());
+    auto nf = t3.value().delete_("m");
+    CHECK(!nf && nf.error().error == Error::NotFound);
+    CHECK(t3.value().commit().has_value());  // still alive
+    CHECK(db.value().shutdown().has_value());
+    cleanup(base);
+}
+
+// FCW, own writes never trip the check: overwriting the
+// transaction's own head, deleting its own version, and
+// putting again after its own delete all proceed — the
+// check's creator/deleter tests exclude the writer
+// itself, as does the lock it already holds.
+void fcw_own_writes_unaffected() {
+    const std::string base = scratch_path("fcwown");
+    cleanup(base);
+    auto db = Db::open(base);
+    CHECK(db.has_value());
+    if (!db) return;
+    commit_put(db.value(), "k", "v0");
+    auto t = db.value().begin();
+    CHECK(t.has_value());
+    if (!t) return;
+    CHECK(t.value().put("k", bytes_of("mine1")).has_value());
+    CHECK(t.value().put("k", bytes_of("mine2")).has_value());
+    CHECK(t.value().delete_("k").has_value());
+    CHECK(t.value().put("k", bytes_of("back")).has_value());
+    auto got = t.value().get("k");
+    CHECK(got.has_value() && string_of(got.value()) == "back");
+    CHECK(t.value().commit().has_value());
+    auto t2 = db.value().begin();
+    CHECK(t2.has_value());
+    if (!t2) return;
+    CHECK(t2.value().put("fresh", bytes_of("x")).has_value());
+    CHECK(t2.value().delete_("fresh").has_value());
+    CHECK(t2.value().commit().has_value());
+    auto fresh = db.value().begin();
+    CHECK(fresh.has_value());
+    if (fresh) {
+        auto k = fresh.value().get("k");
+        CHECK(k.has_value() && string_of(k.value()) == "back");
+        auto f = fresh.value().get("fresh");
+        CHECK(!f && f.error().error == Error::NotFound);
+        CHECK(fresh.value().commit().has_value());
+    }
+    CHECK(db.value().shutdown().has_value());
+    cleanup(base);
+}
+
+// FCW across a restart: recovered versions carry unknown
+// status, which the check reads as committed at sequence
+// 0, so writing over a recovered head proceeds; conflicts
+// among transactions begun after the recovery still fire.
+void fcw_recovered_head_writable() {
+    const std::string base = scratch_path("fcwrestart");
+    cleanup(base);
+    {
+        auto db = Db::open(base);
+        CHECK(db.has_value());
+        if (!db) return;
+        commit_put(db.value(), "k", "v0");
+        CHECK(db.value().shutdown().has_value());
+    }
+    {
+        auto db = Db::open(base);
+        CHECK(db.has_value());
+        if (!db) return;
+        auto t = db.value().begin();
+        CHECK(t.has_value());
+        if (!t) return;
+        CHECK(t.value().put("k", bytes_of("v1")).has_value());
+        CHECK(t.value().commit().has_value());
+        auto t2 = db.value().begin();
+        CHECK(t2.has_value());
+        if (!t2) return;
+        commit_put(db.value(), "k", "v2");  // after S(t2)
+        auto bad = t2.value().put("k", bytes_of("v3"));
+        CHECK(!bad && bad.error().error == Error::TxAborted);
+        auto fresh = db.value().begin();
+        CHECK(fresh.has_value());
+        if (fresh) {
+            auto k = fresh.value().get("k");
+            CHECK(k.has_value() && string_of(k.value()) == "v2");
+            CHECK(fresh.value().commit().has_value());
+        }
+        CHECK(db.value().shutdown().has_value());
+    }
     cleanup(base);
 }
 
@@ -378,6 +601,11 @@ int main() {
     oldest_snapshot_registry();
     hot_key_updates_unbounded();
     interposed_delete_hides_key();
+    fcw_interposed_put_aborts();
+    fcw_pre_snapshot_head_writable();
+    fcw_deleter_arm_and_delete_ordering();
+    fcw_own_writes_unaffected();
+    fcw_recovered_head_writable();
     if (failures == 0) {
         std::printf("mvcc_test: all checks passed\n");
         return 0;

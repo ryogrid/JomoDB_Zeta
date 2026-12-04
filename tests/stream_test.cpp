@@ -413,6 +413,59 @@ void snapshot_isolation() {
 }
 
 // ------------------------------------------------------------------
+// FCW at stream open (08 section 2.1, 01 section 6,
+// OD-F3): stream_put on a key whose head was committed
+// after the transaction's snapshot fails at OPEN with
+// TxAborted and aborts the whole transaction — before any
+// byte is streamed and before the stream slot is claimed.
+// Over a head committed at or before the snapshot, the
+// same open proceeds and the stream finishes and commits
+// normally (the finish-time re-check inside apply_put is
+// the vacuous backstop: the lock is held throughout).
+// ------------------------------------------------------------------
+void fcw_stream_put() {
+    const std::string base = scratch_path("fcwstream");
+    cleanup(base);
+    auto db = Db::open(base);
+    CHECK(db.has_value());
+    if (!db) return;
+    Db& d = db.value();
+    commit_put(d, "k", bytes_of("v0"));
+
+    auto t = d.begin();
+    CHECK(t.has_value());
+    if (!t) return;
+    commit_put(d, "k", bytes_of("v1"));  // head after S(t)
+    auto opened = t.value().stream_put("k");
+    CHECK(!opened && opened.error().error == Error::TxAborted);
+    // Whole-transaction abort: the handle is ended (commit
+    // reports it no longer active), and the committed value
+    // is untouched.
+    auto committed = t.value().commit();
+    CHECK(!committed && committed.error().error == Error::TxNotActive);
+    auto now = committed_get(d, "k");
+    CHECK(now.has_value());
+    if (now) CHECK(same_bytes(*now, bytes_of("v1")));
+
+    // Pre-snapshot head: open, write, finish, commit.
+    auto t2 = d.begin();
+    CHECK(t2.has_value());
+    if (!t2) return;
+    auto stream = t2.value().stream_put("k");
+    CHECK(stream.has_value());
+    if (stream) {
+        CHECK(write_in_chunks(stream.value(), bytes_of("v2"), 1));
+        CHECK(stream.value().finish().has_value());
+    }
+    CHECK(t2.value().commit().has_value());
+    auto after = committed_get(d, "k");
+    CHECK(after.has_value());
+    if (after) CHECK(same_bytes(*after, bytes_of("v2")));
+    CHECK(d.shutdown().has_value());
+    cleanup(base);
+}
+
+// ------------------------------------------------------------------
 // Item 4: abort discards. A finished stream's effects vanish on
 // rollback; an unfinished stream destroyed mid-write aborts its
 // transaction (later calls report TxNotActive), the prior
@@ -1064,9 +1117,12 @@ void mid_stream_errors() {
 
 // ------------------------------------------------------------------
 // Item 9: locking. A stream_put on a key another transaction
-// holds waits, and proceeds when the holder commits; in a
-// deadlock cycle through stream_put opens, the victim's open
-// fails with TxAborted and the survivor completes.
+// holds waits; when the holder commits, first-committer-wins
+// aborts the waiter's open (its snapshot predates the
+// holder's version, 01 section 6), and the waiter retries
+// under a fresh snapshot and completes; in a deadlock cycle
+// through stream_put opens, the victim's open fails with
+// TxAborted and the survivor completes.
 // ------------------------------------------------------------------
 void stream_locking() {
     const std::string base = scratch_path("locking");
@@ -1077,7 +1133,9 @@ void stream_locking() {
     Db& d = db.value();
     commit_put(d, "hot", bytes_of("v0"));
 
-    // Wait, then proceed on the holder's commit.
+    // Wait on the holder's lock; the holder's commit makes
+    // the waiter's snapshot stale for this key, so the open
+    // aborts under FCW and the waiter retries fresh.
     {
         auto holder = d.begin();
         CHECK(holder.has_value());
@@ -1085,22 +1143,34 @@ void stream_locking() {
                   .has_value());
         std::atomic<bool> opened{false};
         std::atomic<bool> open_ok{false};
+        std::atomic<bool> first_aborted{false};
         std::thread waiter([&] {
-            auto tx = d.begin();
-            if (!tx) return;
-            auto stream = tx.value().stream_put("hot");
-            opened.store(true);
-            if (!stream) return;
-            open_ok.store(true);
-            if (!stream.value().write(bytes_of("waited"))) return;
-            if (!stream.value().finish()) return;
-            if (!tx.value().commit()) return;
+            for (int attempt = 0; attempt < 2; ++attempt) {
+                auto tx = d.begin();
+                if (!tx) return;
+                auto stream = tx.value().stream_put("hot");
+                if (attempt == 0) opened.store(true);
+                if (!stream) {
+                    if (attempt == 0 &&
+                        stream.error().error == Error::TxAborted) {
+                        first_aborted.store(true);
+                        continue;  // retry under a fresh snapshot
+                    }
+                    return;
+                }
+                open_ok.store(true);
+                if (!stream.value().write(bytes_of("waited"))) return;
+                if (!stream.value().finish()) return;
+                if (!tx.value().commit()) return;
+                return;
+            }
         });
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
         CHECK(!opened.load());
         CHECK(holder.value().commit().has_value());
         waiter.join();
         CHECK(opened.load());
+        CHECK(first_aborted.load());
         CHECK(open_ok.load());
         auto got = committed_get(d, "hot");
         CHECK(got.has_value());
@@ -2016,6 +2086,7 @@ int main() {
     round_trips();
     read_your_writes_after_finish();
     snapshot_isolation();
+    fcw_stream_put();
     abort_discards();
     crash_mid_stream();
     scan_streaming();

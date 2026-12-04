@@ -297,6 +297,31 @@ void forced_abort_rolls_back_earlier_writes() {
     CHECK(db.shutdown().has_value());
 }
 
+// FCW on the deferred path (01 sections 5.2 and 6,
+// OD-F1): a put staged to the spill file applies only at
+// commit, so the conflict check runs then. The small
+// configured memory limit makes a spill-granularity value
+// stage deterministically (the fuzz campaign's trick). The
+// put itself succeeds; commit() returns TxAborted, and the
+// transaction's earlier immediate write is undone with the
+// rest.
+void fcw_deferred_conflict_aborts_commit() {
+    Db db = open_fresh_with_config(
+        "fcwdeferred", "memory.transaction_limit_bytes = 4096\n");
+    commit_kv(db, "k", "v0");
+    auto t = db.begin();
+    CHECK(t.has_value());
+    if (!t) return;
+    commit_kv(db, "k", "u");  // head committed after S(t)
+    CHECK(t.value().put("other", bytes_of("mine")).has_value());
+    const std::string big(1'100'000, 'x');
+    CHECK(t.value().put("k", bytes_of(big)).has_value());  // staged
+    CHECK_ERR(t.value().commit(), Error::TxAborted);
+    CHECK(committed_get(db, "k") == "u");
+    CHECK(committed_get(db, "other") == std::nullopt);
+    CHECK(db.shutdown().has_value());
+}
+
 void rollback_correctness() {
     Db db = open_fresh("rollback");
     commit_kv(db, "k", "v0");
@@ -818,6 +843,7 @@ int main() {
     abort_consistency();
     config_size_limits();
     forced_abort_rolls_back_earlier_writes();
+    fcw_deferred_conflict_aborts_commit();
     rollback_correctness();
     finished_tx_is_inert();
     destructor_rolls_back();

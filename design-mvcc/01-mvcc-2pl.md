@@ -59,10 +59,13 @@ contract. A transaction `T`:
 - `Put` and `Delete` act on the **latest** state of the key, not on
   `T`'s snapshot: when `T` acquires the key's exclusive lock, every
   previously committed version of the key is final, and `T`'s write
-  supersedes the newest one. An earlier `Get` in `T` may therefore
-  have shown an older value than the one a later `Put` in the same
-  `T` supersedes. This is inherent to the hybrid and is stated here
-  so it is a decision, not a surprise.
+  supersedes the newest one — subject to first-committer-wins
+  (section 6): if the newest version's creator, or its deleter,
+  committed after `S(T)`, the write does not supersede it; the
+  write aborts `T` instead (section 5.3). An earlier `Get` in `T`
+  may therefore have shown an older value than the one a later
+  `Put` in the same `T` supersedes. This is inherent to the hybrid
+  and is stated here so it is a decision, not a surprise.
 - Reads never block and never abort because of a lock conflict.
   A read-only transaction can no longer be aborted by a concurrent
   writer (today it can: `jomodb-design/06` section 7). It writes
@@ -78,25 +81,29 @@ contract. A transaction `T`:
 Net isolation statement, plainly: the result is **snapshot
 isolation for reads combined with strict two-phase locking for
 writes**. Concurrent write-write conflicts on a key are serialized
-by the lock: the second writer waits for the first, then
-supersedes its committed version. There is deliberately no
-first-writer-wins check (section 6; OD-5 rejected
-first-updater-wins), so this must not be read as the
-application-level "no lost update" property of
-read-modify-write: since `Put` acts on the latest state while
+by the lock and resolved by **first-committer-wins** (section 6;
+OD-5): the second writer waits for the first, and may then
+supersede its committed version only if that version was already
+committed at or before the second writer's snapshot. The
+application-level "no lost update" property of read-modify-write
+therefore holds: since `Put` acts on the latest state while
 `Get` reads the snapshot, a value a transaction computed from
-its snapshot can supersede a newer committed value for the same
-key — if `T` read `k = 10`, another transaction then committed
-`k = 100`, and `T` writes the `11` it derived from its snapshot,
-`11` becomes the newest version, and later readers never see
-the `100`. What "no lost update" means in this design is only
-the mechanism-level statement: a committed version is never
-silently dropped from the chain — superseding inserts a new
-head cell and leaves the superseded version linked below it
-(section 5.3), still visible to snapshots taken before the
-superseding commit, until vacuum reclaims it under the rules
-of section 7. What is *not* guaranteed, unlike the current
-SS2PL design, is full serializability: two transactions that read overlapping snapshot
+its snapshot must not supersede a newer committed value for the
+same key — if `T` read `k = 10`, another transaction then
+committed `k = 100`, and `T` writes the `11` it derived from
+its snapshot, `T` aborts with `Error::TxAborted` and `100`
+stands; landing the write is the application's job, by retrying
+the whole transaction under a fresh snapshot. The same rule
+covers deletes: a `Put` over a key another transaction deleted
+and committed after `S(T)` aborts rather than resurrecting the
+key. Underneath that property sits the mechanism-level one: a
+committed version is never silently dropped from the chain —
+superseding inserts a new head cell and leaves the superseded
+version linked below it (section 5.3), still visible to
+snapshots taken before the superseding commit, until vacuum
+reclaims it under the rules of section 7. What is *not*
+guaranteed, unlike the current SS2PL design, is full
+serializability: two transactions that read overlapping snapshot
 state and write disjoint keys can both commit where SS2PL would
 have aborted one of them (write skew). Example: `T1` reads `a` and
 `b`, then writes `a`; `T2` reads `a` and `b`, then writes `b`; if
@@ -639,19 +646,25 @@ lookup against it.
   shared-lock callback disappears; the tree scan no longer
   interacts with the lock manager at all.
 - **`Put(key, value)`** — acquire the exclusive lock on `key`
-  (**waiting**; `02`), then, under the leaf's write latch, act on
-  the chain head per the writer's-view table in 5.3. If the
-  insert would grow the key's in-leaf segment past the spill
-  budget, the spill of section 3.4 runs first, inside the same
-  latch hold and the same operation. Append the physiological
-  Update record(s) for the page changes (`03` section 2.3) as
-  part of the operation, in the order: lock → WAL append → page
-  change, as today.
+  (**waiting**; `02`), then, under the leaf's write latch, run
+  the first-committer-wins check of section 6 against the chain
+  head (both the creator arm and the deleter arm), and then act
+  on the head per the writer's-view table in 5.3. A failed check
+  aborts the transaction with `Error::TxAborted` before anything
+  is applied. If the insert would grow the key's in-leaf segment
+  past the spill budget, the spill of section 3.4 runs first,
+  inside the same latch hold and the same operation. Append the
+  physiological Update record(s) for the page changes (`03`
+  section 2.3) as part of the operation, in the order: lock →
+  WAL append → page change, as today.
 - **`Delete(key)`** — acquire the exclusive lock (waiting), then
-  per 5.3: if the key has no live latest version, return
-  `Error::NotFound` and the transaction continues (unchanged);
-  otherwise set the head version's deleter field to `T` and log
-  the page change. No cell is inserted or removed by a delete.
+  run the check's creator arm (section 6) — a head created after
+  `S(T)` aborts the transaction even if the head also carries a
+  deleter mark — and then per 5.3: if the key has no live latest
+  version, return `Error::NotFound` and the transaction
+  continues (unchanged); otherwise set the head version's
+  deleter field to `T` and log the page change. No cell is
+  inserted or removed by a delete.
 - **The streaming operations** (`08-streaming-api.md`) — no new
   visibility or lock rules. `stream_put` acquires the key's
   exclusive lock at open, as `Put` does, and its `finish()` is
@@ -673,15 +686,25 @@ the exclusive lock — creator at insert, deleter at delete). The
 head is always an in-leaf cell (section 3.1), so the table below
 never has to reach into a batch; spill (section 3.4) moves only
 versions below the head, and only as part of the write that
-supersedes them. Exactly one row applies:
+supersedes them.
+
+Before the table, the first-committer-wins check of section 6
+runs against the head: if the head's creator committed after
+`S(T)`, both operations abort the transaction
+(`Error::TxAborted`) — for `Delete` this precedes even the
+`NotFound` outcome of the last row — and if the head's deleter
+committed after `S(T)`, `Put` aborts (a `Delete` never reaches
+that mark: it is the `NotFound` of the last row). The table
+therefore states the outcomes for heads whose committed creator
+and deleter are at or before `S(T)`. Exactly one row applies:
 
 | Head state | `Put` | `Delete` |
 |---|---|---|
 | No chain (key absent) | insert cell, creator = `T` | `NotFound` |
 | Head creator = `T`, deleter = 0 (own live version) | overwrite the value in place (cell rewrite; chain does not grow) | set deleter = `T` |
 | Head creator = `T`, deleter = `T` (own, self-deleted) | insert a new cell at the head, creator = `T` (the self-deleted cell stays below it) | `NotFound` |
-| Head creator committed/frozen, deleter = 0 | insert a new cell at the head, creator = `T`; the old head becomes the next chain link untouched | set deleter = `T` |
-| Head deleter committed (key deleted in the latest state) | insert a new cell at the head, creator = `T` | `NotFound` |
+| Head creator committed/frozen at or before `S(T)`, deleter = 0 | insert a new cell at the head, creator = `T`; the old head becomes the next chain link untouched | set deleter = `T` |
+| Head deleter committed at or before `S(T)` (key deleted in the latest state) | insert a new cell at the head, creator = `T` | `NotFound` |
 
 Two rows deserve emphasis. *Put over a committed version inserts
 a new cell* — it never edits the old version's bytes or deleter
@@ -706,15 +729,31 @@ field, because older snapshots may still be reading that version.
   table of 5.3 exhaustive: while `T` holds the lock, the head it
   is about to modify cannot be changed by anyone else, and no
   one else can be mid-write on it.
-- **Write-write conflicts block.** A second writer waits on the
-  lock (condition variable in the lock manager; `02` specifies
-  the queues). When the holder commits, the waiter proceeds
-  against the new head (the committed version — row 4/5 of 5.3);
-  when the holder aborts, the waiter proceeds against the
-  restored head. This is *not* first-writer-wins: the first
-  writer does not cause the second to fail; it causes it to
-  wait. The only conflict-driven aborts left are deadlock-victim
-  aborts and lock-wait timeouts, both specified in `02`.
+- **Write-write conflicts block, then first-committer-wins
+  decides.** A second writer waits on the lock (condition
+  variable in the lock manager; `02` specifies the queues).
+  Waiting decides who goes first; the waiter's snapshot then
+  decides whether its write may land. When the holder aborts,
+  the waiter proceeds against the restored head. When the
+  holder commits, the waiter proceeds against the new head
+  (rows 4/5 of 5.3) only if that head's creator committed at
+  or before the waiter's snapshot `S(T)`; if the holder
+  committed after `S(T)`, the waiter's write aborts the waiter
+  with `Error::TxAborted` at apply time, before anything is
+  applied — first-committer-wins. The same test covers the
+  head's deleter mark for a `Put`: a key deleted and committed
+  after `S(T)` aborts the `Put` rather than being resurrected
+  (5.3). Because a write is applied either at operation time
+  or, for a staged entry that deferred, in commit phase 1
+  (`07`), the check lives inside the apply paths and runs at
+  whichever application happens; the lock is held from the
+  write call to the terminal transition, so no head the check
+  passes can move before the write lands. Conflict-driven
+  aborts are therefore of three independent kinds: deadlock
+  victims and lock-wait timeouts (`02`), and FCW conflicts.
+  A transaction whose snapshot is current can never hit the
+  third: the check costs a writer only the staleness of its
+  own snapshot.
 - **Read-write conflicts do not exist** at the lock layer:
   readers take no locks, so a writer never waits for a reader and
   a reader never waits for a writer. (Physical contention on page
@@ -860,9 +899,9 @@ reporting (`00` section 5) makes a pinned horizon observable.
 | `Get` on a key being written | reader aborts (`TxAborted`) | returns the snapshot value; never blocks |
 | Repeated `Get` in one transaction | may see newer commits | always the snapshot value |
 | `ScanRange` | sees concurrent inserts (phantoms); locks returned keys | snapshot content of the range; no locks |
-| `Put`/`Delete` on a locked key | immediate abort (`TxAborted`) | waits; aborts only as deadlock victim or on lock-wait timeout |
+| `Put`/`Delete` on a locked key | immediate abort (`TxAborted`) | waits; then aborts as deadlock victim, on lock-wait timeout, or on a first-committer-wins conflict (section 6) |
 | Write skew between two transactions | prevented (one aborts) | possible (section 2) |
-| Error taxonomy | unchanged | unchanged — victim/timeout aborts reuse `Error::TxAborted` |
+| Error taxonomy | unchanged | unchanged — victim/timeout/FCW aborts reuse `Error::TxAborted` |
 
 ## 11. Open decisions
 
@@ -905,10 +944,16 @@ reporting (`00` section 5) makes a pinned horizon observable.
   version bound remains. The unbounded form rejected in
   section 3.2 — every non-newest version in overflow, however
   short the chain — stays rejected.
-- **OD-5 — First-updater-wins instead of blocking overwrite.**
-  Alternative write-write rule: a `Put`/`Delete` whose key's
-  newest version was committed after the writer's snapshot aborts
-  the writer immediately (optimistic flavour). Rejected here:
-  the commission's deadlock-detection requirement presupposes
-  waiting locks, and blocking preserves the current design's
-  "the lock decides" mental model.
+- **OD-5 — First-committer-wins. DECIDED (owner, 2026-12-04):
+  adopted.** A `Put`/`Delete` whose key's newest version — or,
+  for a `Put`, its deleter mark — was committed after the
+  writer's snapshot aborts the writer at apply time with
+  `Error::TxAborted` (sections 2, 5.2, 5.3, 6; the design
+  study is `09-first-committer-wins.md`). The earlier objection
+  does not apply: the locks still wait, and deadlock detection
+  still has its cycles to find — first-committer-wins adds a
+  second, independent abort cause at apply time, after the
+  lock is granted. What the rule buys is the application-level
+  no-lost-update property of section 2, which interposition
+  (superseding a version the writer's snapshot never saw)
+  silently broke.

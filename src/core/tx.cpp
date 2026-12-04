@@ -878,6 +878,53 @@ struct PutPayload {
     PageId value_chain = 0;
 };
 
+// The first-committer-wins check (design-mvcc/09 section 2;
+// the rule of 01 section 6): before a write supersedes or
+// marks the chain head read under the key's exclusive lock,
+// the head's creator must not have committed after this
+// transaction's snapshot S(T) — and, for a Put, neither must
+// its deleter mark (the resurrection arm of 09 section 2.2).
+// A conflict returns Error::TxAborted; every caller treats it
+// as an apply failure and aborts the transaction whole (09
+// section 3.1). The check runs before anything is applied, so
+// the conflicting operation itself leaves nothing for the
+// abort to undo on this key.
+//
+// The reachability argument of 09 section 2.3 is what makes
+// the predicate this small. Under the lock, a non-own creator
+// or deleter is never active: both fields are written only by
+// the lock holder, and an outcome is published before the
+// holder's terminal transition releases the lock. An aborted
+// creator is reachable only as the commit-phase-1 I/O-failure
+// residue (07 section 7.3) and must pass — its versions are
+// invisible to every snapshot, and superseding them is the
+// only way the key becomes writable before vacuum passes. An
+// unknown creator reads as committed at sequence 0 and passes.
+// Only the committed-after-snapshot case conflicts — which is
+// why the check reads the raw TxStatus: VersionStore's
+// committed_by cannot distinguish that case from active and
+// aborted.
+std::expected<void, ErrorState> check_write_conflict(
+    const TxState& state, const Tree::HeadState& head, bool put) {
+    if (!head.exists) return {};
+    const DbInner& inner = *state.db;
+    if (head.creator != state.id) {
+        const TxStatus status = inner.status_of(head.creator);
+        if (status.kind == TxStatus::Kind::kCommitted &&
+            status.commit_sequence > state.snapshot) {
+            return std::unexpected(ErrorState{Error::TxAborted});
+        }
+    }
+    if (put && head.deleter != 0 && head.deleter != state.id) {
+        const TxStatus status = inner.status_of(head.deleter);
+        if (status.kind == TxStatus::Kind::kCommitted &&
+            status.commit_sequence > state.snapshot) {
+            return std::unexpected(ErrorState{Error::TxAborted});
+        }
+    }
+    return {};
+}
+
 // Applies one Put to the tree, assuming the caller holds the
 // key's exclusive lock and has staged the entry. This is the
 // apply-at-operation-time path of 01 sections 5–6, shared by
@@ -898,6 +945,13 @@ std::expected<void, ErrorState> apply_put(TxState& state,
     auto head = tree.head_state(key);
     if (!head) return fail_like<void>(head);
     const Tree::HeadState& hs = head.value();
+    // The FCW check (09 section 2.4), before the conversion
+    // step and before any write-set entry is pushed: a
+    // conflicted Put has applied nothing.
+    if (auto conflict = check_write_conflict(state, hs, /*put=*/true);
+        !conflict) {
+        return conflict;
+    }
     // The writer's-view decision of 01 section 5.3: overwriting
     // the transaction's own live version rewrites that cell in
     // place (the chain does not grow); every other case — no
@@ -1075,6 +1129,20 @@ std::expected<void, ErrorState> apply_delete(TxState& state,
     Tree tree(*state.db);
     auto head = tree.head_state(key);
     if (!head) return fail_like<void>(head);
+    // The FCW creator arm runs before the NotFound return (09
+    // section 2.2): a head created after this transaction's
+    // snapshot aborts the transaction even when the head also
+    // carries a deleter mark — the key saw committed write
+    // activity after the snapshot. (The deleter arm is
+    // Put-only: a Delete over a tombstone is the NotFound
+    // below, never a mark over a mark.)
+    if (head.value().exists) {
+        if (auto conflict =
+                check_write_conflict(state, head.value(), /*put=*/false);
+            !conflict) {
+            return conflict;
+        }
+    }
     if (!head.value().exists || head.value().deleter != 0) {
         return std::unexpected(ErrorState{Error::NotFound});
     }
@@ -2415,6 +2483,30 @@ std::expected<PutStream, ErrorState> Tx::stream_put(std::string_view key) {
         auto aborted = abort_transaction(state);
         (void)aborted;
         return std::unexpected(ErrorState{lock_failure_error(lock)});
+    }
+    // The FCW check at open (design-mvcc/09 section 2.5): the
+    // lock is held from here to the transaction's terminal
+    // transition, so the head read now still holds at finish —
+    // the re-check inside apply_put there is a backstop that
+    // cannot fire. Failing here costs one head read and no
+    // chain pages, instead of discovering the conflict after
+    // the whole value has streamed.
+    {
+        Tree tree(*state.db);
+        auto head = tree.head_state(key);
+        if (!head) {
+            auto error = fail_like<PutStream>(head);
+            auto aborted = abort_transaction(state);
+            (void)aborted;
+            return error;
+        }
+        if (auto conflict =
+                check_write_conflict(state, head.value(), /*put=*/true);
+            !conflict) {
+            auto aborted = abort_transaction(state);
+            (void)aborted;
+            return std::unexpected(conflict.error());
+        }
     }
     auto stream_state = std::make_unique<PutStreamState>();
     stream_state->tx = &state;

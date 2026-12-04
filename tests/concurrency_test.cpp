@@ -222,17 +222,20 @@ struct History {
 // from data that never committed).
 //
 // (counter, writer) pairs are NOT required to be unique per
-// key, and deliberately so. Under design-mvcc/01 a Put acts
-// on the latest state of the key, not on the writer's
-// snapshot (section 2; the writer's-view table in section
-// 5.3): a writer whose lock wait spans another writer's
-// commit supersedes the new head with a value computed from
-// its older snapshot — interposition — because the design
-// has no first-writer-wins check (section 6; OD-5 rejected
-// first-updater-wins). The visible counter can therefore
-// move backwards, and a later read-modify-write by the same
-// writer can mint a (counter, writer) pair that already
-// appears in the key's history. Pair uniqueness would
+// key, and deliberately so. Historically a Put acted on the
+// latest state of the key, not on the writer's snapshot
+// (the writer's-view table in section 5.3): a writer whose
+// lock wait spanned another writer's commit superseded the
+// new head with a value computed from its older snapshot —
+// interposition — so the visible counter could move
+// backwards and a (counter, writer) pair could repeat in a
+// key's history. First-committer-wins (01 section 6; OD-5
+// as decided 2026-12-04) has since removed interposition:
+// such a writer now aborts and its retry re-reads the new
+// head. The witnesses below are unchanged: they were chosen
+// as the sound forms under the weaker semantics, and they
+// remain sound — and sufficient — under the stronger one.
+// Pair uniqueness would
 // witness a stronger property than the design provides; the
 // read-basis witness above is the sound per-write form.
 // Counters may also repeat across writers: two writers that
@@ -803,8 +806,13 @@ void scenario_contention() {
     // wait for it — they read their snapshot, in which the
     // holder's uncommitted version does not exist — while
     // writers wait on its key lock (strict 2PL, design-mvcc/02)
-    // and proceed in turn once it commits. Disjoint keys
-    // proceed throughout.
+    // and proceed in turn once it commits: the first waiter's
+    // snapshot predates the holder's commit, so
+    // first-committer-wins aborts its first attempt and it
+    // retries under a fresh snapshot (the pattern 01 section
+    // 6 prescribes); later writers begin after the previous
+    // commit and proceed directly. Disjoint keys proceed
+    // throughout.
     auto holder_begin = db.begin();
     CHECK(holder_begin.has_value());
     Tx holder = std::move(holder_begin).value();
@@ -872,24 +880,45 @@ void scenario_contention() {
                 // The hot write, in turn order so the committed
                 // history's put order is deterministic: it waits
                 // on the holder's lock (and then on each earlier
-                // worker's) before it can proceed.
+                // worker's) before it can proceed, and the first
+                // writer's first attempt aborts under
+                // first-committer-wins — its snapshot predates
+                // the holder's commit — so it retries under a
+                // fresh snapshot, in turn, until it lands.
                 ready.fetch_add(1);
                 while (turn.load() != t) std::this_thread::yield();
-                auto begun3 = db.begin();
-                if (!begun3) {
-                    fail("contention: begin (hot write) failed");
-                    return;
+                bool wrote = false;
+                for (int attempt = 0; attempt < 100 && !wrote;
+                     ++attempt) {
+                    auto begun3 = db.begin();
+                    if (!begun3) {
+                        fail("contention: begin (hot write) failed");
+                        return;
+                    }
+                    Tx tx3 = std::move(begun3).value();
+                    auto put = tx3.put(
+                        "hot",
+                        encode_value(1, static_cast<std::uint64_t>(
+                                            t + 1)));
+                    if (!put) {
+                        if (put.error().error == Error::TxAborted) {
+                            continue;  // FCW abort: retry fresh
+                        }
+                        fail("contention: hot-key put failed");
+                        return;
+                    }
+                    auto done = tx3.commit();
+                    if (!done) {
+                        if (done.error().error == Error::TxAborted) {
+                            continue;
+                        }
+                        fail("contention: hot-key commit failed");
+                        return;
+                    }
+                    wrote = true;
                 }
-                Tx tx3 = std::move(begun3).value();
-                if (!tx3.put("hot",
-                             encode_value(1,
-                                          static_cast<std::uint64_t>(
-                                              t + 1)))) {
-                    fail("contention: hot-key put failed");
-                    return;
-                }
-                if (!tx3.commit()) {
-                    fail("contention: hot-key commit failed");
+                if (!wrote) {
+                    fail("contention: hot-key write never landed");
                     return;
                 }
                 history.record_commit(
@@ -990,6 +1019,84 @@ void scenario_contention() {
         CHECK(engine.commits.load() > commits_before);
     }
     check_live_scan(db, history, "contention");
+    CHECK(db.shutdown().has_value());
+    cleanup(path);
+}
+
+// ------------------------------------------------------------------
+// Scenario: FCW race (design-mvcc/01 section 6)
+// Two writers race one key from the same snapshot: exactly
+// one commits; the loser's write aborts with TxAborted
+// (first-committer-wins) instead of silently superseding a
+// version its snapshot never saw. Repeated over many
+// rounds; after each round the committed value is the
+// winner's.
+// ------------------------------------------------------------------
+void scenario_fcw_race() {
+    const std::string path = scratch_path("fcwrace");
+    Db db = open_fresh(path, kDefaultFrameCount);
+    {
+        auto begun = db.begin();
+        CHECK(begun.has_value());
+        Tx seed = std::move(begun).value();
+        CHECK(seed.put("race", encode_value(1, 0)).has_value());
+        CHECK(seed.commit().has_value());
+    }
+    constexpr int kRounds = 60;
+    for (int round = 0; round < kRounds; ++round) {
+        std::atomic<int> begun_count{0};
+        std::atomic<int> winner{-1};
+        std::atomic<int> loser_aborted{0};
+        auto racer = [&](int me) {
+            auto begun = db.begin();
+            if (!begun) {
+                fail("fcw race: begin failed");
+                return;
+            }
+            Tx tx = std::move(begun).value();
+            begun_count.fetch_add(1);
+            while (begun_count.load() < 2) std::this_thread::yield();
+            const std::uint64_t value =
+                static_cast<std::uint64_t>(round * 2 + me + 1);
+            auto put = tx.put("race", encode_value(1, value));
+            if (!put) {
+                if (put.error().error == Error::TxAborted) {
+                    loser_aborted.fetch_add(1);
+                    return;
+                }
+                fail("fcw race: put failed unexpectedly");
+                return;
+            }
+            auto done = tx.commit();
+            if (!done) {
+                if (done.error().error == Error::TxAborted) {
+                    loser_aborted.fetch_add(1);
+                    return;
+                }
+                fail("fcw race: commit failed unexpectedly");
+                return;
+            }
+            winner.store(me);
+        };
+        std::thread a(racer, 0);
+        std::thread b(racer, 1);
+        a.join();
+        b.join();
+        CHECK(winner.load() != -1);
+        CHECK(loser_aborted.load() == 1);
+        auto begun = db.begin();
+        CHECK(begun.has_value());
+        Tx tx = std::move(begun).value();
+        auto got = tx.get("race");
+        CHECK(got.has_value());
+        if (got && winner.load() != -1) {
+            auto d = decode_value(got.value());
+            CHECK(d && d->counter == 1 &&
+                  d->writer == static_cast<std::uint64_t>(
+                                   round * 2 + winner.load() + 1));
+        }
+        CHECK(tx.commit().has_value());
+    }
     CHECK(db.shutdown().has_value());
     cleanup(path);
 }
@@ -1399,11 +1506,12 @@ int main(int argc, char** argv) {
     const bool all = scenario == "all";
     if (all || scenario == "stress") scenario_stress();
     if (all || scenario == "contention") scenario_contention();
+    if (all || scenario == "fcwrace") scenario_fcw_race();
     if (all || scenario == "chainfree") scenario_chainfree();
     if (all || scenario == "storm") scenario_storm();
     if (all || scenario == "logmt") scenario_logmt();
     if (!all && scenario != "stress" && scenario != "contention" &&
-        scenario != "chainfree" &&
+        scenario != "fcwrace" && scenario != "chainfree" &&
         scenario != "storm" && scenario != "logmt") {
         std::fprintf(stderr, "unknown scenario: %s\n", scenario.c_str());
         return 2;

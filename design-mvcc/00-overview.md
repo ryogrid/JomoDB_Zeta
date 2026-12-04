@@ -65,6 +65,15 @@ R8, R9, R15 and the corresponding non-goals of
 
 - Concurrency control is MVCC combined with two-phase locking, with
   waiting lock requests and deadlock detection (was: SS2PL-NoWait).
+- Write-write conflict resolution is first-committer-wins on top of
+  the waiting locks (`01-mvcc-2pl.md` sections 2 and 6, OD-5): a
+  write whose key's head version — or its deleter mark — was
+  committed after the writer's snapshot aborts the writer with
+  `Error::TxAborted` instead of superseding a version its snapshot
+  never saw. `put` / `delete_` / `stream_put` / `commit` can
+  therefore return `TxAborted` in ordinary contention, with no
+  deadlock and no timeout; retrying the transaction under a fresh
+  snapshot is the application's responsibility.
 - Recovery is ARIES, with an active transaction table (ATT) and a dirty
   page table (DPT) built during analysis.
 - The WAL is truncated: a checkpoint makes the log prefix before it

@@ -356,6 +356,20 @@ without waiting, as `put` does.
 
 The lock is then held to the transaction's terminal
 transition, as for any write (strict 2PL, `01` section 6).
+
+Once the lock is granted, open reads the chain head and runs
+the first-committer-wins check of `01` section 6 against it —
+the same check `apply_put` runs again at `finish()`, where it
+cannot fire, because the lock has been held throughout and
+the stream exclusions forbid a same-key `put` / `delete_` by
+the same transaction in between. If the head's creator, or
+its deleter mark, committed after the transaction's snapshot,
+`stream_put` aborts the transaction and returns
+`Error::TxAborted` — before any byte is streamed, before any
+chain page exists, and before the slot is claimed. Checking
+at open rather than only at `finish()` is what keeps a
+doomed stream from assembling a value it can never install.
+
 Nothing else happens at open: no version is installed, no
 page is touched, and in particular the previous head is
 **not** converted yet (`06` section 3.4's conversion is part
