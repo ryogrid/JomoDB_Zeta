@@ -25,7 +25,7 @@ with `lake exe jomodb-test` once Phase 10 lands the harness.
 
 - [x] Crc32c — table-driven CRC-32C, byte-identical
       (`src/common/crc32c.hpp`)
-- [ ] Config — `jomodb.conf` parsing, defaults and overrides
+- [x] Config — `jomodb.conf` parsing, defaults and overrides
       (`src/common/config.hpp/.cpp`)
 - [ ] TextLog — the human-readable text log (`src/common/text_log.hpp/.cpp`)
 - [ ] Api — error taxonomy, `Options`, `Entry`, public constants

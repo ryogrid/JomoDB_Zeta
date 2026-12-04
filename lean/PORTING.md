@@ -48,3 +48,13 @@ Tests: `../tests/*.cpp` → `Test/*Test.lean`, run by the
 
 _To be filled in as modules land; every deviation from the C++
 semantics is recorded here with its reason._
+
+- Config (`JomoDB/Config.lean`): the C++ `ConfigError` carries a
+  full `ErrorState` — the taxonomy code plus the `std::error_code`
+  (errno) behind `Error::Io`. The Lean `ConfigError` carries only
+  the code (as `ConfigErrorCode`, restricted to the two codes the
+  loader can produce) and the message, because Lean's IO layer does
+  not expose the raw errno of a failed open/read. The observable
+  behaviour matches: parse failures are `invalidArgument` with the
+  `<file>:<line>: <detail>` message, and an unreadable file is `io`
+  with the path as the message.

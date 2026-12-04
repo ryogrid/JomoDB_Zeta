@@ -9,3 +9,4 @@
 -- Modules are imported here as they land, in dependency order.
 
 import JomoDB.Crc32c
+import JomoDB.Config
