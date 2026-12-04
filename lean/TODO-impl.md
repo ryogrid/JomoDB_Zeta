@@ -64,7 +64,7 @@ with `lake exe jomodb-test` once Phase 10 lands the harness.
 
 - [x] Checkpoint — fuzzy checkpoint with ATT/DPT and EndCheckpoint
       (`src/wal/checkpoint.hpp/.cpp`)
-- [ ] Recovery — ARIES analysis / redo / undo and the fast-restart
+- [x] Recovery — ARIES analysis / redo / undo and the fast-restart
       path (`src/recovery/recovery.hpp/.cpp`)
 
 ## Phase 6 — transactions

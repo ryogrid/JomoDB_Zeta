@@ -443,3 +443,45 @@ semantics is recorded here with its reason._
   `IO.monoMsNow` difference where the C++ reads
   `std::chrono::steady_clock`; the text log lines are
   otherwise byte-identical in content.
+- Recovery (`JomoDB/Recovery.lean`): a step-for-step port of
+  `analyze_log` / `find_last_end_checkpoint` / `run_recovery`
+  — the seeded analysis scan with the 04 section 4.2 restart
+  rule, the clean-shutdown fast path substantiated by the one
+  direct positioned read (`readRecordAt`) plus the stream-size
+  equality, redo under the pageLSN test, the anchor-replay
+  reconstruction of loser key effects, the descending
+  undoNextLSN chain walk with the CLR sink, the backstop
+  sweep, loser chain reclamation, and the recovery-end
+  checkpoint. The 2026-12-04 fuzz fix is mirrored as written
+  in recovery.cpp: version groups of a historical leaf image
+  are matched by descriptor identity (the `GroupId` triple —
+  total length, chain head, stored bytes) in `leafChainsOf`,
+  and a full key is materialised only for a group the loser
+  record under reconstruction actually changed. Surface notes,
+  no semantic deviation: (1) The C++ runs over `DbInner&`; the
+  port runs over a `RecoveryDb` — the tree layer's `TreeDb`
+  slice carried as a value (the pool and the chain layer are
+  reached through it, as the C++ reaches `inner.pool` and
+  constructs `Tree(inner)` / `OverflowChains(inner)`), with
+  DbInner's own operations (`append_log_record`,
+  `last_checkpoint_end_lsn`, `note_tree_page`,
+  `take_checkpoint`) injected as functions for the Phase 9
+  assembly to supply. (2) The ATT/DPT are `Std.TreeMap`s
+  threaded as values where the C++ mutates `LogAnalysis` in
+  place. (3) The reconstruction keeps a page's groups as
+  (identity, cells) pairs in slot order where the C++ keeps
+  them in a `std::map` ordered by the descriptor triple;
+  matching is by identity equality either way, and the order
+  across groups within one record is immaterial — the changes
+  are to distinct keys and the walk applies each record's
+  changes in reverse list order. (4) The chain walk's
+  `std::priority_queue` of (LSN, tx) pairs is an array with
+  linear max-extraction; the pop order is the C++'s
+  (descending LSN, larger transaction ID on ties), including
+  the stale-entry skip. (5) The undo sink's `last_lsn`
+  reference is an `IO.Ref` created per record (chain walk) or
+  per application (backstop sweep) from the walk's chain
+  bookkeeping and read back into it afterwards; the sink is a
+  `PageChangeSink` value plus a state reference carrying the
+  C++ sink's two public out-flags (`wrote_clr`,
+  `split_happened`).
