@@ -21,13 +21,19 @@ falsification protocol (§5.3) was applied to the plan itself before
 any proving started:
 
 - The original P1 headline ("every cycle contains a dangerous
-  structure") is **false** for this design — the interposition
-  cycle of design `01` §2 is a counterexample (semantics F1). The
-  strongest true form is stated in §3.3: every cycle contains a
-  dangerous structure **or an interposition edge**. A further
-  strengthening ("dangerous structure or a *single-rw*
-  interposition cycle") is also false — a chained four-transaction
-  cycle falsifies it — and is likewise recorded in §3.3.
+  structure") was **false** for the design as it stood on
+  2026-12-04 — the interposition cycle of design `01` §2 was a
+  counterexample (semantics F1), and the strongest true form
+  then was "dangerous structure **or an interposition edge**"
+  (a further strengthening, "dangerous structure or a
+  *single-rw* interposition cycle", was likewise falsified by
+  a chained four-transaction cycle). **Update (2026-12-05):**
+  Ryo resolved OD-P0 by changing the design — first-committer-
+  wins was adopted (design `09`; C++ commit `ba5c32d`, OD-5
+  superseded), which makes interposition impossible, so the
+  commissioned headline is restored as Theorem P1 (§3.3). The
+  interposition analysis is retained in §3.3 and in
+  `TODO-PROOF.md` as the record of why the design changed.
 - The original P2 headline (recovered content *equals* the state
   at the last completed checkpoint) is **false** — recovery
   returns the prefix-end state (semantics F7). The headline is
@@ -111,9 +117,12 @@ From `design-mvcc/01-mvcc-2pl.md` (the declared semantics):
   `walk_segment`; the landed Lean `VersionStore` port agrees):
   **(1) self-deleter test first** — a version whose deleter is
   `T` itself yields *absent* and stops the walk, even when the
-  version's creator is invisible to `T`'s snapshot (this is the
-  interposed-head case of §2, and design §5.1's exception
-  sentence); **(2) creator test** — own version, or creator
+  version's creator is invisible to `T`'s snapshot (the
+  interposed-head case of design §5.1's exception sentence;
+  since the FCW adoption below, a guarded write can no longer
+  create that configuration, but the walk order itself is
+  unchanged and the model mirrors it exactly); **(2) creator
+  test** — own version, or creator
   committed with `csn ≤ S(T)`; active/aborted/later-committed
   creators are skipped; **(3) deleter test** — a deleter
   committed with `csn ≤ S(T)` makes the key *absent* and stops
@@ -122,12 +131,22 @@ From `design-mvcc/01-mvcc-2pl.md` (the declared semantics):
   status reads as committed at 0 (the frozen sentinel, §4.3
   rule 3 — sound only because outcomes are dropped solely under
   the two-armed horizon rule below and in `05` §4).
-- **Writes are strict 2PL acting on the latest state.** `Put` /
-  `Delete` take the key's exclusive lock on first write, hold it
-  to the terminal transition, and supersede the newest committed
-  version at lock acquisition — *not* the snapshot version
-  (interposition is legal; first-writer-wins was explicitly
-  rejected, §2, OD-5). Lock acquisition **waits**: it can block,
+- **Writes are strict 2PL acting on the latest state, guarded
+  by first-committer-wins.** `Put` / `Delete` take the key's
+  exclusive lock on first write, hold it to the terminal
+  transition, and act on the newest version at application
+  time — but only after the FCW check of design `09` passes:
+  if the chain head's creator (or, for `Put`, its deleter)
+  committed with `csn > S(T)`, the write aborts the whole
+  transaction with `TxAborted` instead of superseding a
+  version the writer's snapshot could not see. The check sits
+  inside the apply paths (immediate and commit-phase deferred
+  application alike), `stream_put` checks at open, and there
+  is no configuration knob (OD-F1–F7). FCW was adopted on
+  2026-12-04/05 (C++ commit `ba5c32d`), superseding OD-5,
+  which had rejected first-writer-wins and made interposition
+  legal; interposition is therefore no longer a behaviour of
+  this design. Lock acquisition **waits**: it can block,
   time out (`tx_lock_wait_timeout_ms`), or be aborted by the
   deadlock detector (`02`: victim = fewest Update records, then
   fewest locks held, then youngest TxId).
@@ -152,14 +171,16 @@ From `design-mvcc/01-mvcc-2pl.md` (the declared semantics):
   this).
 - **Declared weakening.** §2/§10 state plainly: full
   serializability is *not* guaranteed; write skew is the named
-  price. §2's own text also presents the interposition
-  (lost-update) behaviour as a distinct weakening; the anomaly
-  table at `01` line 864, which lists only write skew, is
-  incomplete relative to §2, and this plan does not inherit the
-  omission (§3.3). P1 is therefore the characterisation theorem
-  of §3.3 — which anomalies explain *every* non-serializable
-  committed history of this design — not an SI theorem imported
-  from the literature.
+  price. Until the FCW adoption, §2's text also presented the
+  interposition (lost-update) behaviour as a distinct
+  weakening, and the anomaly table at `01` line 864, which
+  lists only write skew, was incomplete relative to §2. With
+  FCW adopted (design `09`), interposition is excluded by the
+  write guard, so the declared weakening is again exactly
+  snapshot isolation's: P1 is the characterisation theorem of
+  §3.3 — which anomalies explain *every* non-serializable
+  committed history of this design. The interposition episode
+  is recorded in §3.3 as the reason the design changed.
 
 From `design-mvcc/03` and `04`:
 
@@ -295,17 +316,31 @@ never `partial def`, so equation lemmas exist (F-18).
   for deferred ones — the model collapses both to: the version
   is created when the write is applied, always while `T` holds
   the lock and is the only active creator/deleter at the chain
-  head, design invariant 4): pushes a new head version with
-  `creator = T`, or sets the head's `deleter = T` for a delete.
-  The superseded version is whatever the chain head is *at that
-  moment* (latest state — interposition is a model behaviour,
-  not an anomaly).
+  head, design invariant 4). **FCW guard** (design `09`,
+  OD-F1–F7): the step is enabled only when the chain head at
+  that moment passes the first-committer-wins test — the
+  head's creator is `T` itself, or is not committed with
+  `csn > S(T)` (an aborted or `unknown` creator passes), and,
+  for a `put`, the head's deleter mark likewise is `T`'s own,
+  absent, or not committed with `csn > S(T)`. When the test
+  fails there is no `applyWrite` step: the transaction takes
+  an `abort` step instead (the implementation returns
+  `TxAborted` and aborts the whole transaction). Design `09`'s
+  `stream_put` open-time check is the same test at stream
+  open; the model collapses a stream to its logical write, so
+  the `applyWrite` guard subsumes it. Effect of the step:
+  pushes a new head version with `creator = T`, or sets the
+  head's `deleter = T` for a delete. The superseded version is
+  whatever the chain head is *at that moment* (latest state) —
+  but, by the guard, never a version committed after `T`'s
+  snapshot: interposition is not a model behaviour.
 - `commit T` — requires `T` active; atomically: `commitSeq += 1`,
   `status T := committed commitSeq`, release `T`'s locks, clear
   `waiting`. (The WAL flush preceding publication is P2's
   concern; P1 needs only that publication is atomic and ordered
   — design §4.3 rule 1.)
-- `abort T` (user `Rollback`, timeout, or internal abort) and
+- `abort T` (user `Rollback`, timeout, FCW write conflict, or
+  internal abort) and
   `deadlockAbort T` — `deadlockAbort` additionally requires `T`
   to be in a waits-for cycle and to be the victim by the `02`
   criteria (fewest update records, then fewest locks, then
@@ -344,6 +379,24 @@ never `partial def`, so equation lemmas exist (F-18).
   reading inside the model instead of assuming it; §6.1.4's
   horizon lemma is stated for both arms.
 
+**Invariant (chain csn-monotonicity).** Along any key's
+version chain, the creators' commit sequence numbers strictly
+decrease from head to tail: for adjacent versions `v` (newer)
+and `u` (immediately older) whose creators both committed,
+`csn(creator u) < csn(creator v)`. Justification: chain order
+is creation order, and creation is serialised by the key lock
+— a version is created only by the lock holder, and the
+previous head's creator has reached its terminal step before
+the lock changes hands (§6.1.2). When `T` creates the new head
+over `u`, the FCW guard has just verified that `u`'s creator
+did not commit after `S(T)`, i.e. `csn(creator u) ≤ S(T)`;
+and `T`'s own publication allocates a fresh sequence, so
+`csn(T) > S(T)`. Hence `csn(creator u) < csn(T)`, and
+induction over creations gives the invariant for the whole
+chain. This is the model-level fact the FCW adoption buys:
+it is what makes the ww case of the §3.3 cycle argument a
+contradiction rather than an exception (§6.1.5–6.1.6).
+
 An **execution** is a finite list of steps from the initial
 state (empty content, `commitSeq = 0`, no transactions). A
 **history** is its label projection. The **committed
@@ -361,9 +414,15 @@ port all agree):
 
 1. **Self-deleter test (hoisted).** If the version's deleter
    is nonzero and equals `self`, the answer is *absent* and
-   the walk stops — before any creator test, so an interposed
-   head the reader itself deleted does not fall back to an
-   older visible version.
+   the walk stops — before any creator test, so a head the
+   reader itself deleted does not fall back to an older
+   visible version. (In the pre-FCW design this ordering was
+   load-bearing for heads whose creator the reader's snapshot
+   could not see; the FCW guard now prevents a transaction
+   from marking such a head at all. The order is retained
+   because the function mirrors the implementation's walk
+   exactly, and the ordinary self-deleted-head case still
+   needs it.)
 2. **Creator test.** Skip the version if its creator is not
    `self` and is active, aborted, or committed with
    `csn > S` (`unknown` counts as committed at 0, so it
@@ -430,64 +489,88 @@ adapted): edges `Ta →rw Tb` and `Tb →rw Tc` — with **no**
 write-skew 2-cycle `T1 →rw T2 →rw T1` is exactly that case) —
 where `Tc` is the first of the three to commit (least `csn`).
 
-**Interposition edge**: a ww edge `Ti →ww Tj` (creation or
-deleter mark) with `csn(Ti) > S(Tj)` — `Tj` superseded a
-version whose creator committed *after* `Tj`'s snapshot was
-taken. This is the graph-level trace of design §2's
-interposition: the write acted on a latest state the writer's
-snapshot could not see. An **interposition cycle** is a cycle
-containing an interposition edge; its canonical minimal form
-is the single-rw/ww-closed 2-cycle of design §2's example:
-`T1 →rw T2 →ww T1` with `T2`'s ww edge interposing
-(`T1` read `k = 10`, `T2` committed `k = 100`, `T1`
-superseded the 100 with 11).
+**Interposition edge (historical — the pre-FCW design).** A
+ww edge `Ti →ww Tj` (creation or deleter mark) with
+`csn(Ti) > S(Tj)` — `Tj` superseded a version whose creator
+committed *after* `Tj`'s snapshot was taken. This was the
+graph-level trace of design §2's interposition: the write
+acted on a latest state the writer's snapshot could not see.
+Its canonical minimal cycle was the single-rw/ww-closed
+2-cycle of design §2's example: `T1 →rw T2 →ww T1` with
+`T2`'s ww edge interposing (`T1` read `k = 10`, `T2`
+committed `k = 100`, `T1` superseded the 100 with 11). Under
+the FCW guard of §3.1, no model execution produces an
+interposition edge: a ww edge `Ti →ww Tj` means `Tj`'s
+guarded write passed over `Ti`'s head version, so the guard
+gives `csn(Ti) ≤ S(Tj)` (chain csn-monotonicity, §3.1). The
+definition is retained only as the vocabulary of the
+falsification record below.
 
-**Falsified forms (recorded per §5.3).**
+**Falsified forms (recorded per §5.3) — and their
+resolution.** Against the design as it stood on 2026-12-04
+(OD-5: first-writer-wins rejected, interposition legal), the
+two review rounds established:
 
 - *Form A (the commissioned headline): every cycle contains a
-  dangerous structure.* **False.** The interposition 2-cycle
-  above has exactly one rw edge, hence no dangerous structure.
-  Root cause: the Fekete argument's closing step rests on
-  first-committer-wins, which this design explicitly rejects
-  (OD-5). Pinned artefact: Stage 0 exhibits the execution and
-  computes its graph.
+  dangerous structure.* **False for that design.** The
+  interposition 2-cycle above has exactly one rw edge, hence
+  no dangerous structure. Root cause: the Fekete argument's
+  closing step rests on first-committer-wins, which that
+  design explicitly rejected (OD-5).
 - *Form B: every cycle contains a dangerous structure or a
-  single-rw interposition cycle.* **False.** Chained
-  interposition needs more than one rw edge: with genesis
-  versions of `x, y, z, w` committed at csn 1 — `A` reads `x`,
-  `B` writes `x, y` and commits; `C` (snapshot ≥ B) reads `z`,
-  writes `y` and commits; `D` writes `z, w` and commits; `A`
-  writes `w` and commits — the cycle
+  single-rw interposition cycle.* **False for that design.**
+  Chained interposition needs more than one rw edge: with
+  genesis versions of `x, y, z, w` committed at csn 1 — `A`
+  reads `x`, `B` writes `x, y` and commits; `C` (snapshot ≥ B)
+  reads `z`, writes `y` and commits; `D` writes `z, w` and
+  commits; `A` writes `w` and commits — the cycle
   `A →rw B →ww C →rw D →ww A` has two rw edges, no two
   consecutive (no dangerous structure), and is not single-rw;
-  its only interposition edge is `D →ww A`. Stage 0 pins this
-  execution too. The headline is therefore stated at the level
-  of the interposition **edge**, of which the 2-cycle is the
-  minimal exhibit.
+  its only interposition edge is `D →ww A`.
 
-**Theorem P1 (statement to formalise — strongest true form).**
-For every execution of the model (under the premise set of
-§1): **every cycle in `G(E)` contains a dangerous structure
-or an interposition edge.**
+**Resolution (OD-P0, 2026-12-04/05).** Rather than accept
+the interposition exception as the proved boundary, Ryo
+revisited the design: first-committer-wins was adopted per
+design `09` (OD-F1–F7) and landed in C++ commit `ba5c32d`,
+on top of the chain-free race fix `74364fc`; OD-5 is
+superseded and interposition is no longer legal. The
+interposition exception is therefore **withdrawn**: the
+model's `applyWrite` carries the FCW guard (§3.1), the two
+executions above are not executions of the guarded model
+(their final writes take `abort` steps instead), and Form A
+— the commissioned headline — is again the theorem. The
+falsifications stand in this record (and in `TODO-PROOF.md`)
+as the reason the design changed; Stage 0 keeps both
+executions as pinned regression artefacts, now exhibiting
+that the guard blocks them.
 
-The proof shape (re-derived for this design in §6.1.6 — it is
-*not* the SI argument): let `Tc` be the cycle's first
-committer. Its incoming edge cannot be ww (source would have
-smaller `csn`) or wr (source's `csn ≤ S(Tc) < csn(Tc)`), so it
-is `Tb →rw Tc`, and the rw fact (§6.1.5) gives
+**Theorem P1 (statement to formalise — the commissioned
+form).** For every execution of the model (under the premise
+set of §1): **every cycle in `G(E)` contains a dangerous
+structure.**
+
+The proof shape (§6.1.6 — with FCW adopted, this is again
+the Fekete-style argument, whose closing step the guard now
+supplies): let `Tc` be the cycle's first committer. Its
+incoming edge cannot be ww (source would have smaller `csn`)
+or wr (source's `csn ≤ S(Tc) < csn(Tc)`), so it is
+`Tb →rw Tc`, and the rw fact (§6.1.5) gives
 `S(Tb) < csn(Tc)`. The edge into `Tb`, from `Ta`, is then:
 rw → dangerous structure (`Tc` is first of the three, being
 first in the cycle); wr → impossible (`csn(Ta) ≤ S(Tb) <
-csn(Tc)` contradicts `Tc`'s minimality); ww → an interposition
-edge (`S(Tb) < csn(Tc) < csn(Ta)`, so `Ta →ww Tb` superseded a
-version committed after `Tb`'s snapshot). Stage 0 pins this
-statement by exhaustive search over tiny executions (≤ 4
-transactions, ≤ 4 keys, genesis versions allowed) before any
-proving (§8, S0.4).
+csn(Tc)` contradicts `Tc`'s minimality); ww → impossible by
+the FCW guard: `Ta →ww Tb` means `Tb` superseded `Ta`'s
+version under the guard, so `csn(Ta) ≤ S(Tb) < csn(Tc)`,
+again contradicting `Tc`'s minimality (this is exactly the
+step that produced an interposition edge before FCW).
+Stage 0 pins this statement by exhaustive search over tiny
+executions (≤ 4 transactions, ≤ 4 keys, genesis versions
+allowed) **with the FCW guard in force**, before any proving
+(§8, S0.4).
 
 **Anomaly classification.** A cycle witnessing
 non-serializability is *explained* if it contains a dangerous
-structure or an interposition edge. The named anomalies:
+structure. The named anomalies:
 
 - **WriteSkew** — a dangerous structure of the A5B shape:
   `Tb` and `Tc` are both writers with disjoint write sets,
@@ -504,35 +587,31 @@ structure or an interposition edge. The named anomalies:
   fixed snapshot, so its reads never straddle another
   transaction's commit. (Design §2's "11 supersedes 100"
   example, which the original draft of this plan filed under
-  ReadSkew, is the interposition cycle below, not a dangerous
-  structure at all.) ReadSkew exhibits are pinned by the
-  Stage 0 search / Stage 3 classification task, not asserted
-  from the literature.
-- **Interposition (lost update, P4 shape)** — a cycle whose
-  explanation is an interposition edge: a transaction's write
-  superseded a version committed after its snapshot, closing
-  the cycle through that blindness. Deliberately admitted by
-  the design (OD-5); SI excludes it by first-committer-wins,
-  this design does not. Exhibits: the 2-cycle and the chained
-  4-cycle above.
+  ReadSkew, is the interposition cycle of the record above,
+  not a dangerous structure at all — and is no longer
+  reachable.) ReadSkew exhibits are pinned by the Stage 0
+  search / Stage 3 classification task, not asserted from the
+  literature.
+- **Interposition (lost update, P4 shape) — eliminated.**
+  Formerly a third shape: a cycle whose explanation was an
+  interposition edge. It was deliberately admitted by the
+  pre-FCW design (OD-5); the FCW adoption (design `09`,
+  commit `ba5c32d`) excludes it at the write step, so it is
+  no longer an anomaly of this design. Exhibits (the 2-cycle
+  and the chained 4-cycle above) survive only as the
+  falsification record.
 
 The proof obligation is then exactly the commission's
-sentence, with the exception list corrected to what the
-design admits: non-serializable committed behaviour occurs
-only via cycles, every cycle is explained, and every
-explanation is one of the three named shapes (a case split on
-the dangerous structure, plus the interposition case).
-Whether Ryo accepts the interposition exception as the proved
-boundary — or instead revisits the design (restoring
-first-committer-wins would collapse the theorem back to the
-SI form) — is the plan's headline open decision, **OD-P0**
-(§7). The proof effort itself proceeds on the
-accept-the-boundary branch; the design branch is outside its
-scope.
+sentence, with the exception list as commissioned:
+non-serializable committed behaviour occurs only via cycles,
+every cycle is explained, and every explanation is one of
+the two named shapes (a case split on the dangerous
+structure). OD-P0 (§7) is resolved: the design branch was
+taken, and the proof effort proceeds against the FCW design.
 
 *Optional corollary (demoted, droppable — feasibility F-3):*
-if `G(E)` has no dangerous structure and no interposition
-edge, `H` is conflict-equivalent to the serial history
+if `G(E)` has no dangerous structure, `H` is
+conflict-equivalent to the serial history
 ordered by `csn`. This is **not** an equivalent restatement
 of the headline: it additionally needs a topological-order /
 history-equivalence construction and an argument that `csn`
@@ -888,6 +967,20 @@ propose it. The route is:
    atomic abort, argued per reader answer, for both paths),
    the agreement of ww predecessor relations despite the
    model's atomic removal of aborted versions (§3.3),
+   read-path chain stability: the model's `get`/`scan` steps
+   read a resolved version's overflow chain as one step,
+   while the implementation resolves the version under the
+   leaf latch and materialises the chain after releasing it —
+   sound only because a resolved chain cannot be freed or
+   reused underneath the reader, which since C++ commit
+   `74364fc` is backed by the deferred-free rule (design `06`
+   §3.4/§5.3): chains created by an aborting transaction are
+   freed in `DbInner` only once no transaction active at the
+   abort remains (all other chain-release sites were audited
+   safe in that commit). This entry is argued, not
+   machine-checked — the deferral is an implementation-
+   lifetime mechanism with no observable semantics change, so
+   there is no model behaviour to tie it to,
    checkpoint/truncation (`Checkpoint.runCheckpoint`,
    `LogManager.truncateBelow` vs the §5.1 bound — stated in
    the named-≤-actual form of §2), recovery
@@ -909,15 +1002,20 @@ propose it. The route is:
 
 - **Machine-checked:** P1 and P2-det about the model; the
   pure codec and splice ties of item 2; the falsification
-  checks of §5.3 (the model *admits* a write-skew execution,
-  an interposition execution, and a chained-interposition
-  execution, and — by the Stage 0 search — no tiny execution
-  whose cycle escapes the §3.3 characterisation).
+  checks of §5.3 (the model *admits* a write-skew execution;
+  the interposition and chained-interposition executions of
+  the §3.3 record are *not* executions of the guarded model —
+  their final writes are disabled by the FCW guard and take
+  `abort` steps instead — and, by the Stage 0 search over
+  guard-respecting executions, no tiny execution has a cycle
+  escaping the §3.3 characterisation).
 - **Argued, not machine-checked:** that the implementation's
   IO executions follow the model's steps (the correspondence
-  inventory), including the two named soft spots: the
-  publish-aborted-without-undo path (§3.1) and ww predecessor
-  agreement around aborted versions (§3.3). This is the same
+  inventory), including the named soft spots: the
+  publish-aborted-without-undo path (§3.1), ww predecessor
+  agreement around aborted versions (§3.3), and read-path
+  chain stability under the deferred-free rule (§5.1 item 3).
+  This is the same
   residual the original port carries as its three open
   checkboxes; it is named, not hidden.
 - **Assumed:** the premise set of §1, mutex atomicity, and
@@ -948,14 +1046,18 @@ Stage 0 includes deliberate probes:
 - (i) attempt the pure serializability statement — it must
   fail; the pinned write-skew execution is the regression
   artefact;
-- (ii) attempt Form A (dangerous structures only) — it must
-  fail on the interposition 2-cycle; attempt Form B (plus
-  single-rw cycles only) — it must fail on the chained
-  4-cycle; the surviving headline form (dangerous structure
-  or interposition edge) is then *validated*, not just
-  asserted, by exhaustive search over tiny executions
-  (S0.4): every cycle in every searched execution contains
-  one of the two. Each pinned artefact is three-part: an
+- (ii) attempt Form A (dangerous structures only) — against
+  the *unguarded* model it must fail on the interposition
+  2-cycle, and Form B (plus single-rw cycles only) on the
+  chained 4-cycle; these two artefacts are the regression
+  record of the pre-FCW design. Against the guarded model
+  (the FCW guard of §3.1 in force), the same two executions
+  must fail to be executions — the interposing writes are
+  disabled and abort — and Form A itself is then *validated*,
+  not just asserted, by exhaustive search over tiny
+  guard-respecting executions (S0.4): every cycle in every
+  searched execution contains a dangerous structure. Each
+  pinned artefact is three-part: an
   execution term, a *computed* graph (via the `Bool` edge
   functions), and a proof that the computed cycle is a cycle
   in the relational sense (F-21);
@@ -985,7 +1087,10 @@ Stage 0 includes deliberate probes:
    previous writer's terminal step; hence **version order per
    key agrees with creators' commit order** (for committed
    creators), and a deleter mark's transaction committed after
-   the version's creator.
+   the version's creator. With the FCW guard at the creation
+   step this yields the named invariant of §3.1 in its sharp
+   form: **chain csn-monotonicity** — creator csns strictly
+   decrease from head to tail along every key's chain.
 3. **Visibility = snapshot state.** Define `stateAt (csn)`
    (the fold of committed versions with `csn' ≤ csn`). Prove
    every `get`/`scan` label equals the §3.2 function, and the
@@ -1016,38 +1121,44 @@ Stage 0 includes deliberate probes:
    its deleter) instead of returning the observed version; the
    proof must discharge the tombstone-absent, never-existed,
    and staged-overlay observation cases of §3.3 explicitly.
-   **(IP)** an interposition edge `Ti →ww Tj` is exactly a ww
-   edge with `csn(Ti) > S(Tj)`; by (WW) it still has
-   `csn(Ti) < csn(Tj)`, i.e. `S(Tj) < csn(Ti) < csn(Tj)` — the
-   writer committed after the superseding transaction's
-   snapshot but before its commit.
-6. **Cycle theorem** (re-derived for this design; the SI
-   argument does not apply, there being no
-   first-committer-wins). In any cycle, let `Tc` be the first
-   committer (least `csn` on the cycle's vertex list). Its
-   incoming edge is not ww (by (WW) the source would have
-   smaller `csn`) and not wr (by (W) the source's
-   `csn ≤ S(Tc) < csn(Tc)`), so it is `Tb →rw Tc`, and (RW)
-   gives `S(Tb) < csn(Tc)`. The edge into `Tb` from `Ta` is:
-   rw → the dangerous structure `Ta →rw Tb →rw Tc`, with `Tc`
-   first among the three since it is first in the cycle
-   (`Ta = Tc` allowed — the 2-cycle); wr → contradiction
-   (`csn(Ta) ≤ S(Tb) < csn(Tc)` by (W) and (RW), against
-   `Tc`'s minimality); ww → `S(Tb) < csn(Tc) < csn(Ta)`, so
-   `Ta →ww Tb` is an interposition edge by (IP). Hence every
-   cycle contains a dangerous structure or an interposition
-   edge. ∎ (sketch — Stage 3 states it against the pinned
-   definitions of S0.4/S0.5.)
+   **(FCW)** a ww edge `Ta →ww Tb` implies
+   `csn(Ta) ≤ S(Tb)`: `Tb`'s `applyWrite` passed the FCW
+   guard over the head version `Ta` created, and the guard is
+   exactly the negation of `csn(Ta) > S(Tb)`. Equivalently,
+   no interposition edge (§3.3) exists in any model
+   execution; combined with (WW) it gives
+   `csn(Ta) ≤ S(Tb) < csn(Tb)` — the predecessor's creator
+   committed no later than the superseding transaction's
+   snapshot, which is chain csn-monotonicity (§3.1) read
+   edge-wise.
+6. **Cycle theorem** (the Fekete-style argument; its closing
+   step is the FCW guard, which the design has had since
+   design `09` — before the adoption this step produced an
+   interposition edge instead of a contradiction, §3.3). In
+   any cycle, let `Tc` be the first committer (least `csn`
+   on the cycle's vertex list). Its incoming edge is not ww
+   (by (WW) the source would have smaller `csn`) and not wr
+   (by (W) the source's `csn ≤ S(Tc) < csn(Tc)`), so it is
+   `Tb →rw Tc`, and (RW) gives `S(Tb) < csn(Tc)`. The edge
+   into `Tb` from `Ta` is: rw → the dangerous structure
+   `Ta →rw Tb →rw Tc`, with `Tc` first among the three since
+   it is first in the cycle (`Ta = Tc` allowed — the
+   2-cycle); wr → contradiction (`csn(Ta) ≤ S(Tb) < csn(Tc)`
+   by (W) and (RW), against `Tc`'s minimality); ww →
+   contradiction (`csn(Ta) ≤ S(Tb) < csn(Tc)` by (FCW) and
+   (RW), against `Tc`'s minimality). Hence every cycle
+   contains a dangerous structure. ∎ (sketch — Stage 3 states
+   it against the pinned definitions of S0.4/S0.5.)
 7. **Classification.** Every dangerous structure is WriteSkew
    or ReadSkew by the §3.3 split (case analysis on the middle
-   transaction's write set and read/write overlap); every
-   interposition edge is the Interposition anomaly.
+   transaction's write set and read/write overlap).
    Non-vacuity exhibits, all pinned as computed artefacts:
-   the design §2 write-skew execution; the design §2
-   interposition 2-cycle; the chained 4-cycle of §3.3; a
-   ReadSkew-branch dangerous structure (located by the Stage 0
-   search or constructed in Stage 3 — the branch must be shown
-   inhabited, not merely defined).
+   the design §2 write-skew execution; a ReadSkew-branch
+   dangerous structure (located by the Stage 0 search or
+   constructed in Stage 3 — the branch must be shown
+   inhabited, not merely defined). The interposition 2-cycle
+   and chained 4-cycle of §3.3 are pinned separately as
+   *negative* artefacts: not executions of the guarded model.
 
 ### 6.2 P2 (dependency order)
 
@@ -1149,7 +1260,7 @@ Stage 0 includes deliberate probes:
   falsification protocol (§5.3) are adopted unchanged.
 - **Not reusable**: the original port's Theorem A/B proofs
   themselves (different isolation semantics — ANSI RR with
-  locking reads and phantoms vs SI-with-interposition;
+  locking reads and phantoms vs SI with first-committer-wins;
   different WAL — no truncation, D8(b) rebuild vs ARIES with
   meta/truncation). Its Theorem B was a committed-prefix fold
   with the RHS *defined* as the fold; §4.1's semantic RHS
@@ -1207,25 +1318,30 @@ Stage 0 includes deliberate probes:
 
 ## 7. Risks and open decisions
 
-- **OD-P0 (headline decision) — the interposition exception.**
-  §3.3: the design's rejection of first-committer-wins (OD-5)
-  makes the lost-update/interposition anomaly a third,
-  independent exception beside write skew and read skew; the
-  strongest true form of P1 is "every cycle contains a
-  dangerous structure or an interposition edge". Options:
-  (i) **accept** the interposition exception as the proved
-  boundary — the proof characterises *all* non-serializable
-  committed behaviour of the design as shipped (recommended;
-  it is the design's deliberate choice, and the characterisation
-  is complete); (ii) **revisit the design** — restoring
-  first-committer-wins would collapse P1 back to the SI form
-  (dangerous structures only), but that is a design change to
-  JomoDB_Zeta, outside the proof effort's scope, and would
-  invalidate the model's `applyWrite` as written. This
-  replaces the original draft's OD-P4, whose framing ("the
+- **OD-P0 (headline decision) — the interposition exception.
+  RESOLVED (2026-12-04/05): Ryo took option (ii), revisit the
+  design.** §3.3 records the history: the design's rejection
+  of first-committer-wins (OD-5) made the
+  lost-update/interposition anomaly a third, independent
+  exception beside write skew and read skew, and the
+  strongest true form of P1 for that design was "every cycle
+  contains a dangerous structure or an interposition edge".
+  Ryo instead commissioned the FCW design study
+  (design-mvcc/09-first-committer-wins.md) and adopted FCW
+  with all of its recommendations OD-F1–F7; the change landed
+  in C++ commit `ba5c32d`, on top of the chain-free race fix
+  `74364fc` (a latent read-path race the FCW gate exposed;
+  design `06` §3.4/§5.3). OD-5 is superseded, interposition
+  is no longer legal, the interposition exception is
+  withdrawn, and Theorem P1 is the commissioned
+  dangerous-structures-only form (§3.3). The model's
+  `applyWrite` carries the FCW guard (§3.1). (This decision
+  replaced the original draft's OD-P4, whose framing ("the
   exception list could shrink to write skew alone") was
-  falsified by semantics F1: it cannot shrink — interposition
-  is independent of both skew shapes.
+  falsified by semantics F1 for the pre-FCW design:
+  interposition was independent of both skew shapes — it was
+  eliminated by changing the design, not by shrinking the
+  list.)
 - **OD-P1 (main P2 decision) — the probability model.**
   §4.2's analysis: under the premises, the failure event is
   unreachable and the honest statement is probability 1
@@ -1279,15 +1395,19 @@ Stage 0 includes deliberate probes:
 - **Risk R1 — the cycle characterisation's exact form.**
   This was the original draft's fatal spot: the Fekete step
   is historically fiddly (the literature itself needed the
-  Cahill corrections), *and* this design is not SI, so the
-  argument had to be re-derived (§6.1.6). Mitigation: Stage 0
-  pins the form by exhaustive search over tiny executions
-  (S0.4) *before* any proving, with Forms A and B recorded as
-  falsified and the surviving form validated on the searched
-  space; if the search finds a cycle escaping the surviving
-  form, the falsification protocol fires again in Stage 0,
-  where it is cheap — not in Stage 3, where the original
-  draft would have discovered it.
+  Cahill corrections), *and* the pre-FCW design was not SI,
+  so the argument had to be re-derived and the headline
+  weakened — until the FCW adoption (OD-P0) made the design
+  SI-shaped again and restored the commissioned form
+  (§3.3, §6.1.6). Mitigation: Stage 0 pins the form by
+  exhaustive search over tiny executions (S0.4) *before* any
+  proving, run with the FCW guard in force, with Forms A and
+  B's falsifications (against the pre-FCW design) kept as the
+  regression record; if the search finds a guard-respecting
+  cycle escaping the commissioned form, the falsification
+  protocol fires again in Stage 0, where it is cheap — not
+  in Stage 3, where the original draft would have discovered
+  it.
 - **Risk R2 — model/implementation drift during the port.**
   The test-suite port is still running; a bug found there
   changes implementation behaviour, not the design. Per
@@ -1301,7 +1421,12 @@ Stage 0 includes deliberate probes:
   no truncation, no meta ladder, no checkpoint snapshots),
   of which only ~3–5k lines of lemma libraries transfer.
   Stage 3 alone is an original-theorem-sized effort; Stage 4
-  is at least the original's Theorem B. The stage gates in §8
+  is at least the original's Theorem B. (The FCW adoption
+  simplifies Stage 3 — the cycle argument is again the
+  standard Fekete closing step, with no interposition case
+  split, and §6.1.5's (IP) fact collapses into the (FCW)
+  guard fact — but the planning figure is left unchanged; no
+  new estimate is claimed.) The stage gates in §8
   exist so Ryo can stop or re-scope at each boundary with the
   proven/unproven state written down; Stages 0–3 (P1 complete)
   are the first deliverable unit, and Stage 4's commitment is
@@ -1322,8 +1447,10 @@ boundary statement (§5.2) refreshed in `TODO-PROOF.md`.
   Setup and import graph (S0.1); the OD decision gate
   **before** the model tasks it affects (S0.2, per F-22 —
   OD-P5 changes the model, OD-P2 changes Stage 1/4 scoping);
-  model core with finite representations (S0.3); the
-  cycle-form pinning search and falsification probes (S0.4);
+  model core with finite representations and the FCW guard
+  (S0.3); the
+  cycle-form pinning search (run with the guard in force)
+  and falsification probes (S0.4);
   P1 stated (S0.5); the minimal durable model, the torn-page
   decision, P2 stated, the lagging-meta probe (S0.6–S0.7).
 - **Stage 1 — pure ties** [parallel with Stage 2].
@@ -1452,7 +1579,24 @@ questions, per the revision brief.
 - F-22 — the OD decision gate (S0.2) sits before the model
   core (S0.3).
 
-*End of plan. Decisions OD-P0–OD-P7 (§7) are Ryo's; the
+**Post-revision update (2026-12-05).** The F1 resolution
+above was overtaken by a design change, not by a further
+review: Ryo resolved OD-P0 by adopting first-committer-wins
+(design `09`; C++ commits `74364fc` — the chain-free race
+fix the FCW gate exposed — and `ba5c32d` — FCW itself, OD-5
+superseded). The interposition exception the F1 resolution
+introduced is withdrawn; Theorem P1 is again the
+commissioned Form A; the model's `applyWrite` carries the
+FCW guard and §3.1 states the chain csn-monotonicity
+invariant the guard buys; §5.1 item 3 gains the read-path
+chain-stability correspondence entry backed by `74364fc`'s
+deferred-free rule. The F1/F-2 record above stands as the
+history of how the plan reached that point. Effort figures
+are unchanged (§7 R3 notes the Stage 3 simplification
+without re-estimating).
+
+*End of plan. Decisions OD-P1–OD-P7 (§7) remain Ryo's
+(OD-P0 is resolved, §7); the
 recommended options are marked. Nothing in this plan modifies
 the implementation; any implementation change the proof work
 turns out to need (e.g. dropping a `private` marker for proof

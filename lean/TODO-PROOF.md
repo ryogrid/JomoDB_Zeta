@@ -35,23 +35,31 @@ Mathlib/Batteries). Build with `lake build` in this directory.
 - **P1, commissioned form** — "every cycle in the serialization
   graph contains a dangerous structure (two consecutive rw
   antidependencies whose third transaction commits first)".
-  FALSIFIED (plan review, semantics F1): design `01` §2's
-  interposition execution — T1 reads `k = 10` from its
-  snapshot, T2 commits `k = 100`, T1 supersedes the 100 with
-  11 and commits — forms the cycle `T1 →rw T2 →ww T1` with a
-  single rw edge, hence no dangerous structure. Root cause:
-  the Fekete argument rests on first-committer-wins, which
-  this design explicitly rejects (OD-5). Strongest true form
-  adopted as the headline (plan §3.3): **every cycle contains
-  a dangerous structure or an interposition edge** (a ww edge
-  `Ti →ww Tj` with `csn(Ti) > S(Tj)`).
+  FALSIFIED for the pre-FCW design (plan review, semantics
+  F1): design `01` §2's interposition execution — T1 reads
+  `k = 10` from its snapshot, T2 commits `k = 100`, T1
+  supersedes the 100 with 11 and commits — forms the cycle
+  `T1 →rw T2 →ww T1` with a single rw edge, hence no dangerous
+  structure. Root cause: the Fekete argument rests on
+  first-committer-wins, which that design explicitly rejected
+  (OD-5). Strongest true form for that design: **every cycle
+  contains a dangerous structure or an interposition edge**
+  (a ww edge `Ti →ww Tj` with `csn(Ti) > S(Tj)`).
+  **Resolution (2026-12-04/05):** Ryo resolved OD-P0 by
+  adopting first-committer-wins (design `09`, OD-F1–F7;
+  C++ commits `74364fc` — chain-free race fix — and
+  `ba5c32d` — FCW; OD-5 superseded). The interposition
+  exception is eliminated by the design change, so the
+  commissioned form above is again the headline target
+  (plan §3.3). This record is kept as the history of why
+  the design changed — it is not the current statement.
 - **P1, single-rw strengthening** — "dangerous structure or a
-  single-rw interposition cycle". FALSIFIED: the chained
-  four-transaction cycle `A →rw B →ww C →rw D →ww A`
-  (plan §3.3, Form B) has two non-consecutive rw edges and a
-  single interposition edge (`D →ww A`). The headline is
-  therefore stated at edge level; the 2-cycle is the minimal
-  exhibit, not the general form.
+  single-rw interposition cycle". FALSIFIED for the pre-FCW
+  design: the chained four-transaction cycle
+  `A →rw B →ww C →rw D →ww A` (plan §3.3, Form B) has two
+  non-consecutive rw edges and a single interposition edge
+  (`D →ww A`). Recorded with the item above; under FCW
+  neither execution is an execution of the guarded model.
 - **P2, commissioned form** — "the recovered content equals
   the system state at the last completed checkpoint".
   FALSIFIED (semantics F7): ARIES recovery returns the
@@ -72,8 +80,11 @@ Mathlib/Batteries). Build with `lake build` in this directory.
   ties; the Stage 0 falsification artefacts.
 - Argued, not machine-checked: the correspondence inventory
   (`Proofs/Correspondence.md`), including the
-  publish-aborted-without-undo path and ww predecessor
-  agreement around aborted versions.
+  publish-aborted-without-undo path, ww predecessor
+  agreement around aborted versions, and read-path chain
+  stability (a resolved overflow chain remains stable while
+  being materialised — backed in the implementation by the
+  deferred-free rule of commit `74364fc`, design `06` §5.3).
 - Assumed: the premise set (plan §1), mutex/latch atomicity,
   and (pending S0.6) page write-back landed-or-absent.
 - Not claimed: liveness/fairness, performance, an
@@ -88,38 +99,50 @@ Mathlib/Batteries). Build with `lake build` in this directory.
       `JomoDB.PageDiff`, `JomoDB.Crc32c` by name, not the
       `JomoDB` root — plan §6.4, F-19); `AxiomAudit.lean`
       skeleton; no-`sorry` rule recorded
-- [ ] S0.2 OD decision gate — OD-P0 (interposition exception:
-      accept as proved boundary vs revisit the design), OD-P1
-      (probability model A/B/C), OD-P2 (visibility-walk tie),
-      OD-P3 (streaming in the model), OD-P5 (faithful
-      dropOutcome), OD-P6 (copy original-port lemma files),
-      OD-P7 (scope exclusions) put to Ryo; decisions recorded
-      here. Before S0.3: OD-P5 changes the model, OD-P2
-      changes Stage 1/4 scoping (F-22)
+- [ ] S0.2 OD decision gate — OD-P0 **RESOLVED 2026-12-04/05**
+      (FCW adopted per design `09`, OD-F1–F7; C++ commits
+      `74364fc` + `ba5c32d`; OD-5 superseded; interposition
+      exception withdrawn — see the falsified-originals record
+      above). Remaining: OD-P1 (probability model A/B/C),
+      OD-P2 (visibility-walk tie), OD-P3 (streaming in the
+      model), OD-P5 (faithful dropOutcome), OD-P6 (copy
+      original-port lemma files), OD-P7 (scope exclusions) put
+      to Ryo; decisions recorded here. Before S0.3: OD-P5
+      changes the model, OD-P2 changes Stage 1/4 scoping (F-22)
 - [ ] S0.3 Model core: `State` with finite association-list
       representations throughout (status, locks, waiting,
       registry, content, per-transaction info, collection-round
       bookkeeping), `Step` (decidable; `deadlockAbort` victim
-      test a finite check), `Execution`; visibility function
-      with the hoisted self-deleter order (plan §3.2);
-      `dropOutcome` in both arms (plan §3.1). `Bool`-valued
-      predicates; structural recursion only, no `partial def`
+      test a finite check) — with the FCW guard on
+      `applyWrite` (plan §3.1: head creator/deleter test
+      against `S(T)`; on failure the transaction aborts, no
+      write step), `Execution`; chain csn-monotonicity stated
+      as the named invariant obligation (plan §3.1; proved at
+      S2.2); visibility function with the hoisted self-deleter
+      order (plan §3.2); `dropOutcome` in both arms
+      (plan §3.1). `Bool`-valued predicates; structural
+      recursion only, no `partial def`
 - [ ] S0.4 Cycle-form pinning by exhaustive search over tiny
       executions (≤ 4 transactions, ≤ 4 keys, genesis versions
-      allowed): every cycle in every searched execution
-      contains a dangerous structure or an interposition edge.
-      Pinned three-part artefacts (execution term, computed
-      graph via the `Bool` edge functions, relational-cycle
-      proof): design §2 write-skew execution; design §2
-      interposition 2-cycle (falsifies the commissioned P1
-      form); chained 4-cycle (falsifies the single-rw form)
+      allowed), run **with the FCW guard in force**: every
+      cycle in every searched guard-respecting execution
+      contains a dangerous structure. Pinned three-part
+      artefacts (execution term, computed graph via the `Bool`
+      edge functions, relational-cycle proof): design §2
+      write-skew execution; design §2 interposition 2-cycle
+      and the chained 4-cycle as *negative* artefacts — not
+      executions of the guarded model (the interposing writes
+      are guard-disabled and abort), retained as the
+      regression record of the pre-FCW falsifications
       [parallel with S0.3's latter half]
 - [ ] S0.5 P1 stated: graph as a function of the execution,
       `Bool` edge predicates (ww/wr/rw, incl. the
       tombstone-absent and never-visible rw cases),
-      dangerous-structure and interposition-edge definitions,
-      Theorem P1 (plan §3.3), WriteSkew/ReadSkew/Interposition
-      classification predicates
+      dangerous-structure definition, Theorem P1 in the
+      commissioned form (plan §3.3), WriteSkew/ReadSkew
+      classification predicates (the interposition-edge
+      definition is retained only as falsification-record
+      vocabulary, not as part of the statement)
 - [ ] S0.6 Minimal writer/crash durable model (`DurableState`
       + flush/crash steps — enough to exhibit End-durable /
       publish-torn); torn-data-page decision taken and
@@ -169,7 +192,10 @@ Mathlib/Batteries). Build with `lake build` in this directory.
       active creator/deleter at a locked head)
 - [ ] S2.2 Lock lemmas (§6.1.2: creation only by the lock
       holder; version order agrees with creators' commit
-      order; deleter commits after creator)
+      order; deleter commits after creator; chain
+      csn-monotonicity — creator csns strictly decrease from
+      head to tail — from the FCW guard plus lock
+      serialisation, plan §3.1)
 - [ ] S2.3 Visibility = `stateAt` (§6.1.3: every get/scan label
       equals the §3.2 function, and the function equals
       `stateAt S(T)` overlaid with own writes)
@@ -189,18 +215,21 @@ Mathlib/Batteries). Build with `lake build` in this directory.
       `csn ≤ S`; (WW) ww implies `csn` increases; (RW) rw
       implies `csn(Tc) > S(Tb)`, discharging the
       tombstone-absent, never-visible, and staged-overlay
-      cases; (IP) interposition-edge characterisation)
+      cases; (FCW) ww implies `csn(Ta) ≤ S(Tb)` — the guard
+      fact; no interposition edge exists)
 - [ ] S3.3 Cycle theorem (§6.1.6: first-committer argument —
       incoming edge is rw; edge into its source is rw →
       dangerous structure, wr → contradiction, ww →
-      interposition edge)
+      contradiction by the FCW guard fact)
 - [ ] S3.4 Classification + non-vacuity: every dangerous
       structure is WriteSkew or ReadSkew (§6.1.7); exhibits
-      computed for both branches and for Interposition (the
-      ReadSkew-branch exhibit located by the S0.4 search or
-      constructed here); Theorem P1 assembled
+      computed for both branches (the ReadSkew-branch exhibit
+      located by the S0.4 search or constructed here); the
+      interposition artefacts of S0.4 re-checked as negative
+      exhibits (not guarded-model executions); Theorem P1
+      assembled
 - [ ] S3.5 [optional, droppable] Form 2 corollary:
-      no dangerous structure and no interposition edge ⇒
+      no dangerous structure ⇒
       conflict-equivalent to the csn-order serial history
       (topological-order construction + history equivalence +
       csn-order argument — F-3)
@@ -268,8 +297,13 @@ review — F-17.)
       (`Proofs/Correspondence.md`): every model step and
       recovery pass mapped to its implementation function and
       design section, incl. the publish-aborted-without-undo
-      obligation and the ww-predecessor agreement around
-      aborted versions; remaining gaps named, none hidden
+      obligation, the ww-predecessor agreement around
+      aborted versions, and the read-path chain-stability
+      obligation (model reads a resolved chain atomically;
+      the implementation materialises it after latch release,
+      backed by the deferred-free rule of commit `74364fc`,
+      design `06` §5.3 — argued tier, not machine-checked);
+      remaining gaps named, none hidden
 - [ ] S5.3 Final axiom audit (`#print axioms` over all
       headline theorems); proven/unproven boundary finalised
       here, including the verbatim sentence: **no OD-P1
