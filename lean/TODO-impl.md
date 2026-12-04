@@ -33,7 +33,7 @@ with `lake exe jomodb-test` once Phase 10 lands the harness.
 
 ## Phase 2 — storage
 
-- [ ] Page — format v2 page images: header, cell layout, leaf and
+- [x] Page — format v2 page images: header, cell layout, leaf and
       internal pages (`src/storage/page.hpp/.cpp`)
 - [ ] File — positioned I/O over the POSIX shim (`src/storage/file.hpp/.cpp`)
 - [ ] DiskManager — page allocation and file growth

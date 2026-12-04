@@ -49,6 +49,27 @@ Tests: `../tests/*.cpp` → `Test/*Test.lean`, run by the
 _To be filled in as modules land; every deviation from the C++
 semantics is recorded here with its reason._
 
+- Page (`JomoDB/Page.lean`): the C++ `TreePage` / `OverflowPage`
+  are mutable views over a caller-owned page image; here every
+  operation is a pure function over the 4 KiB `ByteArray` image —
+  accessors read it, mutators return the updated image — the
+  representation the original JomoDB port used. Consequences, all
+  confined to this layer's surface: the `bool` insert results
+  become `Option PageImage` (`none` = the cell does not fit even
+  after compaction, or the page's layout fields disagree; the
+  original image is then simply kept by the caller); `std::span`
+  results (`high_key`, `cell_content`, a cell's stored key/value,
+  an overflow page's `payload`) become owned `ByteArray` copies;
+  and the C++ precondition `assert`s (slot ranges, descriptor
+  shapes) are documented on each operation rather than checked.
+  The byte format, the derived stored-size rules, and the readers'
+  defensive clamping on damaged pages are exactly the C++'s. One
+  representation note: the C++ `PageType` is a cast of the type
+  byte, so a byte naming no page type still compares unequal to
+  `kLeaf` in the cell-size parser and falls into its internal
+  branch; `PageType.ofByte` mirrors that by reading 1 as `leaf`,
+  3 as `overflow`, and every other byte as `internal`.
+
 - Config (`JomoDB/Config.lean`): the C++ `ConfigError` carries a
   full `ErrorState` — the taxonomy code plus the `std::error_code`
   (errno) behind `Error::Io`. The Lean `ConfigError` carries only
