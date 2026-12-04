@@ -17,3 +17,4 @@ import JomoDB.File
 import JomoDB.DiskManager
 import JomoDB.BufferPool
 import JomoDB.MetaPage
+import JomoDB.FreeSpaceMap

@@ -42,7 +42,7 @@ with `lake exe jomodb-test` once Phase 10 lands the harness.
 - [x] BufferPool — Clock eviction (`src/storage/buffer_pool.hpp/.cpp`)
 - [x] MetaPage — A/B meta pages and fast restart
       (`src/storage/meta_page.hpp/.cpp`)
-- [ ] FreeSpaceMap — free-space tracking (`src/storage/free_space_map.hpp/.cpp`)
+- [x] FreeSpaceMap — free-space tracking (`src/storage/free_space_map.hpp/.cpp`)
 
 ## Phase 3 — tree and overflow
 

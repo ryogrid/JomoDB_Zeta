@@ -198,3 +198,24 @@ semantics is recorded here with its reason._
   and copy selection only — DbInner owns the copies'
   placement and the publish protocol (write the alternate
   copy with generation + 1, then fsync), as in the C++.
+- FreeSpaceMap (`JomoDB/FreeSpaceMap.lean`): the C++ class is
+  a mutex-guarded in-memory map; the port follows the buffer
+  pool's representation — the state (entry array plus the
+  Free / Quarantined accelerator sets, `Std.TreeSet` for the
+  C++ `std::set`) sits in an `IO.Ref` behind a
+  `Std.BaseMutex`, and every operation is a short locked IO
+  action that does no I/O under the lock, exactly as in the
+  C++. The entry computation (`computeTreePageEntry`), the
+  claim/zeroing rules of `take_free` / `mark_free`, the growth
+  and no-op rules of the setters, and the snapshot chunk
+  splitting and completeness validation are the C++'s exactly.
+  Two things are deferred, not deviated: `load_fsm_snapshot`,
+  the one function in the C++ file that touches the log, is
+  not ported yet — it needs `LogReader` / `LogRecord`, which
+  land in Phase 4, and the loader lands with them (the
+  byte-to-enum validation it applies to wire entries is
+  already here as `FsmKind.ofByte?` / `FsmState.ofByte?`);
+  and the open-time rebuild itself — the reachability walk
+  that corrects a loaded snapshot — is `DbInner::rebuild_fsm`
+  in the C++ and lands with DbInner (Phase 9); this module
+  owns the `reset` / `install` it feeds, as in the C++.
