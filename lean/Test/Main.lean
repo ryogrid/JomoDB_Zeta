@@ -18,6 +18,10 @@ import Test.DiskTest
 import Test.BufferPoolTest
 import Test.TextLogTest
 import Test.LogTest
+import Test.FsmTest
+import Test.OverflowTest
+import Test.TreeTest
+import Test.CheckpointTest
 
 open Test
 
@@ -29,7 +33,11 @@ def suites : List (String × (Harness → IO Unit)) :=
     ("disk", DiskTest.run),
     ("buffer_pool", BufferPoolTest.run),
     ("text_log", TextLogTest.run),
-    ("log", LogTest.run) ]
+    ("log", LogTest.run),
+    ("fsm", FsmTest.run),
+    ("overflow", OverflowTest.run),
+    ("tree", TreeTest.run),
+    ("checkpoint", CheckpointTest.run) ]
 
 def main : IO UInt32 := do
   let h ← Harness.new
