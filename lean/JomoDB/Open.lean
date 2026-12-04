@@ -11,11 +11,11 @@ selection and the both-copies-invalid ladder of 03 section
 6.5, analysis and recovery dispatch, FSM seeding, and the
 scheduler start that ends every successful open.
 
-The public `Db` handle of jomodb.cpp lands with the next
-task; `openDatabase` below is `Db::open_with_options` minus
-the handle wrap — it returns the assembled `DbInner`, and the
-handle task wraps it. See PORTING.md for the representation
-notes.
+The public `Db` handle of jomodb.cpp lands at the bottom of
+this module, over `openDatabase`: it cannot live in
+`JomoDB/Db.lean` (which this module imports), and this is
+jomodb.cpp's own module in the mapping. See PORTING.md for
+the representation notes.
 -/
 import JomoDB.Db
 
@@ -471,7 +471,8 @@ private def walSegmentPresent (path : String) : IO Bool := do
   return false
 
 /-- `Db::open_with_options` of jomodb.cpp, minus the `Db`
-handle wrap (the handle lands with the next task): existence
+handle wrap (the handle is at the bottom of this module):
+existence
 adjudication, configuration discovery, the frame-count
 stamp, and dispatch to `DbInner.create` / `DbInner.
 openExisting`. `Db::open(path)` is this with the default
@@ -529,5 +530,92 @@ def openDatabase (path : String) (options : Options) :
     DbInner.openExisting path loaded
   else
     DbInner.create path loaded
+
+-- ------------------------------------------------------------------
+-- The public Db handle (jomodb.hpp, jomodb.cpp)
+-- ------------------------------------------------------------------
+
+/-- The database handle (C++ `Db`): a small copyable handle
+over the shared internal state (decision D12) — here the
+`DbInner` value itself, which is a structure of IO handles
+and references, so copying the handle shares the instance
+exactly as copying the C++ handle shares its `DbInner`
+through the `shared_ptr`. Every operation is safe to call
+from multiple threads, as in the C++ (07 section 4): the
+components they reach are the synchronised ones of OD-I1. -/
+structure Db where
+  /-- The shared internal state (C++ `inner_`). -/
+  inner : DbInner
+
+namespace Db
+
+/-- The transaction slice this handle's transactions run
+over (DbInner's `txDb` builder): the assembly argument of
+`Tx.ofParts` for the parts `begin` returns. -/
+def txDb (db : Db) : TxDb := db.inner.txDb
+
+/-- `Db::open_with_options`: existence adjudication,
+configuration discovery, the frame-count stamp, and
+dispatch to create / open-existing — `openDatabase` above,
+wrapped in the handle. -/
+def openWithOptions (path : String) (options : Options) :
+    IO (Result Db) := do
+  match ← openDatabase path options with
+  | .error e => return .error e
+  | .ok inner => return .ok { inner := inner }
+
+/-- `Db::open`: `open_with_options` with the default
+`Options` (jomodb.cpp). -/
+def «open» (path : String) : IO (Result Db) :=
+  openWithOptions path Options.defaults
+
+/-- `Db::begin`: starts a transaction on this database.
+Always succeeds on an open, healthy Db; `DbClosed` on a
+closed (or closing) one, and the log manager's sticky error
+once a WAL failure has poisoned the Db — `Tx.begin` over
+the handle's slice, which is the C++ body step for step.
+
+The C++ returns the `Tx` directly; the port's handle lives
+in `Type 1`, so the IO phase returns its `Type` parts and
+the caller assembles the handle purely, as with the
+stream openers:
+
+    match ← db.begin with
+    | .ok parts => let tx := Tx.ofParts db.txDb parts
+    | .error e => ...
+-/
+def begin (db : Db) : IO (Result Tx.BeginParts) :=
+  Tx.begin db.inner.txDb
+
+/-- `Db::shutdown`: the graceful shutdown protocol of 07
+section 1 — the only public termination operation
+(decision D17): stop the scheduler, enter the closing
+state, abort every active transaction, verify none
+remains, run the final checkpoint and publish the
+clean-shutdown certificate, then close the files
+(`DbInner.shutdown`). A successful shutdown is
+idempotent; a failed one reports the first error
+encountered, leaves the files open, and may be retried.
+After shutdown, `begin` and every Tx operation return
+`DbClosed`. There is no public close: the internal close
+protocol is `DbInner.close`, reached through `destroy`. -/
+def shutdown (db : Db) : IO (Result Unit) :=
+  db.inner.shutdown
+
+/-- The destructor's counterpart (~Db): when the last
+handle is destroyed without a successful shutdown, the
+internal close protocol runs best-effort instead
+(force-roll-back, flush, file release; its errors are
+discarded, as a destructor cannot report them). The port
+tracks no last-handle refcount, so the fallback is
+explicit: a caller that did not shut down calls `destroy`
+where the C++ handle would go out of scope. After a
+successful `shutdown` this is a no-op — shutdown marks
+the close attempted, and the close protocol is idempotent
+besides. -/
+def destroy (db : Db) : IO Unit := do
+  let _ ← db.inner.close
+
+end Db
 
 end JomoDB

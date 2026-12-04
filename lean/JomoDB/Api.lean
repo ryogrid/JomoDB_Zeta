@@ -16,9 +16,11 @@ declared here: a C++ handle is exactly a `shared_ptr<DbInner>`
 (plus, for `Tx` and the streams, a `unique_ptr` to its state
 struct), so there is no part of them to declare before `DbInner`
 exists. They land with the modules that define that state — `Db`
-in `JomoDB/Db.lean`, `Tx` in `JomoDB/Tx.lean`, the stream classes
-in `JomoDB/Stream.lean` (Phases 6, 8, and 9) — and their
-operations return the `Result` type defined below. See PORTING.md.
+in `JomoDB/Open.lean` (over `openDatabase` there: `Db.lean`
+cannot import the open procedures that import it), `Tx` in
+`JomoDB/Tx.lean`, the stream classes in `JomoDB/Stream.lean`
+(Phases 6, 8, and 9) — and their operations return the
+`Result` type defined below. See PORTING.md.
 
 Representation notes (PORTING.md has the full entries):
 

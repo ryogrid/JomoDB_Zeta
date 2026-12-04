@@ -102,7 +102,7 @@ with `lake exe jomodb-test` once Phase 10 lands the harness.
       (`src/core/db_inner.hpp/.cpp`)
 - [x] Open — create / open-existing / recovery dispatch
       (`src/core/jomodb.cpp`, `Db::open`)
-- [ ] Db / Tx public handles — the Api surface completed
+- [x] Db / Tx public handles — the Api surface completed
 
 ## Phase 10 — CLI and tests
 

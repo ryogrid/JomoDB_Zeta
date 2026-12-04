@@ -111,9 +111,11 @@ semantics is recorded here with its reason._
   part of them can be declared before `DbInner` and the state
   structs exist, and a placeholder handle would invent semantics
   later phases would have to break. The handles land with the
-  modules that define that state: `Db` in `JomoDB/Db.lean`
-  (Phase 9), `Tx` in `JomoDB/Tx.lean` (Phase 6), the stream
-  classes in `JomoDB/Stream.lean` (Phase 8).
+  modules that define that state: `Db` in `JomoDB/Open.lean`
+  (Phase 9 — over `openDatabase` there, since `Db.lean`
+  cannot import the open procedures that import it), `Tx` in
+  `JomoDB/Tx.lean` (Phase 6), the stream classes in
+  `JomoDB/Stream.lean` (Phase 8).
 - TextLog (`JomoDB/TextLog.lean`): the C++ class owns a
   `std::FILE*` behind a `std::mutex` and closes it from its
   destructor. The Lean `TextLog` holds an `IO.FS.Handle` in a
@@ -947,10 +949,27 @@ Deviations and notes:
   max(meta.nextTxId, analysis.maxTxId + 1), fast-restart vs
   full recovery dispatch on the analysis' fastPath flag,
   the FSM snapshot load / rebuild and quarantine seeding,
-  and the same open line and scheduler start. Deviations:
-  (1) `openDatabase` returns the assembled `DbInner`; the
-  public `Db` handle lands with the next task, which wraps
-  it. (2) The three-argument C++ overloads of `create` /
+  and the same open line and scheduler start. The public
+  `Db` handle lands at the bottom of this module, over
+  `openDatabase`: a copyable structure wrapping the
+  `DbInner` value (the value is itself IO handles and
+  references, so a copy shares the instance as the C++'s
+  `shared_ptr` copy does). `Db.open` is
+  `open_with_options` with the default `Options`, exactly
+  jomodb.cpp's forwarding. `Db.begin` is `Tx.begin` over
+  the instance's slice — the C++ `Db::begin` body step for
+  step — returning the transaction's `BeginParts` for
+  assembly by `Tx.ofParts` (the Type-1 split of the Tx
+  entry; the stream openers set the precedent). There is
+  no public close (decision D17): `Db.shutdown` delegates
+  to `DbInner.shutdown`, and the destructor's best-effort
+  internal close is the explicit `Db.destroy`, which runs
+  `DbInner.close` and discards its result — the port
+  tracks no last-handle refcount, so the fallback fires
+  where the caller calls it, not at a refcount zero.
+  Deviations: (1) `openDatabase` returns the assembled
+  `DbInner`; the public `Db` handle wraps it (above).
+  (2) The three-argument C++ overloads of `create` /
   `open_existing` take an `options` parameter they never
   read; the port drops it (the with-options variants carry
   the parameter and run `check_options` / `defaults_loaded`
