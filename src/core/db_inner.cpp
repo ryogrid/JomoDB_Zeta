@@ -12,6 +12,7 @@
 
 #include "recovery/recovery.hpp"
 #include "scheduler/vacuum.hpp"
+#include "tree/overflow_chain.hpp"
 #include "storage/meta_page.hpp"
 #include "tx/spill_file.hpp"
 #include "wal/checkpoint.hpp"
@@ -1211,6 +1212,63 @@ std::size_t DbInner::release_quarantined_pages() {
     return ready.size();
 }
 
+void DbInner::defer_chain_free(PageId head) {
+    if (head == kNoPage) return;
+    // The bound is the ID counter's current value: every
+    // transaction in existence was handed a smaller ID, and
+    // every transaction created later gets one at or past it —
+    // and can never resolve the chain form, because the abort
+    // that records this deferral has already undone the
+    // representation that named the chain.
+    std::lock_guard<std::mutex> lock(deferred_chain_mutex_);
+    deferred_chain_frees_.push_back(
+        DeferredChainFree{head, next_tx_id_.load()});
+}
+
+std::size_t DbInner::release_deferred_chain_frees() {
+    // The drain test, per entry: no active status below its
+    // bound. Activeness only shrinks as IDs grow, so the whole
+    // list is decided by the smallest active ID (or none).
+    std::uint64_t oldest_active = std::numeric_limits<std::uint64_t>::max();
+    {
+        std::lock_guard<std::mutex> lock(status_mutex_);
+        for (const auto& [id, entry] : status_table_) {
+            if (entry.kind == TxStatus::Kind::kActive) {
+                oldest_active = id;
+                break;  // the table is ordered by ID
+            }
+        }
+    }
+    std::vector<PageId> ready;
+    {
+        std::lock_guard<std::mutex> lock(deferred_chain_mutex_);
+        for (auto it = deferred_chain_frees_.begin();
+             it != deferred_chain_frees_.end();) {
+            if (it->bound <= oldest_active) {
+                ready.push_back(it->head);
+                it = deferred_chain_frees_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    // The frees happen outside both mutexes (the entries are
+    // already erased, so no second releaser can pick the same
+    // chain up): free_chain walks the chain's pages through
+    // the buffer pool and marks them Free in the FSM. A
+    // failure is ignored, as at every chain free — a chain
+    // that stays marked in use is a leak the open-time FSM
+    // rebuild reclaims, never a corruption.
+    if (!ready.empty()) {
+        OverflowChains chains(*this);
+        for (const PageId head : ready) {
+            auto freed = chains.free_chain(head);
+            (void)freed;
+        }
+    }
+    return ready.size();
+}
+
 void DbInner::seed_quarantine_from_fsm() {
     // Only entries the open-time FSM correction preserved as
     // Quarantined can appear here (a complete reachability
@@ -1251,8 +1309,12 @@ std::expected<PageId, ErrorState> DbInner::allocate_page() {
     // rejoins the free set before the allocator consults it
     // (05 section 5.3) — done here, ahead of the allocator
     // mutex, so the release pass never nests its mutexes
-    // inside the allocator's.
+    // inside the allocator's. The deferred chain frees of 06
+    // section 5.3 are pumped at the same point, for the same
+    // reason: a drained chain's pages are never stranded
+    // behind a quiet database.
     release_quarantined_pages();
+    release_deferred_chain_frees();
     std::lock_guard<std::mutex> lock(allocator_mutex_);
     // Re-check under the mutex: close() may have run between the
     // fast-path check above and taking the allocator lock, and
@@ -1289,6 +1351,7 @@ std::expected<std::vector<PageId>, ErrorState> DbInner::allocate_pages(
     // Quarantine release before the free set is measured (05
     // section 5.3), as in allocate_page().
     release_quarantined_pages();
+    release_deferred_chain_frees();
     std::lock_guard<std::mutex> lock(allocator_mutex_);
     if (closed_.load()) return std::unexpected(ErrorState{Error::DbClosed});
     // Extend FIRST, claim second: the extension is the only step
@@ -1752,6 +1815,12 @@ std::expected<void, ErrorState> DbInner::shutdown() {
     if (remaining != 0) {
         return std::unexpected(ErrorState{Error::Corrupt});
     }
+    // Deferred chain frees (06 section 5.3): with no active
+    // transaction left, every deferral the abort pass recorded
+    // drains here, before the checkpoint below snapshots the
+    // FSM. (Anything a failed free leaves behind stays marked
+    // in use and is reclaimed by the next open's FSM rebuild.)
+    release_deferred_chain_frees();
     // Spill files (07 section 8): every live transaction has
     // been rolled back above, and each rollback unlinks its own
     // spill file — so a spill file still present now is a bug,

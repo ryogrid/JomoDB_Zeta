@@ -607,32 +607,43 @@ void loser_replay_tolerates_reused_key_chain_page() {
         CHECK(a.has_value());
         if (!a) return;
         CHECK(a.value().put(long_key, bytes_of("v1")).has_value());
-        // B, the future loser, writes another key on the same
-        // leaf and stays open: its Update's before-state is the
-        // leaf still holding A's cell.
+        // B writes another key on the same leaf: its Update's
+        // before-state is the leaf still holding A's cell.
         auto b = db.value().begin();
         CHECK(b.has_value());
         if (!b) return;
-        CHECK(b.value().put("k2", bytes_of("loser-value")).has_value());
-        // A aborts: undo removes the long key's cell and the
-        // abort cleanup frees its key chain page.
+        CHECK(b.value().put("k2", bytes_of("b-value")).has_value());
+        // A aborts: undo removes the long key's cell, and the
+        // abort cleanup releases its key chain — deferred, per
+        // 06 section 5.3, until every transaction that was
+        // active at the abort has ended. B is the last witness:
+        // its commit is what drains the deferral and actually
+        // frees the page. (While B stayed open the page would
+        // remain allocated, however many allocations passed.)
         CHECK(a.value().rollback().has_value());
+        CHECK(b.value().commit().has_value());
         // C commits a value of exactly one chain page: the
         // allocator reuses the freed page as a VALUE chain.
         commit_kv(db.value(), "c", std::string(4032, 'z'));
+        // E, the loser, writes and stays open.
+        auto e = db.value().begin();
+        CHECK(e.has_value());
+        if (!e) return;
+        CHECK(e.value().put("e", bytes_of("loser-value")).has_value());
         copy_db_files(base, copy);
         // A's key chain head, from the chain's first
         // publication in the frozen log — the page A's
-        // rollback freed and C's commit then reused.
+        // rollback released and C's commit then reused.
         a_key_head = first_published_chain_head(copy, kChainKindKey);
         // The session is destroyed without shutdown — for the
-        // copy, this is the crash, with B still open.
+        // copy, this is the crash, with E still open.
     }
     auto db = Db::open(copy);
     CHECK(db.has_value());
     if (!db) return;
     CHECK(committed_get(db.value(), long_key) == std::nullopt);
-    CHECK(committed_get(db.value(), "k2") == std::nullopt);
+    CHECK(committed_get(db.value(), "k2") == std::string("b-value"));
+    CHECK(committed_get(db.value(), "e") == std::nullopt);
     CHECK(committed_get(db.value(), "c") == std::string(4032, 'z'));
     CHECK(db.value().shutdown().has_value());
     // The reuse this scenario is built on, asserted rather

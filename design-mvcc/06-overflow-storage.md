@@ -354,8 +354,11 @@ a value inline **only in the newest version of its key**:
   it holds the key lock and the leaf's write latch, logged like
   everything else; if the writer later aborts, physiological
   undo restores the previous head's cell, and the conversion
-  chain is freed by abort cleanup as a chain the aborted
-  transaction created (section 5.3).
+  chain is released by abort cleanup under the deferred rule
+  of section 5.3: while the writer was active the chain backed
+  a committed version's representation, so its pages become
+  reusable only once every transaction that was active at the
+  abort has ended.
 - Every non-newest version cell is then at most
   `56 + 1024 = 1,080` bytes (120 bytes when the key is also
   chained), so a leaf holds the newest version plus at least
@@ -726,8 +729,15 @@ owns the lifetime rules":
 
 1. **Abort cleanup.** When a transaction's abort processing
    completes — at runtime, or in recovery for a loser — every
-   chain the transaction created and every chain on its
-   detached-chain list (section 3.4) is freed. In recovery,
+   chain the transaction created is released, and the chains
+   on its detached-chain list (section 3.4) with it: at abort
+   those are a subset of the created chains, because undo
+   first restores the representation that names a detached
+   chain and the undo of the creating insert then removes the
+   version that held it. At runtime the release is
+   **deferred** under the deferred-free rule below; in
+   recovery it is immediate, because recovery runs before any
+   reader exists. In recovery,
    undo's PageImage skip rule gains one clause: a skipped
    PageImage whose page is a value or key chain page adds that
    page to the loser's free list, applied when the loser's undo
@@ -769,16 +779,57 @@ precisely the case the horizon rules out. A reader therefore
 never streams a value or key chain vacuum is freeing, and
 notably does not need to hold the leaf latch while streaming
 (section 3.3): its own liveness as an active transaction is the
-pin. For (1) and (3), the chains were referenced only by
-versions of a transaction that was active throughout their
-existence — invisible to everyone else by `01` section 5.1 —
-so no reader can exist at all. Value and key chain pages
-consequently need **no quarantine epoch** of the kind
-`05` section 5.3 builds for unlinked tree pages: that machinery
-protects against stale *PageIDs held by in-flight descents*,
-and no descent ever holds an overflow PageID across operations
-— descents hold tree PageIDs; chain addresses are copied out of
-a cell and used under the protection of the copier's snapshot.
+pin. For (3), and for the chains of (1) that a transaction's
+own versions referenced, the same invisibility holds: the
+versions were their creator's throughout — invisible to
+everyone else by `01` section 5.1 — so no reader can exist at
+all, and the free at the terminal transition is immediate.
+
+**The conversion chain is the one case the snapshot pin does
+not cover, and it is why (1) defers.** A conversion chain
+(section 3.4) is created by the converting transaction but is
+referenced, from the conversion until the abort's undo
+restores the inline representation, by a **committed**
+version's cell — a version other transactions' snapshots do
+see. A reader resolves that version under the leaf latch,
+copies the chain's head PageID out of the cell, and streams
+the chain after the latch is released (section 3.3); nothing
+in the horizon rules speaks for it, because the version is
+not being collected — its representation changed under it.
+Freeing the chain at abort cleanup would hand its pages to
+the allocator while such a reader may still hold the address.
+Runtime abort cleanup therefore frees nothing on the spot:
+
+**The deferred-free rule.** Every chain runtime abort cleanup
+releases is recorded, with the transaction-ID bound of the
+moment (every transaction then in existence has a smaller
+ID), on an in-memory deferred list. A deferred chain is freed
+only once the status table holds no active transaction below
+its bound — that is, once every transaction that was active
+at the abort has ended. A reader that copied the chain's
+address did so while registered active, before the deferral
+was recorded (the undo had already restored the inline
+representation by then, so no later reader can resolve the
+chain form at all), so the drain condition is exactly "no
+such reader remains". The list is pumped at the points that
+already release the tree-page quarantine — the page
+allocator, before it consults the free set, and the start of
+a vacuum round — and additionally at the end of every abort
+and commit, and once at shutdown after the abort pass has
+brought the active count to zero, where every entry drains.
+The deferral is in-memory only, like the quarantine's release
+points: a crash forgets it, the chains stay marked in use,
+and the open-time FSM rebuild (section 5.4) reclaims them by
+reachability — a leak, never a corruption, the same failure
+mode this section already accepts for chain freeing in
+general. Value and key chain pages consequently need **no
+quarantine epoch** of the kind `05` section 5.3 builds for
+unlinked tree pages: that machinery protects against stale
+*PageIDs held by in-flight descents*, and no descent ever
+holds an overflow PageID across operations — descents hold
+tree PageIDs; chain addresses are copied out of a cell and
+used under the protection of the copier's liveness, which is
+what the deferred-free rule waits on.
 
 **Version batches are the exception, and do take the
 quarantine.** A reader of a version chain streams

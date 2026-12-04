@@ -1729,24 +1729,27 @@ std::expected<void, ErrorState> abort_transaction_impl(TxState& state) {
         }
     }
 
-    // Free the overflow chains this transaction created
-    // (design-mvcc/06 section 5.4): the undo has removed or
+    // Release the overflow chains this transaction created
+    // (design-mvcc/06 section 5.3): the undo has removed or
     // de-converted every cell that referenced them, and this
     // transaction still holds all its key locks, so no other
-    // writer can have adopted them. Freeing is the unlogged
-    // bookkeeping update of 06 section 5.3; a failure is ignored
-    // (a chain that stays marked in use is a leak, never a
-    // corruption). The DETACHED chains are deliberately not
-    // freed here: the undo restored the representations that
-    // reference them.
-    if (!state.created_chains.empty()) {
-        Tree tree(*state.db);
-        for (const PageId head : state.created_chains) {
-            auto freed = tree.chains().free_chain(head);
-            (void)freed;
-        }
-        state.created_chains.clear();
+    // writer can have adopted them. The release is DEFERRED,
+    // not immediate: a conversion chain was referenced, until
+    // the undo above de-converted it, by a committed version's
+    // cell, and a reader may have copied its head PageID out
+    // of that cell and still be streaming it under no latch —
+    // its only pin is its liveness as an active transaction.
+    // DbInner frees each chain once every transaction that was
+    // active at this abort has ended (the deferred-free rule
+    // of 06 section 5.3). The DETACHED chains are deliberately
+    // not released here: the undo restored the representations
+    // that reference them (and a detached chain whose creating
+    // insert was itself undone is on created_chains already,
+    // so it rides the same deferral).
+    for (const PageId head : state.created_chains) {
+        state.db->defer_chain_free(head);
     }
+    state.created_chains.clear();
 
     // Publish the outcome (design-mvcc/01 section 4.3): a
     // writer's aborted outcome is published only now, after the
@@ -1770,6 +1773,12 @@ std::expected<void, ErrorState> abort_transaction_impl(TxState& state) {
     close_spill_file(state);
     clear_staged_charges(state);
     state.terminal_done.store(true);
+    // Pump the deferred chain frees (06 section 5.3): this
+    // transaction's outcome is published and it is no longer
+    // active, so deferrals whose only remaining witness was
+    // this transaction — including, when no contemporary is
+    // left, the ones recorded above — drain now.
+    state.db->release_deferred_chain_frees();
     return first_error;
 }
 
@@ -2328,6 +2337,10 @@ std::expected<void, ErrorState> Tx::commit() {
         // the scheduler (00 section 6), whose workload arm the
         // appends above have already notified through the
         // append funnel (DbInner::append_log_record_locked).
+        // Pump the deferred chain frees (06 section 5.3): this
+        // transaction has ended, so deferrals that were waiting
+        // on it drain now.
+        state.db->release_deferred_chain_frees();
         return {};
     }
     // A read-only commit is a no-op apart from lock release
@@ -2340,6 +2353,10 @@ std::expected<void, ErrorState> Tx::commit() {
     close_spill_file(state);
     clear_staged_charges(state);
     state.terminal_done.store(true);
+    // A read-only transaction is exactly the witness deferred
+    // chain frees wait on (06 section 5.3): pump them now that
+    // it has ended.
+    state.db->release_deferred_chain_frees();
     return {};
 }
 

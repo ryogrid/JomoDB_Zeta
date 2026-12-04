@@ -392,9 +392,14 @@ struct DbInner {
     // every ticket numbered <= release_after has been returned
     // (oldest_active_op_ticket() > release_after), at which
     // point release_quarantined_pages() moves it to Free.
-    // Overflow chain pages are never quarantined (06 section
-    // 5.4: no operation holds a chain PageID across operations
-    // the way descents hold tree PageIDs).
+    // Overflow chain pages are never quarantined: no descent
+    // holds a chain PageID the way descents hold tree PageIDs.
+    // They have their own deferral instead — the deferred
+    // chain frees of 06 section 5.3, below — because a reader
+    // CAN hold a chain's address across the latch release that
+    // follows its resolution of a version (01 section 5.2),
+    // under the protection of its own liveness as an active
+    // transaction.
     class OpTicket {
       public:
         OpTicket() = default;
@@ -455,6 +460,36 @@ struct DbInner {
     // such page is seeded with release_after = 0 — releasable
     // at the first release pass.
     void seed_quarantine_from_fsm();
+
+    // ---- Deferred chain frees (design-mvcc/06 section 5.3) --
+    // Runtime abort cleanup frees no chain on the spot. A
+    // conversion chain was referenced, between the conversion
+    // and the abort's undo, by a committed version's cell, and
+    // a reader may have copied its head PageID out of that
+    // cell and still be streaming the chain under no latch —
+    // its only pin is its liveness as an active transaction.
+    // defer_chain_free therefore records the chain with the
+    // transaction-ID bound of the moment (every transaction
+    // then in existence has a smaller ID), and
+    // release_deferred_chain_frees frees a recorded chain only
+    // once the status table holds no active transaction below
+    // its bound — every transaction that was active at the
+    // abort has ended, so no such reader remains. (The whole
+    // cleanup list rides the same deferral, not just the
+    // conversion chains that strictly need it: the distinction
+    // would cost more bookkeeping than the delay costs pages.)
+    // Pumped wherever release_quarantined_pages is pumped —
+    // the page allocator and the start of a vacuum round — and
+    // additionally at the end of every abort and commit and
+    // once at shutdown, after the abort pass has brought the
+    // active count to zero and every entry drains. In-memory
+    // only: a crash forgets the list, the chains stay marked
+    // in use, and the open-time FSM rebuild reclaims them by
+    // reachability — a leak, never a corruption.
+    void defer_chain_free(PageId head);
+    // Frees every deferred chain whose bound has drained;
+    // returns how many chains were freed.
+    std::size_t release_deferred_chain_frees();
 
     // ---- Vacuum trigger bookkeeping (design-mvcc/05 section
     // 6) -------------------------------------------------------
@@ -807,6 +842,17 @@ struct DbInner {
     std::mutex quarantine_mutex_;
     // Quarantined tree PageID -> its release_after epoch.
     std::unordered_map<PageId, std::uint64_t> quarantine_;
+    // Deferred chain frees (06 section 5.3): chain heads an
+    // abort released, each with the transaction-ID bound of
+    // its deferral — a chain is freed once no active
+    // transaction below the bound remains. In-memory only,
+    // like the quarantine's release points.
+    std::mutex deferred_chain_mutex_;
+    struct DeferredChainFree {
+        PageId head = 0;
+        TxId bound = 0;  // every then-existing tx has id < bound
+    };
+    std::vector<DeferredChainFree> deferred_chain_frees_;  // deferred_chain_mutex_
     // The delete counter and vacuum's baseline over it (05
     // section 6): plain atomics, bumped at commit publication
     // and read by the scheduler's workload predicate.

@@ -995,6 +995,131 @@ void scenario_contention() {
 }
 
 // ------------------------------------------------------------------
+// Scenario: chainfree (deferred chain frees, 06 section 5.3)
+// ------------------------------------------------------------------
+// Regression scenario for the chain-free race the FCW round
+// exposed: long-lived snapshot readers resolve a committed
+// version whose inline value a concurrent writer converts
+// into an overflow chain; the writer then rolls back (undo
+// restores the inline cell) while a churn thread reallocates
+// pages for other keys' chains. A reader that materialises
+// the chain after an immediate free would read freed/reused
+// pages — Corrupt, or another key's bytes. The writer never
+// commits, so every read must return the seeded value exactly;
+// any error or byte mismatch is a failure. Abort cleanup's
+// deferred-free rule (06 section 5.3) is what makes the
+// readers' liveness the pin: no chain a reader can hold is
+// freed while its transaction is active.
+
+void scenario_chainfree() {
+    const std::string path = scratch_path("chainfree");
+    constexpr int kKeys = 64;
+    constexpr int kRounds = 300;
+    Db db = open_fresh(path, kDefaultFrameCount);
+
+    const std::string v0(1000, 'A');
+    const std::string v1(1000, 'B');
+    const std::string churn_value(5000, 'C');
+    auto bytes_of = [](const std::string& s) {
+        return std::as_bytes(std::span<const char>(s.data(), s.size()));
+    };
+    auto key_of = [](int i) {
+        char buf[32];
+        std::snprintf(buf, sizeof buf, "victim-%03d", i);
+        return std::string(buf);
+    };
+    {
+        auto begun = db.begin();
+        CHECK(begun.has_value());
+        Tx tx = std::move(begun).value();
+        for (int i = 0; i < kKeys; ++i) {
+            CHECK(tx.put(key_of(i), bytes_of(v0)).has_value());
+        }
+        CHECK(tx.commit().has_value());
+    }
+
+    std::atomic<bool> stop{false};
+    std::atomic<long> bad{0};
+    std::atomic<long> reads{0};
+
+    std::vector<std::thread> readers;
+    for (int r = 0; r < 4; ++r) {
+        readers.emplace_back([&] {
+            auto begun = db.begin();
+            if (!begun) return;
+            Tx tx = std::move(begun).value();
+            int i = 0;
+            while (!stop.load() && bad.load() == 0) {
+                auto got = tx.get(key_of(i++ % kKeys));
+                if (!got) {
+                    fail("chainfree: reader get failed");
+                    bad.fetch_add(1);
+                    break;
+                }
+                reads.fetch_add(1);
+                const auto& v = got.value();
+                if (v.size() != v0.size() ||
+                    std::memcmp(v.data(), v0.data(), v0.size()) != 0) {
+                    fail("chainfree: reader saw foreign bytes");
+                    bad.fetch_add(1);
+                    break;
+                }
+            }
+            if (!tx.rollback()) fail("chainfree: reader rollback failed");
+        });
+    }
+    std::thread churn([&] {
+        int n = 0;
+        while (!stop.load() && bad.load() == 0) {
+            auto begun = db.begin();
+            if (!begun) break;
+            Tx tx = std::move(begun).value();
+            char buf[32];
+            std::snprintf(buf, sizeof buf, "churn-%d", n++ % 8);
+            if (!tx.put(buf, bytes_of(churn_value))) break;
+            if (!tx.commit()) break;
+        }
+    });
+
+    for (int round = 0; round < kRounds && bad.load() == 0; ++round) {
+        auto begun = db.begin();
+        CHECK(begun.has_value());
+        Tx tx = std::move(begun).value();
+        bool ok = true;
+        for (int k = 0; k < kKeys; ++k) {
+            if (!tx.put(key_of(k), bytes_of(v1))) { ok = false; break; }
+        }
+        CHECK(ok);
+        CHECK(tx.rollback().has_value());
+    }
+    stop.store(true);
+    for (auto& t : readers) t.join();
+    churn.join();
+
+    std::printf("chainfree: %ld reads, %ld bad\n", reads.load(),
+                bad.load());
+    CHECK(bad.load() == 0);
+    CHECK(reads.load() > 0);
+    {
+        auto begun = db.begin();
+        CHECK(begun.has_value());
+        Tx tx = std::move(begun).value();
+        for (int i = 0; i < kKeys; ++i) {
+            auto got = tx.get(key_of(i));
+            CHECK(got.has_value());
+            if (got) {
+                CHECK(got.value().size() == v0.size() &&
+                      std::memcmp(got.value().data(), v0.data(),
+                                  v0.size()) == 0);
+            }
+        }
+        CHECK(tx.rollback().has_value());
+    }
+    CHECK(db.shutdown().has_value());
+    cleanup(path);
+}
+
+// ------------------------------------------------------------------
 // Scenario: storm (buffer-pool fetch storm)
 // ------------------------------------------------------------------
 
@@ -1274,9 +1399,11 @@ int main(int argc, char** argv) {
     const bool all = scenario == "all";
     if (all || scenario == "stress") scenario_stress();
     if (all || scenario == "contention") scenario_contention();
+    if (all || scenario == "chainfree") scenario_chainfree();
     if (all || scenario == "storm") scenario_storm();
     if (all || scenario == "logmt") scenario_logmt();
     if (!all && scenario != "stress" && scenario != "contention" &&
+        scenario != "chainfree" &&
         scenario != "storm" && scenario != "logmt") {
         std::fprintf(stderr, "unknown scenario: %s\n", scenario.c_str());
         return 2;

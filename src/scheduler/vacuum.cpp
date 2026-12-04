@@ -1328,9 +1328,14 @@ std::expected<VacuumRoundResult, ErrorState> run_vacuum_round(
     // Quarantine release first: pages unlinked by earlier
     // rounds whose epoch has passed rejoin the free set before
     // any candidate is judged (their entries carry no garbage,
-    // so this is bookkeeping, charged to no quantum).
+    // so this is bookkeeping, charged to no quantum). The
+    // deferred chain frees of 06 section 5.3 are pumped at the
+    // same point (their pages likewise carry no garbage once
+    // freed; the count is not tallied — the chains were never
+    // this round's work).
     round.result.quarantined_released =
         inner.release_quarantined_pages();
+    inner.release_deferred_chain_frees();
 
     // Phase 0 — evaluation and the overflow refresh (05
     // section 3). An overflow page's garbage figure is not
