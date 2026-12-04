@@ -28,3 +28,4 @@ import JomoDB.Recovery
 import JomoDB.TxState
 import JomoDB.VersionStore
 import JomoDB.Spill
+import JomoDB.LockManager

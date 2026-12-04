@@ -599,3 +599,41 @@ semantics is recorded here with its reason._
   the C++ takes a nullable pointer; a directory that cannot be
   listed ends the scan silently, as the C++'s error-code
   iterator does.
+- LockManager (`JomoDB/LockManager.lean`): a step-for-step port
+  of the striped waiting-lock table and the 02 deadlock
+  machinery; the protocol, grant rule, victim criteria, and
+  event texts are the C++'s. Surface notes, no semantic
+  deviation: (1) The C++ `Waiter` is a shared_ptr whose
+  identity is its pointer; the port's `LockWaiter` is a
+  reference object whose identity is an `id` token from a
+  manager counter (guarded by its own mutex, since waiters
+  are created outside any stripe), its flags live in an
+  `IO.Ref` all parties mutate under the stripe mutex, and it
+  carries its own `Std.Condvar` — the three-party sharing
+  (waiting thread, grant pass, detector) is the C++'s. Each
+  stripe's entry map likewise sits in an `IO.Ref` behind the
+  stripe's `Std.BaseMutex`, accessed exactly where the C++
+  holds that mutex; the C++ atomics (`interrupted_`, the
+  timeout, the check enable) are `IO.Ref`s read and written
+  at the same points. (2) The C++ `cv.wait_until(deadline)`
+  has no counterpart in Lean's condvar API, so a blocking
+  acquire with a deadline spawns a detached timer task that
+  notifies the waiter's condvar when the deadline passes;
+  the wait loop re-checks the deadline against
+  `IO.monoMsNow` on every wakeup (the port's rendering of
+  `steady_clock`), so the observable timeout behaviour is
+  the C++'s. (3) The Update-count provider is a
+  `TxId → IO UInt64` where the C++ takes a plain
+  `std::function<std::uint64_t(TxId)>`: the registry it
+  reads lives behind the port's IO state, and an unset
+  provider counts 0, as in the C++. The event sink is
+  likewise a `String → IO Unit`, called with no
+  lock-manager mutex held, as in the C++. (4) The detector
+  only flags the victim's waiter, exactly as in the C++
+  (02 section 5.2): the victim's own thread observes the
+  flag on its way out of `acquire` and runs the abort —
+  that procedure is the transaction layer's (Phase 6, Tx),
+  not this module's. The periodic sweep's invocation is
+  the scheduler's (Phase 7); this module ports the sweep
+  itself (`detectDeadlocks`) and the on-wait targeted
+  check.
