@@ -78,7 +78,7 @@ with `lake exe jomodb-test` once Phase 10 lands the harness.
       `src/tx/spill_file.hpp/.cpp`)
 - [x] LockManager — waiting locks with deadlock detection and victim
       selection (`src/tx/lock_manager.hpp/.cpp`)
-- [ ] Tx — put/get/delete/scan, commit/abort with undo; strict 2PL
+- [x] Tx — put/get/delete/scan, commit/abort with undo; strict 2PL
       writes + snapshot-isolation reads (`src/core/tx.cpp`)
 
 ## Phase 7 — background processing

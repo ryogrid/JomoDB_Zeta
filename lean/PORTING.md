@@ -637,3 +637,56 @@ semantics is recorded here with its reason._
   the scheduler's (Phase 7); this module ports the sweep
   itself (`detectDeadlocks`) and the on-wait targeted
   check.
+
+### Tx (src/core/tx.cpp) — `JomoDB/Tx.lean`
+
+`Db::begin`, the `Tx` operations (put/get/delete_/
+scan_range), commit, rollback, the internal abort procedure
+with its write-set undo, and the CaptureSink in both modes.
+DbInner-owned operations are injected as the `TxDb`
+structure (the status table's accessors, the record-append
+funnel, the WAL flush, publication, the registry), following
+the established pattern; the tree is reached through
+`TreeDb` and chains through `ChainDb`, exactly as in C++.
+
+Deviations and notes:
+
+- The transaction state lives in an `IO.Ref TxState`
+  (TxState.lean's pure value), not in fields of the handle;
+  the handle carries the `TxDb` slice, the state ref, and
+  the claim mutex. The capture sink reaches its write-set
+  entry by index and updates it through the ref (the C++
+  holds a `WriteEntry&`); the sink's out-flags
+  (wrote_clr/split_happened) live in a small `IO.Ref` beside
+  it.
+- `Tx.begin` returns the transaction's `Type` parts
+  (`BeginParts`: the state ref and the claim mutex) and
+  `Tx.ofParts` assembles the handle purely: the handle lives
+  in `Type 1` (its `TxDb` embeds `TreeDb`, whose ticket
+  scope quantifies over `Type`), and an `IO` action in this
+  toolchain returns only `Type` payloads. The C++ returns
+  the `Tx` directly.
+- The terminal-transition claim is a critical section on
+  the handle's `Std.BaseMutex` (the C++ uses the state
+  mutex); a claim loser waits for the winner's terminal
+  transition by polling `terminalDone` at 1 ms (the C++
+  waits on the state's condition variable).
+- `finishEntry`'s BufferFull retry keeps the C++'s 10 s
+  budget and exit conditions, but the backoff runs at
+  `IO.sleep`'s millisecond granularity (1 ms doubling to
+  2 ms) instead of 100 µs doubling to 2 ms.
+- The transient operation-copy charges (07 section 2) are
+  charged and discharged within the call that materialises
+  the copy (the C++ holds them in an RAII guard until the
+  value leaves the library): the budget counter after the
+  call is identical; no cross-call hold is observable.
+- `clearStagedCharges` discharges each staged entry's
+  charges individually (the C++ resets the RAII guards);
+  the counter effect is the same.
+- Stream handling is the Phase 8 surface: put/delete_
+  consult `checkStreamExclusion` exactly as tx.cpp does,
+  commit applies the open-stream rules (an open PutStream
+  aborts, an open read stream is closed implicitly), and
+  `discardOpenStream` takes the slot only — dereferencing
+  and closing the concrete stream state lands with
+  StreamState in Phase 8, as recorded in TxState.lean.
