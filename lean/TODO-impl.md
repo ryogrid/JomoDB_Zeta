@@ -39,7 +39,7 @@ with `lake exe jomodb-test` once Phase 10 lands the harness.
 - [x] DiskManager — pure pass-through over File (page-id × 4096
       offsets; allocation lives in DbInner, growth is implicit in
       positioned writes) (`src/storage/disk_manager.hpp/.cpp`)
-- [ ] BufferPool — Clock eviction (`src/storage/buffer_pool.hpp/.cpp`)
+- [x] BufferPool — Clock eviction (`src/storage/buffer_pool.hpp/.cpp`)
 - [ ] MetaPage — A/B meta pages and fast restart
       (`src/storage/meta_page.hpp/.cpp`)
 - [ ] FreeSpaceMap — free-space tracking (`src/storage/free_space_map.hpp/.cpp`)

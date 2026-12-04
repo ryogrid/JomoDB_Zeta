@@ -153,3 +153,33 @@ semantics is recorded here with its reason._
   `page_count`), and growth is implicit in positioned writes
   past EOF. The class owns the DB file and maps page ids to
   offsets (`id * kPageSize`); nothing else.
+- BufferPool (`JomoDB/BufferPool.lean`): the C++ split of
+  bookkeeping (`FrameMeta`) under the pool mutex from page
+  images behind one `std::shared_mutex` latch per frame is kept
+  exactly: the pool state is an `IO.Ref` behind a
+  `Std.BaseMutex`, each frame is a `Std.BaseSharedMutex` plus an
+  `IO.Ref` image, and a fetch that finds its page loading or
+  evicting waits on a `Std.Condvar` and restarts its lookup, as
+  the C++ `continue` does. No thread interleaving is modelled
+  beyond what this structure expresses — the general
+  concurrency representation is OD-I1 in TODO-impl.md, to be
+  settled before Phase 6. There is no RAII, so
+  `PageGuard.release` is explicit and idempotent (a released
+  guard is inert, like a moved-from C++ guard); callers release
+  guards where the C++ guard would go out of scope. Latch
+  acquisition cannot throw the way `std::shared_lock` can, so
+  the C++ try/catch pin-leak guards around `guard.acquire()`
+  have no counterpart; the pin protocol itself is unchanged.
+  As in the Page layer, a guard's `bytes` is an owned image
+  copy and mutation goes through `setBytes`. The C++
+  `assert`s (pin_count > 0 on unpin, frame_count >= 1 in the
+  constructor) are not checked: `Nat` pin counts saturate at 0,
+  and a zero-frame pool finds no victim and reports
+  `BufferFull` on every miss. The WAL flush hook is a plain
+  function value and is always invoked (DbInner injects a
+  no-op until the log manager exists); the C++'s additional
+  skip of an empty `std::function` has no counterpart. The
+  Clock sweep, the pin/dirty rules, the recLSN transitions
+  (`notePageRecord`, the `unpin` backstop, write-back), and
+  the audit fixes F1/F3 are the C++'s, step for step;
+  `BufferFull` remains pool exhaustion only.
