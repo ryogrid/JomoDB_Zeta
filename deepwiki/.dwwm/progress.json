@@ -1,0 +1,244 @@
+{
+  "pages": [
+    {
+      "id": "1",
+      "file": "1-Overview.md",
+      "status": "done",
+      "attempts": 1
+    },
+    {
+      "id": "2",
+      "file": "2-Public-API.md",
+      "status": "done",
+      "attempts": 1
+    },
+    {
+      "id": "3",
+      "file": "3-Core-Engine.md",
+      "status": "done",
+      "attempts": 1
+    },
+    {
+      "id": "4",
+      "file": "4-Storage.md",
+      "status": "done",
+      "attempts": 1
+    },
+    {
+      "id": "5",
+      "file": "5-B-Link-Tree.md",
+      "status": "done",
+      "attempts": 1
+    },
+    {
+      "id": "6",
+      "file": "6-Concurrency-Control.md",
+      "status": "done",
+      "attempts": 1
+    },
+    {
+      "id": "7",
+      "file": "7-WAL-and-Recovery.md",
+      "status": "done",
+      "attempts": 1
+    },
+    {
+      "id": "8",
+      "file": "8-Background-Processing.md",
+      "status": "done",
+      "attempts": 1
+    },
+    {
+      "id": "9",
+      "file": "9-Common-Foundations.md",
+      "status": "done",
+      "attempts": 1
+    },
+    {
+      "id": "10",
+      "file": "10-Design-Documents.md",
+      "status": "done",
+      "attempts": 1
+    },
+    {
+      "id": "11",
+      "file": "11-Development.md",
+      "status": "done",
+      "attempts": 1
+    },
+    {
+      "id": "12",
+      "file": "12-Glossary.md",
+      "status": "done",
+      "attempts": 1
+    },
+    {
+      "id": "2.1",
+      "file": "2-Public-API/2.1-Db-and-Transaction-API.md",
+      "status": "done",
+      "attempts": 1
+    },
+    {
+      "id": "2.2",
+      "file": "2-Public-API/2.2-Streaming-API.md",
+      "status": "done",
+      "attempts": 1
+    },
+    {
+      "id": "2.3",
+      "file": "2-Public-API/2.3-Sample-App-and-REPL.md",
+      "status": "done",
+      "attempts": 1
+    },
+    {
+      "id": "3.1",
+      "file": "3-Core-Engine/3.1-Db-Inner.md",
+      "status": "done",
+      "attempts": 1
+    },
+    {
+      "id": "3.2",
+      "file": "3-Core-Engine/3.2-Transaction-Execution.md",
+      "status": "done",
+      "attempts": 1
+    },
+    {
+      "id": "4.1",
+      "file": "4-Storage/4.1-Pages-and-Files.md",
+      "status": "done",
+      "attempts": 1
+    },
+    {
+      "id": "4.2",
+      "file": "4-Storage/4.2-Meta-Pages.md",
+      "status": "done",
+      "attempts": 1
+    },
+    {
+      "id": "4.3",
+      "file": "4-Storage/4.3-Disk-Manager.md",
+      "status": "done",
+      "attempts": 1
+    },
+    {
+      "id": "4.4",
+      "file": "4-Storage/4.4-Buffer-Pool.md",
+      "status": "done",
+      "attempts": 1
+    },
+    {
+      "id": "4.5",
+      "file": "4-Storage/4.5-Free-Space-Map.md",
+      "status": "done",
+      "attempts": 1
+    },
+    {
+      "id": "5.1",
+      "file": "5-B-Link-Tree/5.1-Tree-Core.md",
+      "status": "done",
+      "attempts": 1
+    },
+    {
+      "id": "5.2",
+      "file": "5-B-Link-Tree/5.2-Overflow-Chains.md",
+      "status": "done",
+      "attempts": 1
+    },
+    {
+      "id": "5.3",
+      "file": "5-B-Link-Tree/5.3-Page-Diffs.md",
+      "status": "done",
+      "attempts": 1
+    },
+    {
+      "id": "6.1",
+      "file": "6-Concurrency-Control/6.1-MVCC-Version-Store.md",
+      "status": "done",
+      "attempts": 1
+    },
+    {
+      "id": "6.2",
+      "file": "6-Concurrency-Control/6.2-Lock-Manager-Deadlock.md",
+      "status": "done",
+      "attempts": 1
+    },
+    {
+      "id": "6.3",
+      "file": "6-Concurrency-Control/6.3-Memory-Budget-and-Spill.md",
+      "status": "done",
+      "attempts": 1
+    },
+    {
+      "id": "7.1",
+      "file": "7-WAL-and-Recovery/7.1-Log-Records.md",
+      "status": "done",
+      "attempts": 1
+    },
+    {
+      "id": "7.2",
+      "file": "7-WAL-and-Recovery/7.2-Log-Manager.md",
+      "status": "done",
+      "attempts": 1
+    },
+    {
+      "id": "7.3",
+      "file": "7-WAL-and-Recovery/7.3-Checkpoints.md",
+      "status": "done",
+      "attempts": 1
+    },
+    {
+      "id": "7.4",
+      "file": "7-WAL-and-Recovery/7.4-ARIES-Recovery.md",
+      "status": "done",
+      "attempts": 1
+    },
+    {
+      "id": "8.1",
+      "file": "8-Background-Processing/8.1-Scheduler.md",
+      "status": "done",
+      "attempts": 1
+    },
+    {
+      "id": "8.2",
+      "file": "8-Background-Processing/8.2-Vacuum.md",
+      "status": "done",
+      "attempts": 1
+    },
+    {
+      "id": "9.1",
+      "file": "9-Common-Foundations/9.1-Configuration.md",
+      "status": "done",
+      "attempts": 1
+    },
+    {
+      "id": "9.2",
+      "file": "9-Common-Foundations/9.2-Text-Log-and-CRC.md",
+      "status": "done",
+      "attempts": 1
+    },
+    {
+      "id": "10.1",
+      "file": "10-Design-Documents/10.1-Base-Design.md",
+      "status": "done",
+      "attempts": 1
+    },
+    {
+      "id": "10.2",
+      "file": "10-Design-Documents/10.2-MVCC-Enhance-Design.md",
+      "status": "done",
+      "attempts": 1
+    },
+    {
+      "id": "11.1",
+      "file": "11-Development/11.1-Build-and-Coverage.md",
+      "status": "done",
+      "attempts": 1
+    },
+    {
+      "id": "11.2",
+      "file": "11-Development/11.2-Benchmarks.md",
+      "status": "done",
+      "attempts": 1
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "id": "page-4.3-a1",
+  "kind": "page",
+  "title": "write page: ディスクマネージャ",
+  "prompt_file": "/home/hatch/workspace/JomoDB_Zeta/deepwiki/.dwwm/tasks/page-4.3-a1.prompt.md",
+  "expected": {
+    "target_file": "/home/hatch/workspace/JomoDB_Zeta/deepwiki/4-Storage/4.3-Disk-Manager.md"
+  },
+  "attempt": 1,
+  "issued_at": "2026-12-04T04:15:14Z"
+}

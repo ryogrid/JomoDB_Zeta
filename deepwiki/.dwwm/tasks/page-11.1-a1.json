@@ -1,0 +1,11 @@
+{
+  "id": "page-11.1-a1",
+  "kind": "page",
+  "title": "write page: ビルド構成とカバレッジ",
+  "prompt_file": "/home/hatch/workspace/JomoDB_Zeta/deepwiki/.dwwm/tasks/page-11.1-a1.prompt.md",
+  "expected": {
+    "target_file": "/home/hatch/workspace/JomoDB_Zeta/deepwiki/11-Development/11.1-Build-and-Coverage.md"
+  },
+  "attempt": 1,
+  "issued_at": "2026-12-04T04:15:15Z"
+}

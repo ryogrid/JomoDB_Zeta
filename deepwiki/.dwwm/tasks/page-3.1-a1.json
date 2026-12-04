@@ -1,0 +1,11 @@
+{
+  "id": "page-3.1-a1",
+  "kind": "page",
+  "title": "write page: DbInner:データベース内部の中核",
+  "prompt_file": "/home/hatch/workspace/JomoDB_Zeta/deepwiki/.dwwm/tasks/page-3.1-a1.prompt.md",
+  "expected": {
+    "target_file": "/home/hatch/workspace/JomoDB_Zeta/deepwiki/3-Core-Engine/3.1-Db-Inner.md"
+  },
+  "attempt": 1,
+  "issued_at": "2026-12-04T04:15:14Z"
+}
