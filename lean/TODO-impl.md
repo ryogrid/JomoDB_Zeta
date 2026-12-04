@@ -110,7 +110,15 @@ with `lake exe jomodb-test` once Phase 10 lands the harness.
 - [x] Test harness — counted checks mirroring the C++ `CHECK`
       discipline (`Test/Main.lean`)
 - [ ] Port the C++ test suites (`../tests/*.cpp` → `Test/*Test.lean`);
-      suite green
+      suite green — batches 1–4 landed (1,398,953 checks; recovery /
+      restart / crash / shutdown / scheduler / vacuum green).
+      ConcurrencyTest's stress witness fails intermittently: a
+      committed read can observe a (counter, writer) pair no committed
+      write produced (verified not a transcription error) — open
+      investigation, prime suspect VersionStore / status visibility
+      around abort, possibly the same materialise-after-latch hazard
+      as the C++ chain-free race. Batch 5 (stream / repl / fuzz)
+      remains, after the FCW + race-fix mirror.
 
 ## Open decisions
 

@@ -29,6 +29,13 @@ import Test.MvccTest
 import Test.LockTest
 import Test.MemoryTest
 import Test.SpillTest
+import Test.RecoveryTest
+import Test.RestartTest
+import Test.CrashTest
+import Test.ShutdownTest
+import Test.SchedulerTest
+import Test.VacuumTest
+import Test.ConcurrencyTest
 
 open Test
 
@@ -51,9 +58,17 @@ def suites : List (String × (Harness → IO Unit)) :=
     ("mvcc", MvccTest.run),
     ("lock", LockTest.run),
     ("memory", MemoryTest.run),
-    ("spill", SpillTest.run) ]
+    ("spill", SpillTest.run),
+    ("recovery", RecoveryTest.run),
+    ("restart", RestartTest.run),
+    ("crash", CrashTest.run),
+    ("shutdown", ShutdownTest.run),
+    ("scheduler", SchedulerTest.run),
+    ("vacuum", VacuumTest.run),
+    ("concurrency", ConcurrencyTest.run) ]
 
-def main : IO UInt32 := do
+/-- Runs every registered suite (the no-argument path). -/
+def runSuites : IO UInt32 := do
   let h ← Harness.new
   for (name, run) in suites do
     let checksBefore ← h.checks.get
@@ -70,3 +85,12 @@ def main : IO UInt32 := do
   let failures ← h.failures.get
   IO.println s!"{checks} checks, {failures} failures"
   return if failures == 0 then 0 else 1
+
+/-- Entry point. With `crash-helper` as the first argument
+the binary acts as the crash suite's helper process (the
+port's replacement for the C++ `jomodb-crash-helper`
+binary; see Test/CrashTest.lean). -/
+def main (args : List String) : IO UInt32 := do
+  match args with
+  | "crash-helper" :: rest => CrashTest.helperMain rest
+  | _ => runSuites
