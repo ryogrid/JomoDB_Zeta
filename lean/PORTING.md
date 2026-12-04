@@ -58,6 +58,41 @@ semantics is recorded here with its reason._
   behaviour matches: parse failures are `invalidArgument` with the
   `<file>:<line>: <detail>` message, and an unreadable file is `io`
   with the path as the message.
+- Api (`JomoDB/Api.lean`): keys and values are `ByteArray`
+  throughout the public surface. The C++ spells keys as
+  `std::string` / `std::string_view` and values as
+  `std::span<const std::byte>` / `std::vector<std::byte>`, all of
+  which hold arbitrary bytes — keys in particular have no UTF-8
+  requirement (design-mvcc/01 section 3.3, OD-1 byte-array keys) —
+  while a Lean `String` is UTF-8 and cannot hold them. So
+  `Entry`'s fields are both `ByteArray`, and the operation
+  signatures that land with the handles follow the same rule
+  (key/value spans are `ByteArray`; a `scan_range` result,
+  `std::vector<Entry>`, is an `Array Entry`). Paths and other
+  genuine text (e.g. `Options.config_path`) remain `String`.
+  `ErrorState.os_error` carries only the value of the C++
+  `std::error_code`, as an `Option Int` (`none` is the empty
+  error code), and only when the failure source exposes one: the
+  category is dropped (it is always the system category on the
+  POSIX-only target), and Lean's IO layer does not expose the
+  raw errno of most failures — the same limitation recorded for
+  Config and TextLog above. `std::expected<T, ErrorState>` is
+  `Except ErrorState T` (abbreviated `Result`); the C++
+  `to_string(Error)` fallback of `"Unknown"` for an out-of-range
+  enum value has no counterpart, because a Lean `Error` has no
+  such value.
+- Api handle deferral: `Api.lean` declares no handle types. The
+  C++ classes `Db`, `Tx`, `PutStream`, `GetStream`, and
+  `ScanStream` consist entirely of a `shared_ptr<DbInner>` plus
+  (for `Tx` and the streams) a `unique_ptr` to a state struct —
+  `TxState`, `PutStreamState`, `GetStreamState`,
+  `ScanStreamState`, all forward-declared in the header — so no
+  part of them can be declared before `DbInner` and the state
+  structs exist, and a placeholder handle would invent semantics
+  later phases would have to break. The handles land with the
+  modules that define that state: `Db` in `JomoDB/Db.lean`
+  (Phase 9), `Tx` in `JomoDB/Tx.lean` (Phase 6), the stream
+  classes in `JomoDB/Stream.lean` (Phase 8).
 - TextLog (`JomoDB/TextLog.lean`): the C++ class owns a
   `std::FILE*` behind a `std::mutex` and closes it from its
   destructor. The Lean `TextLog` holds an `IO.FS.Handle` in a
