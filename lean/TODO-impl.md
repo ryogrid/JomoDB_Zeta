@@ -71,7 +71,7 @@ with `lake exe jomodb-test` once Phase 10 lands the harness.
 
 - [x] TxState — transaction state, staged writes, read-your-writes
       (`src/core/tx_state.hpp`)
-- [ ] VersionStore — in-leaf version segments, version-batch spill,
+- [x] VersionStore — in-leaf version segments, version-batch spill,
       snapshot visibility (`src/tx/version_store.hpp/.cpp`)
 - [ ] MemoryBudget + SpillFile — the per-database soft memory limit
       and spill staging (`src/tx/memory_budget.hpp`,

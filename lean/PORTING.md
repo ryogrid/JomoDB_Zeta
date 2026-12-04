@@ -543,3 +543,30 @@ semantics is recorded here with its reason._
   a spilled entry. `discardStaged` likewise hands a retired
   spill file back to its caller to unlink, where the C++
   closes it inline.
+- VersionStore (`JomoDB/VersionStore.lean`): the visibility
+  walk and the four snapshot reads, step for step. Surface
+  notes, no semantic deviation: (1) The status table is
+  DbInner's, not this module's — the C++ class only asks it.
+  `TxStatus` (db_inner.hpp's struct) lands here with its
+  first consumer (the `LogSpan` / `PageKind` precedent), and
+  `VersionStoreDb.statusOf` is asked fresh at each version
+  the walk tests, as the C++ locks the table per
+  `status_of` call — the walk never works from a snapshot
+  of the table. The commit-sequence counter, the vacuum
+  horizon (`oldest_active_snapshot`) and the outcome-drop
+  cleanup of 01 section 4.3 rule 3 are DbInner's too and
+  land with it in Phase 9; the FreeSpaceMap's restated
+  `FsmTxResolution` is its own storage-layer copy and is
+  unaffected. (2) The C++ template `walk_segment` over
+  `Tree::VersionInfo` / `VersionRecord` becomes one walk
+  over a `VersionView` projection (creator, deleter, value
+  representation); its `representation_of` is exactly that
+  projection. (3) `Tree tree(inner_)`, built per call in the
+  C++, is `Tree.new` over the injected `treeDb`; the batch
+  walk's `page_count` bound is reached through the chain
+  slice (`treeDb.chainDb.pageCount`), the same DbInner
+  value the C++ reads as `inner_.page_count()`, and the
+  operation ticket is the tree slice's `withOpTicket`.
+  (4) `scan_first_visible`'s `end` parameter is spelled
+  `finish` — `end` is a Lean keyword; the Tree's scan uses
+  the same spelling.
