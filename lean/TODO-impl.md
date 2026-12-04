@@ -18,12 +18,12 @@ with `lake exe jomodb-test` once Phase 10 lands the harness.
 
 - [x] Lake project scaffold (lean-toolchain, lakefile.lean, native
       POSIX shim, library root) — builds green
-- [ ] PORTING.md with the module-mapping table (filled in as modules
+- [x] PORTING.md with the module-mapping table (filled in as modules
       land) and the representation choices
 
 ## Phase 1 — common
 
-- [ ] Crc32c — table-driven CRC-32C, byte-identical
+- [x] Crc32c — table-driven CRC-32C, byte-identical
       (`src/common/crc32c.hpp`)
 - [ ] Config — `jomodb.conf` parsing, defaults and overrides
       (`src/common/config.hpp/.cpp`)
