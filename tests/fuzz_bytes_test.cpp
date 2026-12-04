@@ -25,6 +25,27 @@
 //   timeout (the crash_test.cpp pattern): a signal or a timeout
 //   in the child is a failure that names the seed.
 //
+//   A second baseline additionally carries streamed
+//   artefacts (design-mvcc/08): a committed multi-page bit-1
+//   streamed chain, a streamed value that finished
+//   inline-sized, and a streamed chain vacuum collected after
+//   its key was overwritten. A tenth mutation mode runs only
+//   against that baseline (chosen by a side hash of the seed,
+//   so the original modes' seeded sequences — the pinned
+//   regressions included — are bit-for-bit the ones they
+//   always were): it rewrites one header field of one page
+//   of the live streamed-big chain — the pages walked from
+//   the tree-reported chain head at baseline build time, so
+//   every such mutation lands on a chain the exercise
+//   actually reads (cumulative total length, the streamed
+//   flag, the next pointer, the payload length, the chain
+//   kind) and reseals the checksum, so the strict chain
+//   reader is what must reject the damage. That mode's
+//   exercise is stricter than robustness: the live streamed
+//   values, read back through get and stream_get, must come
+//   back byte-exact or fail cleanly — a wrong-bytes success
+//   is a misread and fails the iteration.
+//
 // WAL record streams have their own dedicated fuzzing in
 // tests/wal_fuzz_test.cpp (analysis oracle, codec canonical
 // form, tail-damage recovery); Part B's segment modes only add
@@ -59,7 +80,9 @@
 #include "common/config.hpp"
 #include "core/db_inner.hpp"
 #include "jomodb/jomodb.hpp"
+#include "scheduler/scheduler.hpp"
 #include "storage/page.hpp"
+#include "tree/tree.hpp"
 #include "test_cleanup.hpp"
 #include "tree_checker.hpp"
 
@@ -220,7 +243,24 @@ struct Pristine {
     std::map<int, std::vector<std::byte>> segments;  // index -> bytes
     std::string conf_text;
     std::size_t page_count = 0;
+    // Page indices of the LIVE streamed-big value chain —
+    // the streamed-header mode's targets, walked from the
+    // chain head the tree reports for the key at build time
+    // (see build_pristine). Not every bit-1 page the file
+    // image holds: the vacuum-collected streamed-gone
+    // chain's pages stay bit-1 in the image, and a mutation
+    // there would be inert. Empty in the plain baseline.
+    std::vector<std::size_t> streamed_pages;
 };
+
+// The streamed baseline's live values, set at build time and
+// inherited by the forked exercise children: mode 9's reads
+// must reproduce them exactly or fail cleanly.
+std::string g_streamed_big_expected;
+std::string g_streamed_small_expected;
+// The mutation mode of the iteration being exercised (-1 =
+// not mode 9); read by the child after fork.
+int g_exercise_mode = -1;
 
 void commit_put(Db& db, const std::string& key, const std::string& value) {
     auto tx = db.begin();
@@ -228,6 +268,38 @@ void commit_put(Db& db, const std::string& key, const std::string& value) {
     if (!tx) return;
     CHECK(tx.value().put(key, bytes_of(value)).has_value());
     CHECK(tx.value().commit().has_value());
+}
+
+// Commits one streamed value (design-mvcc/08): opened,
+// written in `chunk`-byte pieces, finished, committed.
+void commit_stream_put(Db& db, const std::string& key,
+                       const std::string& value, std::size_t chunk) {
+    auto tx = db.begin();
+    CHECK(tx.has_value());
+    if (!tx) return;
+    auto stream = tx.value().stream_put(key);
+    CHECK(stream.has_value());
+    if (!stream) return;
+    std::size_t pos = 0;
+    while (pos < value.size()) {
+        const std::size_t n = std::min(chunk, value.size() - pos);
+        CHECK(stream.value()
+                  .write(bytes_of(value.substr(pos, n)))
+                  .has_value());
+        pos += n;
+    }
+    CHECK(stream.value().finish().has_value());
+    CHECK(tx.value().commit().has_value());
+}
+
+// A deterministic streamed-baseline pattern (distinguishable
+// from the plain baseline's letter fills).
+std::string streamed_pattern(std::size_t size, unsigned seed) {
+    std::string v(size, '\0');
+    for (std::size_t i = 0; i < size; ++i) {
+        v[i] = static_cast<char>((seed * 131 + i * 7 + (i >> 4)) & 0xFF);
+    }
+    return v;
 }
 
 std::vector<std::pair<int, std::string>> segment_files(
@@ -251,7 +323,7 @@ std::vector<std::pair<int, std::string>> segment_files(
     return out;
 }
 
-Pristine build_pristine(const std::string& base) {
+Pristine build_pristine(const std::string& base, bool with_streamed) {
     cleanup(base);
     Pristine pristine;
     pristine.conf_text =
@@ -309,7 +381,87 @@ Pristine build_pristine(const std::string& base) {
             CHECK(tx.value().delete_("big2").has_value());
             CHECK(tx.value().commit().has_value());
         }
+        if (with_streamed) {
+            // Streamed artefacts (design-mvcc/08): a live
+            // multi-page bit-1 chain, a streamed value that
+            // finishes inline-sized, and a streamed chain
+            // whose key is then overwritten — the vacuum pass
+            // below collects that chain, so the baseline
+            // carries a vacuumed streamed chain's pages too.
+            g_streamed_big_expected = streamed_pattern(20000, 5);
+            g_streamed_small_expected = streamed_pattern(500, 6);
+            commit_stream_put(db.value(), "streamed-big",
+                              g_streamed_big_expected, 3000);
+            commit_stream_put(db.value(), "streamed-small",
+                              g_streamed_small_expected, 128);
+            commit_stream_put(db.value(), "streamed-gone",
+                              streamed_pattern(12000, 7), 4032);
+            commit_put(db.value(), "streamed-gone", "gone");
+        }
         CHECK(db.value().shutdown().has_value());
+    }
+    if (with_streamed) {
+        // One driven vacuum + checkpoint round (the
+        // fuzz_ops task-phase pattern): collects the dead
+        // streamed chain and flushes every page to the DB
+        // file, so the byte image below holds the streamed
+        // pages themselves.
+        internal::LoadedConfig loaded;
+        loaded.config.frame_count = 128;
+        loaded.config.checkpoint_interval_seconds = 0;
+        loaded.config.checkpoint_wal_threshold_bytes = 0;
+        loaded.config.vacuum_interval_seconds = 0;
+        loaded.config.vacuum_dead_percent_threshold = 0;
+        loaded.config.vacuum_delete_threshold = 0;
+        loaded.config.vacuum_max_pages = 100000;
+        loaded.config.vacuum_max_ms = 10000;
+        auto inner = DbInner::open_existing(base, Options{}, loaded);
+        CHECK(inner.has_value());
+        if (inner) {
+            CHECK(inner.value()->scheduler()
+                      .run_task_now("vacuum")
+                      .has_value());
+            CHECK(inner.value()->scheduler()
+                      .run_task_now("checkpoint")
+                      .has_value());
+            // Mode 9's targets: exactly the live streamed-big
+            // chain's pages, walked now — from the head the
+            // tree reports for the key, along the next
+            // pointers — while the state that defines
+            // "live" is open. (Scanning the file image for
+            // bit-1 pages instead would also index the
+            // vacuum-collected streamed-gone chain's pages:
+            // still bit-1 in the image, referenced by
+            // nothing, and mutations there are inert.)
+            Tree tree(*inner.value());
+            std::vector<Tree::VersionInfo> versions;
+            auto visited = tree.visit_chain(
+                "streamed-big",
+                [&](const std::vector<Tree::VersionInfo>& c) {
+                    versions = c;
+                });
+            CHECK(visited.has_value());
+            CHECK(versions.size() == 1);
+            if (versions.size() == 1) {
+                CHECK(versions[0].value_chain_head != kNoPage);
+                const std::size_t want =
+                    (versions[0].value_length +
+                     kOverflowPayloadSize - 1) /
+                    kOverflowPayloadSize;
+                PageId page = versions[0].value_chain_head;
+                while (page != kNoPage) {
+                    pristine.streamed_pages.push_back(page);
+                    auto guard = inner.value()->pool.fetch(
+                        page, LatchMode::kRead);
+                    CHECK(guard.has_value());
+                    if (!guard) break;
+                    page = OverflowPage(guard.value().bytes())
+                               .next_page();
+                }
+                CHECK(pristine.streamed_pages.size() == want);
+            }
+            CHECK(inner.value()->shutdown().has_value());
+        }
     }
     pristine.db_file = read_whole_file(base);
     for (const auto& [index, path] : segment_files(base)) {
@@ -437,6 +589,46 @@ const char* apply_mutation(Pristine& files, std::mt19937_64& rng,
                              db.begin() + b * kPageSize);
             return "page-swap";
         }
+        case 9: {  // streamed-chain header corruption, resealed
+            // One header field of one bit-1 overflow page of
+            // the streamed baseline (offsets per
+            // storage/page.cpp's overflow header): the
+            // cumulative total length, the streamed flag
+            // itself, the next pointer, the payload length,
+            // or the chain kind. The checksum is resealed, so
+            // the strict chain reader — its cumulative-length
+            // validation, its kind and walk bounds — is what
+            // must reject the damage (08 sections 3.2/4.2).
+            if (files.streamed_pages.empty()) {
+                flip(db, 0, db.size(), 1);  // no target: a plain flip
+                return "streamed-header";
+            }
+            const std::size_t page =
+                files.streamed_pages[rng() % files.streamed_pages.size()];
+            const std::size_t off = page * kPageSize;
+            switch (rng() % 5) {
+                case 0:  // cumulative total length
+                    store_u64(db, off + 24, rng());
+                    break;
+                case 1:  // clear the streamed flag (bit 1)
+                    db[off + 1] = static_cast<std::byte>(
+                        std::to_integer<unsigned>(db[off + 1]) & ~2u);
+                    break;
+                case 2:  // next pointer: plausible-but-wrong page
+                    store_u64(db, off + 16, rng() % (pages + 64));
+                    break;
+                case 3:  // payload length
+                    store_u16(db, off + 4,
+                              static_cast<std::uint16_t>(rng() % 8192));
+                    break;
+                default:  // chain kind
+                    store_u16(db, off + 2,
+                              static_cast<std::uint16_t>(rng() % 8));
+                    break;
+            }
+            reseal(db, off);
+            return "streamed-header";
+        }
         case 7: {  // byte flips in a random WAL segment
             auto it = files.segments.begin();
             std::advance(it, rng() % files.segments.size());
@@ -490,6 +682,57 @@ int exercise(const std::string& base) {
                 }
             }
         }
+        if (g_exercise_mode == 9) {
+            // The streamed baseline's live values, read back
+            // through the one-shot path and the streaming
+            // strict reader: a clean error is acceptable, the
+            // exact pristine bytes are acceptable, and
+            // anything else — wrong bytes, a wrong total at
+            // open, a cleanly truncated stream — is a misread
+            // and fails the iteration (exit code 3, which the
+            // parent reports like any other child failure).
+            auto tx = db.begin();
+            if (tx) {
+                auto got = tx.value().get("streamed-big");
+                if (got && string_of(got.value()) !=
+                               g_streamed_big_expected) {
+                    return 3;
+                }
+                auto small = tx.value().get("streamed-small");
+                if (small && string_of(small.value()) !=
+                                 g_streamed_small_expected) {
+                    return 3;
+                }
+                auto streamed = tx.value().stream_get("streamed-big");
+                if (streamed) {
+                    if (streamed.value().size() !=
+                        g_streamed_big_expected.size()) {
+                        return 3;
+                    }
+                    std::string assembled;
+                    bool read_error = false;
+                    std::vector<std::byte> buf(5000);
+                    while (assembled.size() <
+                           g_streamed_big_expected.size()) {
+                        auto n = streamed.value().read(buf);
+                        if (!n) {
+                            read_error = true;
+                            break;
+                        }
+                        if (n.value() == 0) break;
+                        assembled.append(
+                            reinterpret_cast<const char*>(buf.data()),
+                            n.value());
+                    }
+                    if (!read_error &&
+                        assembled != g_streamed_big_expected) {
+                        return 3;
+                    }
+                }
+                auto rolled = tx.value().rollback();
+                (void)rolled;
+            }
+        }
         auto shut = db.shutdown();
         (void)shut;
     }  // the handle is gone before the checker scope below
@@ -510,22 +753,38 @@ int exercise(const std::string& base) {
 
 void db_fuzz(long iterations, std::uint64_t first_seed) {
     const std::string pristine_base = scratch_path("pristine");
-    Pristine pristine = build_pristine(pristine_base);
+    Pristine pristine = build_pristine(pristine_base, false);
     CHECK(pristine.page_count > 10);
     CHECK(!pristine.segments.empty());
     if (pristine.page_count <= 10) return;
     std::printf("fuzz_bytes: pristine baseline %zu pages, %zu "
                 "segment(s)\n",
                 pristine.page_count, pristine.segments.size());
+    const std::string streamed_base = scratch_path("pristine-streamed");
+    Pristine streamed = build_pristine(streamed_base, true);
+    CHECK(streamed.page_count > 10);
+    if (streamed.page_count <= 10) return;
+    std::printf("fuzz_bytes: streamed baseline %zu pages, %zu "
+                "live streamed-chain page(s)\n",
+                streamed.page_count, streamed.streamed_pages.size());
 
     const std::string base = scratch_path("case");
     long accepted = 0, rejected = 0;
+    long mode9_iters = 0;
     for (long iter = 0; iter < iterations; ++iter) {
         const std::uint64_t seed = first_seed + iter;
         std::mt19937_64 rng(seed * 0xD1B54A32D192ED03ull + 3);
-        Pristine files = pristine;  // mutated copy of the bytes
-        const int mode = static_cast<int>(rng() % 9);
+        // The streamed-header mode is chosen by a side hash
+        // of the seed, never from `rng`: the original modes'
+        // draws stay bit-for-bit the ones they always were
+        // (the pinned seeds 5358/5366 included — neither
+        // hashes to the targeted residue).
+        const bool targeted = ((seed * 2654435761ull) >> 32) % 5 == 0;
+        if (targeted) ++mode9_iters;
+        Pristine files = targeted ? streamed : pristine;
+        const int mode = targeted ? 9 : static_cast<int>(rng() % 9);
         const char* mode_name = apply_mutation(files, rng, mode);
+        g_exercise_mode = mode;
         cleanup(base);
         write_whole_file(base, files.db_file);
         for (const auto& [index, bytes] : files.segments) {
@@ -581,6 +840,14 @@ void db_fuzz(long iterations, std::uint64_t first_seed) {
         if (failures > 10) break;
         (void)accepted;
         (void)rejected;
+    }
+    if (iterations > 1) {
+        // Every mode-9 iteration mutates one of the live
+        // streamed-big chain's pages (build_pristine's walk),
+        // so this count is the mode's effective coverage.
+        std::printf("fuzz_bytes: %ld of %ld iterations ran "
+                    "mode 9 against the live streamed chain\n",
+                    mode9_iters, iterations);
     }
     cleanup(base);
 }

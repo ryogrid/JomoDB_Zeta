@@ -27,6 +27,7 @@
 #include "storage/file.hpp"
 #include "jomodb/jomodb.hpp"
 #include "storage/meta_page.hpp"
+#include "storage/page.hpp"
 #include "wal/log_manager.hpp"
 #include "wal/log_record.hpp"
 #include "recovery/recovery.hpp"
@@ -518,6 +519,134 @@ void checkpoint_start_recovers_post_checkpoint_work() {
     cleanup(copy);
 }
 
+// ----------------------------------------------------------------
+// Regression (fuzz_ops seed 14): the undo anchor replay parses
+// the leaf states around a loser's Update, and a state can
+// legitimately contain a long key whose creating transaction
+// has SINCE ended — here A, whose runtime abort removed the
+// key's cell and freed its key chain, after which C's commit
+// reused the chain's page for a value chain. The replay must
+// not read that chain through its current contents when
+// reconstructing B's (the loser's) effect: B never touched the
+// long key. Before the fix, opening the frozen copy failed
+// with Error::Corrupt (the reused page held a value chain
+// where the historical descriptor named a key chain).
+// ----------------------------------------------------------------
+// One raw page of a DB file, read directly (the read_meta
+// pattern above, generalised to any page).
+PageImage read_raw_page(const std::string& db_path, PageId id) {
+    auto file = File::open(db_path, O_RDONLY);
+    CHECK(file.has_value());
+    PageImage image{};
+    if (file) {
+        CHECK(file.value().read_at(id * kPageSize, image).has_value());
+        file.value().close();
+    }
+    return image;
+}
+
+// The head page of the first chain of `kind` published in the
+// log of `base`: a chain page's first publication is a
+// PageImage record naming the page, and the page's overflow
+// header names its chain kind. The record is the chain's
+// identity as created — a later free and reuse of the page
+// does not rewrite it.
+PageId first_published_chain_head(const std::string& base,
+                                  std::uint16_t kind) {
+    auto reader = LogReader::open(base, kLogSegmentSize);
+    CHECK(reader.has_value());
+    if (!reader) return kNoPage;
+    auto scanner = reader.value().scanner_from(0);
+    for (;;) {
+        auto item = scanner.next();
+        CHECK(item.has_value());
+        if (!item || !item.value()) break;
+        const LogRecord& record = item.value()->decoded.record;
+        if (record.type != LogRecordType::kPageImage) continue;
+        PageImage image = record.page_image;
+        if (!OverflowPage::is_overflow_image(image)) continue;
+        OverflowPage page(image);
+        if (page.kind() == kind) return record.page_id;
+    }
+    return kNoPage;
+}
+
+// The value_chain_head in `key`'s leaf cell descriptor, read
+// from the raw root leaf of the DB file at `db_path` — the
+// state a clean shutdown leaves on disk.
+PageId raw_value_chain_head(const std::string& db_path,
+                            const std::string& key) {
+    const MetaPage meta = read_meta(db_path);
+    PageImage image = read_raw_page(db_path, meta.root_page_id);
+    TreePage page(image);
+    for (std::size_t slot = 0; slot < page.cell_count(); ++slot) {
+        const auto cell = page.leaf_cell(slot);
+        if (cell.key_length == key.size() &&
+            std::string(reinterpret_cast<const char*>(cell.key.data()),
+                        cell.key.size()) == key) {
+            return cell.value_chain_head;
+        }
+    }
+    return kNoPage;
+}
+
+void loser_replay_tolerates_reused_key_chain_page() {
+    const std::string base = scratch_path("reusedchain");
+    const std::string copy = scratch_path("reusedchain-copy");
+    cleanup(base);
+    cleanup(copy);
+    const std::string long_key(1101, 'x');
+    PageId a_key_head = kNoPage;
+    {
+        auto db = Db::open(base);
+        CHECK(db.has_value());
+        if (!db) return;
+        // A creates the long key (its key chain takes the first
+        // overflow page) on the tree's single leaf.
+        auto a = db.value().begin();
+        CHECK(a.has_value());
+        if (!a) return;
+        CHECK(a.value().put(long_key, bytes_of("v1")).has_value());
+        // B, the future loser, writes another key on the same
+        // leaf and stays open: its Update's before-state is the
+        // leaf still holding A's cell.
+        auto b = db.value().begin();
+        CHECK(b.has_value());
+        if (!b) return;
+        CHECK(b.value().put("k2", bytes_of("loser-value")).has_value());
+        // A aborts: undo removes the long key's cell and the
+        // abort cleanup frees its key chain page.
+        CHECK(a.value().rollback().has_value());
+        // C commits a value of exactly one chain page: the
+        // allocator reuses the freed page as a VALUE chain.
+        commit_kv(db.value(), "c", std::string(4032, 'z'));
+        copy_db_files(base, copy);
+        // A's key chain head, from the chain's first
+        // publication in the frozen log — the page A's
+        // rollback freed and C's commit then reused.
+        a_key_head = first_published_chain_head(copy, kChainKindKey);
+        // The session is destroyed without shutdown — for the
+        // copy, this is the crash, with B still open.
+    }
+    auto db = Db::open(copy);
+    CHECK(db.has_value());
+    if (!db) return;
+    CHECK(committed_get(db.value(), long_key) == std::nullopt);
+    CHECK(committed_get(db.value(), "k2") == std::nullopt);
+    CHECK(committed_get(db.value(), "c") == std::string(4032, 'z'));
+    CHECK(db.value().shutdown().has_value());
+    // The reuse this scenario is built on, asserted rather
+    // than assumed from the allocator's habits: C's value
+    // chain head (its final leaf descriptor, read raw) is
+    // the very page A's key chain head named.
+    const PageId c_value_head = raw_value_chain_head(copy, "c");
+    CHECK(a_key_head != kNoPage);
+    CHECK(c_value_head != kNoPage);
+    CHECK(a_key_head == c_value_head);
+    cleanup(base);
+    cleanup(copy);
+}
+
 }  // namespace
 
 int main() {
@@ -527,6 +656,7 @@ int main() {
     tx_ids_not_reused();
     runtime_abort_survives_reopen();
     checkpoint_start_recovers_post_checkpoint_work();
+    loser_replay_tolerates_reused_key_chain_page();
     if (failures == 0) {
         std::printf("recovery_test: all checks passed\n");
         return 0;

@@ -36,6 +36,12 @@ concurrency control and recovery machinery:
 - A configuration file (`jomodb.conf`) read at open, and an
   optional human-readable text log.
 
+A later addition ([`design-mvcc/08`](design-mvcc/08-streaming-api.md))
+added a streaming API — `Tx::stream_put`, `Tx::stream_get`,
+and `Tx::stream_scan_range` — for moving values too large to
+handle whole, in caller-sized chunks (see
+[API summary](#api-summary)).
+
 Earlier starts in Mojo and in Rust were retired before
 implementation (the Mojo standard library lacks threading
 primitives; both attempts remain in the git history).
@@ -55,18 +61,30 @@ cmake --build build-release -j
 ./build-release/jomodb-bench                 # the throughput benchmark
 ```
 
-The test suite (CTest, 29 tests) covers the page/WAL codecs,
+The test suite (CTest, 33 tests) covers the page/WAL codecs,
 the buffer pool, the B-link tree against a model, transactions
 and MVCC visibility, the lock manager and deadlock detection,
 ARIES recovery and a kill -9 crash harness, checkpoints and
 restart cases, overflow storage, the memory limit and spill,
-the free space map, vacuum, the scheduler, WAL fuzzing, API
-boundary tests, graceful shutdown, configuration parsing, and
-the scripted REPL end-to-end test. The throughput benchmark is
-a standalone binary, not a CTest test. Always benchmark the
-Release build — a Debug build's numbers (unoptimized code,
-assertions checked on every operation) say nothing about
-throughput. Recorded runs are in
+the free space map, vacuum, the scheduler, the streaming API,
+API boundary tests, graceful shutdown, configuration parsing,
+and the scripted REPL end-to-end test. Three fuzzers run as
+part of the suite: a WAL record-stream fuzzer; `fuzz_ops`, an
+operation-sequence fuzzer that drives interleaved
+transactions — the streaming operations included, in random
+chunkings — against a snapshot-isolation model, with vacuum
+and checkpoint rounds, frozen-copy crash phases, and reopens;
+and `fuzz_bytes`, a mutational fuzzer that damages
+configuration text and database/WAL bytes (including the
+headers of streamed overflow chains, under a resealed
+checksum) and exercises the result through the real
+open/recovery path in a forked child under a timeout.
+Library line coverage is measured with the `JOMODB_COVERAGE`
+build option and `tools/coverage.sh` (gcov-based). The
+throughput benchmark is a standalone binary, not a CTest
+test. Always benchmark the Release build — a Debug build's
+numbers (unoptimized code, assertions checked on every
+operation) say nothing about throughput. Recorded runs are in
 [`bench/RESULTS.md`](bench/RESULTS.md).
 
 Sanitizer passes:
@@ -152,6 +170,20 @@ with the enhanced semantics in [`design-mvcc/`](design-mvcc/00-overview.md).
   act on the latest state. A lock wait that ends as a deadlock
   victim or by timeout rolls the transaction back and reports
   `Error::TxAborted`.
+- `Tx::stream_put(key)` / `Tx::stream_get(key)` /
+  `Tx::stream_scan_range(start, end)` — the streaming forms of
+  the operations above, for values too large to handle whole:
+  a `PutStream` assembles one key's value from caller-fed
+  chunks and stages it at `finish()` with `put`'s
+  semantics: the staging transaction's own reads see the
+  value from `finish()` on, and other transactions see it
+  at commit, exactly as with `put`. A `GetStream` serves
+  the visible value
+  sequentially, its total length known at open; a `ScanStream`
+  walks a range one entry at a time, each entry's key and
+  value themselves read in chunks. At most one stream may be
+  open on a transaction at any moment. The full contract is
+  [`design-mvcc/08`](design-mvcc/08-streaming-api.md).
 - `Tx::commit()` — append the Commit record and flush the WAL
   past it (the durability point), then release all locks.
   `Tx::rollback()` — append an Abort record, undo the write
@@ -204,8 +236,9 @@ Two design sets live in this repository:
   map (00), MVCC and 2PL (01), deadlock detection (02), the WAL,
   checkpoints, and the meta page (03), ARIES recovery (04),
   vacuum and the free space map (05), overflow storage (06),
-  and the transaction memory limit and spill (07). Where the
-  two sets disagree, `design-mvcc/` wins.
+  the transaction memory limit and spill (07), and the
+  streaming API (08). Where the two sets disagree,
+  `design-mvcc/` wins.
 
 Key design points:
 
@@ -213,7 +246,8 @@ Key design points:
   otherwise) is imposed on either. Size limits are configuration
   driven (10 GiB each by default).
 - Public API: `jomodb::Db::open`, `Db::begin`, `Tx::put`, `Tx::get`,
-  `Tx::delete_`, `Tx::scan_range`, `Tx::commit`, `Tx::rollback` —
+  `Tx::delete_`, `Tx::scan_range`, `Tx::stream_put`, `Tx::stream_get`,
+  `Tx::stream_scan_range`, `Tx::commit`, `Tx::rollback` —
   fallible calls return `std::expected<T, ErrorState>`, and the database handle is
   safe to share across threads.
 - Concurrency control: MVCC snapshot reads plus strict 2PL for
@@ -241,8 +275,10 @@ Key design points:
   tail — never the whole log.
 - Large keys and values: a key or value too large for a leaf
   cell is held in a chain of overflow pages referenced from the
-  cell; `Tx::get` still returns the value whole. Oversized keys
-  index by a stored prefix plus their chain.
+  cell; `Tx::get` still returns the value whole, and the
+  streaming API moves such values in caller-sized chunks
+  without ever holding them whole. Oversized keys index by a
+  stored prefix plus their chain.
 - Transaction memory: staged writes are charged against a soft
   limit over all live transactions (256 MiB by default,
   `memory.transaction_limit_bytes`). Payloads that do not fit

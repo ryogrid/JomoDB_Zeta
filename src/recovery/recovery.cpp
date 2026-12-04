@@ -362,37 +362,79 @@ struct KeyChange {
     ValueData value;    // kRestoreValue: restore this representation
 };
 
-// The version chains of a leaf page image: full key -> its
-// cells in slot order (newest first, design-mvcc/01 section
-// 3.1). Cells are grouped by key identity — the descriptor
-// triple (total length, chain head, stored prefix), since two
-// distinct long keys can share a stored prefix — and each
-// group's key is materialised through its chain (sound here:
-// the replay runs after redo, and chains are write-once, so a
-// chain a cell names is fully published). Only called on
-// images the replay has established as leaves.
-std::expected<std::map<std::string, std::vector<CellSnap>>, ErrorState>
-leaf_chains_of(DbInner& inner, const PageImage& image) {
-    std::map<std::string, std::vector<CellSnap>> chains;
+// The identity of one key's version group in a leaf image:
+// the descriptor triple (total length, chain head, stored
+// bytes). Within one leaf image the triple names exactly one
+// key — the stored bytes are the whole key when the chain head
+// is 0, and when it is not, the chain head is a page only that
+// key's chain occupies — so groups can be matched between the
+// before/after images of one record without reading any chain
+// page.
+struct GroupId {
+    std::uint64_t total_length = 0;
+    PageId chain_head = 0;
+    std::string stored;
+    bool operator<(const GroupId& other) const {
+        if (total_length != other.total_length) {
+            return total_length < other.total_length;
+        }
+        if (chain_head != other.chain_head) {
+            return chain_head < other.chain_head;
+        }
+        return stored < other.stored;
+    }
+    bool operator==(const GroupId&) const = default;
+};
+
+// The version groups of a leaf page image: descriptor identity
+// -> its cells in slot order (newest first, design-mvcc/01
+// section 3.1). The full key is deliberately NOT materialised
+// here. A group in a historical image can name a chain whose
+// pages have since been freed and republished with unrelated
+// content: the image is the page's state as of its stamp, but
+// a chain page's current contents are its LAST publication,
+// and once the transaction that owned the referencing cell has
+// ended and its undo removed the cell, the chain is
+// reclaimable (06 section 5.4) and its pages reusable — a
+// later chain of any kind may live there now. Reading such a
+// chain here would fail on the kind check or, worse, silently
+// yield another key's bytes. Grouping and before/after
+// matching need only the descriptor identity; the caller
+// materialises the full key solely for a group the loser
+// record under reconstruction actually changed, and a changed
+// group's chain is necessarily still live in the post-redo
+// tree — the loser's version sits in the group under the
+// loser's write lock, which no other writer, vacuum round, or
+// reclamation could have released before the crash — so that
+// one read is sound. The ordering across losers is likewise
+// load-bearing: reconstruction (undo part 1) runs to
+// completion before any undo (undo part 2) begins, so no
+// loser's undo can free a chain that another loser's
+// materialisation still needs. Only called on images the
+// replay has established as leaves.
+std::map<GroupId, std::vector<CellSnap>> leaf_chains_of(
+    const PageImage& image) {
+    std::map<GroupId, std::vector<CellSnap>> chains;
     PageImage copy = image;  // TreePage views a mutable span
     const TreePage page(copy);
-    OverflowChains chains_io(inner);
     std::size_t slot = 0;
     while (slot < page.cell_count()) {
         const auto first = page.leaf_cell(slot);
-        const KeyDescriptor group{first.key, first.key_length,
-                                  first.key_chain_head};
-        auto full = chains_io.materialise(group);
-        if (!full) return std::unexpected(full.error());
-        std::string key(reinterpret_cast<const char*>(full.value().data()),
-                        full.value().size());
-        std::vector<CellSnap>& cells = chains[std::move(key)];
+        GroupId group;
+        group.total_length = first.key_length;
+        group.chain_head = first.key_chain_head;
+        group.stored.assign(reinterpret_cast<const char*>(first.key.data()),
+                            first.key.size());
+        std::vector<CellSnap>& cells = chains[group];
+        const auto stored_span = std::span<const std::byte>(
+            reinterpret_cast<const std::byte*>(group.stored.data()),
+            group.stored.size());
         while (slot < page.cell_count()) {
             const auto cell = page.leaf_cell(slot);
             if (cell.key_length != group.total_length ||
                 cell.key_chain_head != group.chain_head ||
                 !std::equal(cell.key.begin(), cell.key.end(),
-                            group.stored.begin(), group.stored.end())) {
+                            stored_span.begin(), stored_span.end())) {
                 break;
             }
             cells.push_back(CellSnap{
@@ -1177,12 +1219,8 @@ std::expected<RecoveryResult, ErrorState> run_recovery(
                 record.type == LogRecordType::kUpdate &&
                 record.tx_id != 0 && losers.contains(record.tx_id) &&
                 TreePage(state).type() == PageType::kLeaf;
-            std::map<std::string, std::vector<CellSnap>> chains_before;
-            if (reconstruct) {
-                auto before = leaf_chains_of(inner, state);
-                if (!before) return fail_like<RecoveryResult>(before);
-                chains_before = std::move(before).value();
-            }
+            std::map<GroupId, std::vector<CellSnap>> chains_before;
+            if (reconstruct) chains_before = leaf_chains_of(state);
             if (record.type == LogRecordType::kPageImage ||
                 record.type == LogRecordType::kPageRewrite) {
                 state = record.page_image;
@@ -1195,12 +1233,35 @@ std::expected<RecoveryResult, ErrorState> run_recovery(
             }
             TreePage(state).set_page_lsn(lsn);
             if (!reconstruct) continue;
-            auto after = leaf_chains_of(inner, state);
-            if (!after) return fail_like<RecoveryResult>(after);
-            const auto& chains_after = after.value();
+            const auto chains_after = leaf_chains_of(state);
             std::vector<KeyChange> changes;
-            for (const auto& [key, chain_after] : chains_after) {
-                const auto it = chains_before.find(key);
+            OverflowChains chains_io(inner);
+            for (const auto& [group, chain_after] : chains_after) {
+                const auto it = chains_before.find(group);
+                if (it != chains_before.end() && it->second == chain_after) {
+                    // Unchanged by this record: no diff, and —
+                    // per leaf_chains_of's note — the group's
+                    // chain is never read, so a chain freed and
+                    // republished since this historical state
+                    // cannot fail or pollute the reconstruction.
+                    continue;
+                }
+                // The record changed this group (or the group is
+                // new on this page): undo needs the full key.
+                // The group's chain is still live in the
+                // post-redo tree (leaf_chains_of's note), so
+                // materialising it here is sound.
+                const KeyDescriptor descriptor{
+                    std::span<const std::byte>(
+                        reinterpret_cast<const std::byte*>(
+                            group.stored.data()),
+                        group.stored.size()),
+                    group.total_length, group.chain_head};
+                auto full = chains_io.materialise(descriptor);
+                if (!full) return fail_like<RecoveryResult>(full);
+                const std::string key(
+                    reinterpret_cast<const char*>(full.value().data()),
+                    full.value().size());
                 const std::vector<CellSnap> empty;
                 const std::vector<CellSnap>& chain_before =
                     it == chains_before.end() ? empty : it->second;
