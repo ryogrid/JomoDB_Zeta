@@ -256,3 +256,33 @@ semantics is recorded here with its reason._
   chain *format* they produce (flags bit 1, cumulative
   totals) is already honoured here by `readChain` and
   `freeChain`, exactly as in the C++.
+- PageDiff (`JomoDB/PageDiff.lean`): the diff writer
+  (`diffPageSpans`) and the sink interface are the C++'s
+  exactly — the stamp normalisation, the 16-byte coalescing
+  gap, the whole-page collapse bound, and the four sink
+  callbacks with their WAL treatment are unchanged. Three
+  placement/surface notes, no semantic deviation: (1)
+  `LogSpan` is defined in `src/wal/log_record.hpp` in the
+  C++, but lands here because the diff is its first
+  consumer; `JomoDB/LogRecord.lean` (Phase 4) uses the
+  same type (the `PageKind` / `PageState` precedent in
+  OverflowChain). (2) The splice that applies spans is
+  recovery.cpp's file-local `splice_spans` in the C++; it
+  lands here as `spliceSpans`, taking the span list
+  directly rather than a whole `LogRecord`, because it is
+  the diff mechanism's other half — recovery (Phase 5)
+  passes its records' spans. Its rules are unchanged:
+  offsets address the image the splice starts from,
+  overlapping or page-overrunning spans are `Corrupt`, and
+  a result that is not exactly one page is `Corrupt`, for
+  equal-length and length-changing spans alike. (3) The
+  C++ abstract class `PageChangeSink` becomes a structure
+  of function fields (the buffer pool's WAL-hook pattern);
+  the virtual default of `page_rewrite` — refuse with
+  `Error::Corrupt` — becomes the field's default value, so
+  a sink serving no batch-copy path omits the field, as a
+  C++ subclass omits the override. The reconciliation with
+  OverflowChain needed no change there: the sink's
+  `pageCreated` field has exactly the
+  `PageGuard → IO (Result Unit)` type its chain writers
+  already take, and callers pass the field.
