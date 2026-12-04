@@ -22,6 +22,13 @@ import Test.FsmTest
 import Test.OverflowTest
 import Test.TreeTest
 import Test.CheckpointTest
+import Test.DbTest
+import Test.BoundaryTest
+import Test.TxTest
+import Test.MvccTest
+import Test.LockTest
+import Test.MemoryTest
+import Test.SpillTest
 
 open Test
 
@@ -37,7 +44,14 @@ def suites : List (String × (Harness → IO Unit)) :=
     ("fsm", FsmTest.run),
     ("overflow", OverflowTest.run),
     ("tree", TreeTest.run),
-    ("checkpoint", CheckpointTest.run) ]
+    ("checkpoint", CheckpointTest.run),
+    ("db", DbTest.run),
+    ("boundary", BoundaryTest.run),
+    ("tx", TxTest.run),
+    ("mvcc", MvccTest.run),
+    ("lock", LockTest.run),
+    ("memory", MemoryTest.run),
+    ("spill", SpillTest.run) ]
 
 def main : IO UInt32 := do
   let h ← Harness.new
