@@ -977,3 +977,37 @@ Deviations and notes:
   surfaces through the Config entry's existing
   ConfigError-to-ErrorState mapping, so the C++'s
   `os_error` payload on that path is not reproduced.
+
+- Cli (`Cli/Main.lean`): the REPL client — argument parsing
+  (`[--config <file>] <dbfile>`, usage to stderr with exit
+  1), the created/recovered banner, the single-Db /
+  single-Tx loop with the terminal-only prompt
+  (`posixIsatty 0`), and the session-end sequence (explicit
+  rollback, `Db.shutdown`, then the destructor's close via
+  `Db.destroy`). The command set, every output string, the
+  bracketed `[Name] message` error format, the
+  transaction-finishing error rule, and the flush-before-
+  read discipline are main.cpp's verbatim; stored keys and
+  values are written to stdout as raw bytes. Deviations:
+  (1) The session's transaction is carried as
+  `Tx.BeginParts` and the `Tx` handle assembled by
+  `Tx.ofParts` at each command — the port's Type-1 split;
+  the handle is a pure record over the same state
+  reference, so this is not observable. Handle drops the
+  C++ performs by destructor (the optional resets in
+  commit / rollback / error reporting, the Db's scope
+  exit) are explicit `Tx.destroy` / `Db.destroy` calls at
+  the same points. (2) Input lines are Lean text:
+  `getLine` decodes UTF-8 and replaces an invalid byte
+  sequence with U+FFFD, where the C++ reads raw bytes.
+  Keys and values at the REPL are text by design (08
+  section 3), so well-formed UTF-8 input is
+  byte-identical; arbitrary non-UTF-8 bytes cannot be
+  entered through the Lean REPL. Verified against the
+  compiled C++ client: the repl_test.cpp transcripts
+  (example session, persistence, errors and EOF rollback,
+  CRLF), the help text, tab-separated and
+  trailing-space inputs, and the invocation-failure and
+  --config cases match byte-for-byte on stdout, stderr,
+  and exit code, as does an interactive (pty) session's
+  prompt placement.
