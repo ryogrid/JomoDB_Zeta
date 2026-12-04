@@ -551,20 +551,27 @@ quiet database. -/
 def releaseQuarantinedPages (inner : DbInner) : IO UInt64 := do
   let oldest ← inner.oldestActiveOpTicket
   let ready ← inner.withQuarantineLock do
-    let quarantine := (← inner.state.get).quarantine
-    let mut ready : Array PageId := #[]
-    let mut kept := quarantine
-    for (id, point) in quarantine.toList do
-      -- The release rule: strictly past the recorded point —
-      -- every operation that held a ticket at the splice
-      -- (numbered <= the point) has returned its ticket
-      -- exactly when the oldest active ticket is greater
-      -- than the point.
-      if point < oldest then
-        ready := ready.push id
-        kept := kept.erase id
-    inner.state.modify fun s => { s with quarantine := kept }
-    return ready
+    -- The kept map is computed inside the atomic modifyGet:
+    -- building it from a state read taken before the modify
+    -- would erase entries other threads quarantined in
+    -- between.
+    inner.state.modifyGet fun s =>
+      let step := fun
+          (acc : Array PageId × Std.TreeMap PageId UInt64)
+          (kv : PageId × UInt64) =>
+        let (ready, kept) := acc
+        -- The release rule: strictly past the recorded
+        -- point — every operation that held a ticket at the
+        -- splice (numbered <= the point) has returned its
+        -- ticket exactly when the oldest active ticket is
+        -- greater than the point.
+        if kv.2 < oldest then
+          (ready.push kv.1, kept.erase kv.1)
+        else
+          (ready, kept)
+      let (ready, kept) := s.quarantine.toList.foldl step
+        (#[], s.quarantine)
+      (ready, { s with quarantine := kept })
   -- The FSM updates happen outside the quarantine mutex
   -- (the map entry is already gone, so no second releaser
   -- can pick the same page up).
@@ -583,12 +590,13 @@ releasable at the first release pass. -/
 def seedQuarantineFromFsm (inner : DbInner) : IO Unit := do
   let entries ← inner.fsm.entries
   inner.withQuarantineLock do
-    let s ← inner.state.get
-    let mut quarantine := s.quarantine
-    for i in [0 : entries.size] do
-      if entries[i]!.state == .quarantined then
-        quarantine := quarantine.insert i.toUInt64 0
-    inner.state.set { s with quarantine := quarantine }
+    inner.state.modify fun s =>
+      let quarantine := (List.range entries.size).foldl
+        (fun q i =>
+          if entries[i]!.state == .quarantined then
+            q.insert i.toUInt64 0
+          else q) s.quarantine
+      { s with quarantine := quarantine }
 
 -- ------------------------------------------------------------------
 -- MVCC status table and snapshots (01 section 4)
@@ -601,11 +609,17 @@ sequence as its snapshot S(T). Called before
 with `retireTxStatus`. -/
 def beginSnapshot (inner : DbInner) (tx : TxId) : IO UInt64 := do
   inner.withStatusLock do
-    let s ← inner.state.get
-    inner.state.set
-      { s with statusTable :=
-          s.statusTable.insert tx { kind := .active } }
-    return s.commitSeq
+    -- One atomic modifyGet, not a get/set pair: the state
+    -- record is shared by every lock group, so a set built
+    -- from a stale get would silently revert another
+    -- group's concurrent update (a status entry lost this
+    -- way reads back as unknown — committed at 0 — and an
+    -- active or aborted transaction's versions become
+    -- visible: a dirty read).
+    inner.state.modifyGet fun s =>
+      (s.commitSeq,
+        { s with statusTable :=
+            s.statusTable.insert tx { kind := .active } })
 
 /-- Commit's publication step (01 section 4.3, rule 1) (C++
 `publish_committed`): runs after the Commit record's WAL
@@ -616,13 +630,11 @@ visible. -/
 def publishCommitted (inner : DbInner) (tx : TxId) :
     IO UInt64 := do
   inner.withStatusLock do
-    let s ← inner.state.get
-    let csn := s.commitSeq + 1
-    let entry : StatusEntry :=
-      { kind := .committed, commitSequence := csn }
-    inner.state.set
-      { s with commitSeq := csn, statusTable := s.statusTable.insert tx entry }
-    return csn
+    inner.state.modifyGet fun s =>
+      let csn := s.commitSeq + 1
+      let entry : StatusEntry :=
+        { kind := .committed, commitSequence := csn }
+      (csn, { s with commitSeq := csn, statusTable := s.statusTable.insert tx entry })
 
 /-- Abort's publication step (01 section 4.3, rule 2) (C++
 `publish_aborted`): records the aborted outcome. The abort
@@ -746,26 +758,32 @@ def dropStatusOutcomesBelow (inner : DbInner) (horizon : UInt64)
   -- status critical section free of other locks).
   let oldestTicket ← inner.oldestActiveOpTicket
   inner.withStatusLock do
-    let s ← inner.state.get
-    let mut table := s.statusTable
-    let mut deferred := s.deferredAbortedDrops
-    for (id, entry) in s.statusTable.toList do
-      let mut droppable :=
-        (entry.kind == .committed &&
-          entry.commitSequence <= horizon) ||
-        (entry.kind == .aborted && completePass &&
-          abortedAtRoundStart.contains id)
-      if droppable && entry.kind == .aborted then
-        match deferred.get? id with
-        | some point =>
-          if oldestTicket > point then
-            deferred := deferred.erase id
+    inner.state.modify fun s =>
+      let step := fun
+          (acc : Std.TreeMap TxId StatusEntry ×
+            Std.TreeMap TxId UInt64)
+          (kv : TxId × StatusEntry) =>
+        let (table, deferred) := acc
+        let (id, entry) := kv
+        let droppable0 :=
+          (entry.kind == .committed &&
+            entry.commitSequence <= horizon) ||
+          (entry.kind == .aborted && completePass &&
+            abortedAtRoundStart.contains id)
+        let (droppable, deferred) :=
+          if droppable0 && entry.kind == .aborted then
+            match deferred.get? id with
+            | some point =>
+              if oldestTicket > point then
+                (true, deferred.erase id)
+              else
+                (false, deferred)
+            | none => (true, deferred)
           else
-            droppable := false
-        | none => pure ()
-      if droppable then
-        table := table.erase id
-    inner.state.set
+            (droppable0, deferred)
+        (if droppable then table.erase id else table, deferred)
+      let (table, deferred) := s.statusTable.toList.foldl step
+        (s.statusTable, s.deferredAbortedDrops)
       { s with statusTable := table, deferredAbortedDrops := deferred }
 
 -- ------------------------------------------------------------------
@@ -898,12 +916,12 @@ private def writeMetaLocked (inner : DbInner) :
   | .error e => return .error e
   | .ok () => pure ()
   let nextTx ← inner.nextTxIdRef.get
-  let s ← inner.state.get
-  let savedGeneration := s.metaPage.generation
-  let updated : MetaPage :=
-    { s.metaPage with nextTxId := nextTx, generation := savedGeneration + 1 }
-  inner.state.set { s with metaPage := updated }
-  let target := otherMetaCopy s.metaCopy
+  let (updated, savedGeneration, target) ←
+    inner.state.modifyGet fun s =>
+      let updated : MetaPage :=
+        { s.metaPage with nextTxId := nextTx, generation := s.metaPage.generation + 1 }
+      ((updated, s.metaPage.generation, otherMetaCopy s.metaCopy),
+        { s with metaPage := updated })
   let rollback : IO Unit :=
     inner.state.modify fun st =>
       { st with metaPage := { st.metaPage with generation := savedGeneration } }
@@ -941,10 +959,9 @@ def publishCheckpointMeta (inner : DbInner) (endLsn : Lsn)
     (redoStart : Lsn) (logStartCandidate : Lsn)
     (fsmSnapshotLsn : Lsn) : IO (Result Unit) := do
   inner.withAllocatorLock do
-    let s ← inner.state.get
-    let updated : MetaPage :=
-      { s.metaPage with lastCheckpointLsn := endLsn, redoStartLsn := redoStart, logStartLsn := logStartCandidate, fsmSnapshotLsn := fsmSnapshotLsn, cleanShutdown := false, logEndAtShutdown := 0 }
-    inner.state.set { s with metaPage := updated }
+    inner.state.modify fun s =>
+      { s with metaPage :=
+          { s.metaPage with lastCheckpointLsn := endLsn, redoStartLsn := redoStart, logStartLsn := logStartCandidate, fsmSnapshotLsn := fsmSnapshotLsn, cleanShutdown := false, logEndAtShutdown := 0 } }
     inner.writeMetaLocked
 
 /-- Publishes the current meta content once more (to the
@@ -1042,10 +1059,16 @@ def allocatePage (inner : DbInner) : IO (Result PageId) := do
     match ← inner.fsm.takeFree .inTree with
     | some reused => return .ok reused
     | none =>
-      let s ← inner.state.get
-      let id := s.metaPage.pageCount
-      inner.state.set
-        { s with metaPage := { s.metaPage with pageCount := id + 1 } }
+      -- The pageCount claim is one atomic modifyGet: a
+      -- get/set pair here would hand the same PageID out
+      -- twice whenever another lock group's update landed
+      -- between the get and the set (and would revert that
+      -- group's update in return).
+      let id ← inner.state.modifyGet fun s =>
+        (s.metaPage.pageCount,
+          { s with metaPage :=
+              { s.metaPage with
+                pageCount := s.metaPage.pageCount + 1 } })
       match ← inner.writeMetaLocked with
       | .error e =>
         inner.state.modify fun st =>
@@ -1619,9 +1642,9 @@ best-effort fallback (the port has no destructor — see
 PORTING.md); programs terminate a Db with `shutdown`. -/
 def close (inner : DbInner) : IO (Result Unit) := do
   inner.withCloseLock do
-    let s ← inner.state.get
-    if s.closeAttempted then return .ok ()
-    inner.state.set { s with closeAttempted := true }
+    let already ← inner.state.modifyGet fun s =>
+      (s.closeAttempted, { s with closeAttempted := true })
+    if already then return .ok ()
     -- Stop the scheduler first (00 section 6.4), before the
     -- files below are closed under a task that may still be
     -- running.

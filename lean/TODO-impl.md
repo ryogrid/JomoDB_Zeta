@@ -112,13 +112,16 @@ with `lake exe jomodb-test` once Phase 10 lands the harness.
 - [ ] Port the C++ test suites (`../tests/*.cpp` → `Test/*Test.lean`);
       suite green — batches 1–4 landed (1,398,953 checks; recovery /
       restart / crash / shutdown / scheduler / vacuum green).
-      ConcurrencyTest's stress witness fails intermittently: a
-      committed read can observe a (counter, writer) pair no committed
-      write produced (verified not a transcription error) — open
-      investigation, prime suspect VersionStore / status visibility
-      around abort, possibly the same materialise-after-latch hazard
-      as the C++ chain-free race. Batch 5 (stream / repl / fuzz)
-      remains, after the FCW + race-fix mirror.
+      ConcurrencyTest's stress witness failure is RESOLVED: root
+      cause was port-specific — DbInner keeps all subsystem state in
+      one IO.Ref record, and eight sites updated it with get-then-set
+      pairs, so an update from another lock domain landing between
+      the get and the set was silently reverted (a reverted status
+      entry made an aborted version read as committed@0; a reverted
+      pageCount handed one PageID out twice). All sites now use
+      atomic modifyGet / modify; concurrency suite 5/5 clean, full
+      suite green. Batch 5 (stream / repl / fuzz) remains, after the
+      FCW mirror.
 
 ## Open decisions
 
