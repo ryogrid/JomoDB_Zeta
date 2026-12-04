@@ -183,3 +183,18 @@ semantics is recorded here with its reason._
   (`notePageRecord`, the `unpin` backstop, write-back), and
   the audit fixes F1/F3 are the C++'s, step for step;
   `BufferFull` remains pool exhaustion only.
+- MetaPage (`JomoDB/MetaPage.lean`): a pure codec with no
+  semantic deviation — the byte layout, the validation ladder
+  (checksum, magic, format version, page size; every failure
+  `Error::Corrupt`), the generation comparison with copy B
+  winning a tie, and the both-invalid result are the C++'s
+  exactly, cross-checked byte-for-byte against the compiled
+  C++ codec. Two surface differences only: `encodeMetaPage`
+  returns a fresh zero-filled image where the C++ overwrites
+  its `out` image in place (the Page layer's representation,
+  recorded above); and `MetaSelection`'s content field is
+  spelled `metaPage`, because Lean reserves the word `meta`
+  and cannot use the C++ field name. This layer is the codec
+  and copy selection only — DbInner owns the copies'
+  placement and the publish protocol (write the alternate
+  copy with generation + 1, then fsync), as in the C++.
