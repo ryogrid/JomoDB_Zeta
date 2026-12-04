@@ -332,3 +332,34 @@ semantics is recorded here with its reason._
   primitives trust the caller's head-state derivation, and
   `put`/`erase` implement the latest-state view directly
   from the creator/deleter fields, exactly as the C++ does.
+- LogRecord (`JomoDB/LogRecord.lean`): the codec is
+  byte-identical to the C++ — cross-checked against the
+  compiled C++ codec for one record of every type (the two
+  4 KiB page-image forms included) — and the decoder's
+  structural-defect ladder is the C++'s step for step: short
+  span, impossible length, CRC mismatch, unknown type, body
+  fields running past the record end, the span rules in
+  before-image coordinates (ascending, non-overlapping,
+  before-ranges inside the page; after lengths unchecked in
+  those coordinates), the ATT status range, the FsmSnapshot
+  chunk consistency rules, the count-versus-remaining bounds
+  (25 / 16 / 6 bytes per entry), and exact body consumption.
+  Every defect is `Error::Corrupt` with an empty `os_error`,
+  as in the C++. The C++'s one flat `LogRecord` struct
+  becomes the same flat structure: all body fields coexist
+  and the encoder reads only its type's fields, as the C++
+  switch does; the internal parse runs in `Option` because
+  every failure is the same defect. Two placement notes, no
+  semantic deviation: (1) `LogSpan` is shared from
+  `JomoDB/PageDiff.lean`, where it landed with its first
+  consumer (recorded there), and `kFsmSnapshotEntrySize`
+  stays in `JomoDB/FreeSpaceMap.lean`, which defined it
+  first. (2) The log's read side is not codec-level:
+  `LogReader`, its `Scanner`, and `read_record_at` live in
+  `src/wal/log_manager.hpp/.cpp` (segment enumeration and
+  positioned reads over segment files), so they land with
+  `JomoDB/LogManager.lean`, the next Phase 4 task; the
+  scanner's stepping is `decodeLogRecord` at successive
+  `totalLength` offsets. `load_fsm_snapshot` — deferred in
+  the FreeSpaceMap entry above — consumes that scanner and
+  lands with the log manager as well.

@@ -55,7 +55,7 @@ with `lake exe jomodb-test` once Phase 10 lands the harness.
 
 ## Phase 4 — WAL
 
-- [ ] LogRecord — the ARIES record set: page writes with FPI, CLR,
+- [x] LogRecord — the ARIES record set: page writes with FPI, CLR,
       transaction and checkpoint records (`src/wal/log_record.hpp/.cpp`)
 - [ ] LogManager — segment files, append/flush, truncation
       (`src/wal/log_manager.hpp/.cpp`)
