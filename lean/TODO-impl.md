@@ -46,7 +46,7 @@ with `lake exe jomodb-test` once Phase 10 lands the harness.
 
 ## Phase 3 — tree and overflow
 
-- [ ] OverflowChain — chains of kind 1 (value), 2 (key), 3 (version
+- [x] OverflowChain — chains of kind 1 (value), 2 (key), 3 (version
       batch): read, write, free (`src/tree/overflow_chain.hpp/.cpp`)
 - [ ] PageDiff / PageChangeSink — page-image diffs for WAL logging
       (`src/tree/page_diff.hpp`, `src/tree/page_change_sink.hpp`)

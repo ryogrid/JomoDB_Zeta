@@ -219,3 +219,40 @@ semantics is recorded here with its reason._
   that corrects a loaded snapshot — is `DbInner::rebuild_fsm`
   in the C++ and lands with DbInner (Phase 9); this module
   owns the `reset` / `install` it feeds, as in the C++.
+- OverflowChain (`JomoDB/OverflowChain.lean`): the
+  `OverflowChains` class is ported whole — the three write
+  forms (whole, copy, streaming), the strict readers
+  (`readChain`, `materialise`, `readBatch`), the descriptor
+  comparison pair (`compare` / `firstDifference`, with the
+  C++ span overload as `compareBytes`), the spill-batch codec
+  and `freeChain` — with the batch-allocation /
+  in-order-publication shape, the strictness rules and the
+  free walk's bound rules exactly the C++'s. Four surface
+  differences, all forced by what does not exist yet: (1) the
+  C++ class holds a `DbInner&`; DbInner lands in Phase 9, so
+  the operations take an `OverflowChains` value wrapping
+  `ChainDb` — the slice of DbInner this layer consumes (pool,
+  `allocatePages`, `notePageKind`, `markPageFree`,
+  `pageCount`) as injected function values, on the buffer
+  pool's WAL-hook pattern, which DbInner will supply from its
+  own state. DbInner's `PageKind` / `PageState` vocabulary
+  lands here with it, as this layer is its first consumer.
+  (2) The `PageChangeSink&` parameter is represented by the
+  one operation this module ever calls, `page_created`, as a
+  function parameter `PageGuard → IO (Result Unit)`; the full
+  sink lands with `JomoDB/PageDiff.lean` (the next Phase 3
+  task), whose callers will pass that field. (3) The C++
+  `PageId* head_out` out-parameters become the `headOut`
+  field of the returned `ChainWriteResult`: set as soon as
+  allocation lands, `none` when allocation itself fails —
+  the same information at the same points. (4) The file-local
+  `DescriptorCursor`'s RAII guard release is an explicit
+  `close`, funnelled through a `withCursor` scope helper so
+  every exit closes it. One deferral, not a deviation: the
+  incremental stream writer / reader of design-mvcc/08 (the
+  C++ `ChainWriter` / `ChainReader` at the end of
+  overflow_chain.cpp) are the streaming API's machinery and
+  land in Phase 8 with `JomoDB/Stream.lean`; the streamed
+  chain *format* they produce (flags bit 1, cumulative
+  totals) is already honoured here by `readChain` and
+  `freeChain`, exactly as in the C++.
