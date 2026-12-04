@@ -286,3 +286,49 @@ semantics is recorded here with its reason._
   `pageCreated` field has exactly the
   `PageGuard → IO (Result Unit)` type its chain writers
   already take, and callers pass the field.
+- Tree (`JomoDB/Tree.lean`): the B-link tree is ported whole
+  — descent with right-link following, leaf/internal insert
+  with split propagation (multi-page split chains and root
+  growth through the injected root swap), the version-group
+  writer primitives (insert / rewrite / tombstone / erase /
+  clear-deleter over in-leaf segments and spill batches),
+  empty-leaf unlink, and the chain-walking range scan with
+  latch coupling. The C++ has no merge or redistribution:
+  emptied leaves are unlinked, shrunken internal pages stay.
+  Placement/surface notes, no semantic deviation: (1) The
+  `DbInner` services the tree uses are injected as the
+  `TreeDb` structure (the `ChainDb` pattern of
+  OverflowChain): allocation, the root page ID and its
+  compare-and-swap, page quarantine notes, the closed flag,
+  and the operation-ticket RAII as a scope combinator
+  (`withOpTicket`); DbInner itself lands in Phase 9 and
+  supplies the real record. Because `withOpTicket`
+  quantifies over `Type`, `TreeDb`/`Tree` live in `Type 1`;
+  nothing returns a `Tree` from `IO`, and Phase 9's DbInner
+  will hold it accordingly. (2) Page mutation follows the
+  port's pure-image threading: a guard's new image is
+  computed with the `TreePage` pure functions and installed
+  with `setBytes` before any point where the C++ re-reads
+  the page, hands the guard on, or reports to the sink;
+  guards are released explicitly exactly where the C++
+  destroys, resets, or moves-from them, and the split
+  functions consume their guard argument like the C++
+  by-value parameters. (3) The C++ file-local
+  `OwnedDescriptor` is the identity here (`KeyDescriptor`
+  is already an owned value); `BatchTransform`'s `bool&`
+  out-parameter becomes the returned pair's second
+  component; the scan visitors are `IO` functions and scan
+  keys are `ByteArray`s. (4) `Tree::Entry` is the public
+  API's `Entry` (identical shape). (5) Two C++ identifiers
+  collide with Lean keywords: `HeadState`'s `exists` field
+  is spelled `«exists»`, and range-end locals named `end`
+  are spelled `stop`. (6) The fit computations in
+  `rewriteHere` and in `eraseVersion`'s promotion path
+  subtract in `Int` behind a `0 ≤` guard where the C++
+  relies on `size_t` wraparound never being observed on
+  well-formed pages; the outcomes agree on every page the
+  format admits. No Phase-6 entanglement: `tree.cpp` never
+  consults the status table or visibility — the writer
+  primitives trust the caller's head-state derivation, and
+  `put`/`erase` implement the latest-state view directly
+  from the creator/deleter fields, exactly as the C++ does.

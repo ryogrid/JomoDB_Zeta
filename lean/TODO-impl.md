@@ -50,7 +50,7 @@ with `lake exe jomodb-test` once Phase 10 lands the harness.
       batch): read, write, free (`src/tree/overflow_chain.hpp/.cpp`)
 - [x] PageDiff / PageChangeSink — page-image diffs for WAL logging
       (`src/tree/page_diff.hpp`, `src/tree/page_change_sink.hpp`)
-- [ ] Tree — B-link tree: search, insert, delete, split/merge, scan
+- [x] Tree — B-link tree: search, insert, delete, split/merge, scan
       cursor (`src/tree/tree.hpp/.cpp`)
 
 ## Phase 4 — WAL
