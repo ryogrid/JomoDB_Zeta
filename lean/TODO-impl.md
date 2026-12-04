@@ -107,7 +107,7 @@ with `lake exe jomodb-test` once Phase 10 lands the harness.
 ## Phase 10 — CLI and tests
 
 - [x] Cli — the REPL client (`src/cli/main.cpp` → `Cli/Main.lean`)
-- [ ] Test harness — counted checks mirroring the C++ `CHECK`
+- [x] Test harness — counted checks mirroring the C++ `CHECK`
       discipline (`Test/Main.lean`)
 - [ ] Port the C++ test suites (`../tests/*.cpp` → `Test/*Test.lean`);
       suite green

@@ -1,4 +1,50 @@
--- Test-suite entry point. Placeholder until Phase 10 of
--- TODO-impl.md lands the counted-check harness and the ported
--- C++ test suites.
-def main : IO Unit := pure ()
+/-
+The `jomodb-test` runner (Phase 10 harness): runs every
+registered suite against one shared counted-check harness and
+prints a per-suite line plus the total summary
+("{checks} checks, {failures} failures"), exiting non-zero if
+any check failed — the discipline of the C++ suites in tests/.
+
+Suites register in `suites` below in dependency order. A suite
+that throws (an IO error escaping its own checks) is recorded
+as one failed check and the run continues with the next suite,
+so one broken suite cannot hide the state of the others.
+-/
+import Test.Harness
+import Test.SmokeTest
+import Test.ConfigTest
+import Test.PageTest
+import Test.DiskTest
+import Test.BufferPoolTest
+import Test.TextLogTest
+import Test.LogTest
+
+open Test
+
+/-- The suite registry: (name, entry point) pairs. -/
+def suites : List (String × (Harness → IO Unit)) :=
+  [ ("smoke", SmokeTest.run),
+    ("config", ConfigTest.run),
+    ("page", PageTest.run),
+    ("disk", DiskTest.run),
+    ("buffer_pool", BufferPoolTest.run),
+    ("text_log", TextLogTest.run),
+    ("log", LogTest.run) ]
+
+def main : IO UInt32 := do
+  let h ← Harness.new
+  for (name, run) in suites do
+    let checksBefore ← h.checks.get
+    let failuresBefore ← h.failures.get
+    try
+      run h
+    catch e =>
+      check h false s!"{name}: suite threw an exception: {e}"
+    let checks ← h.checks.get
+    let failures ← h.failures.get
+    IO.println s!"{name}: {checks - checksBefore} checks, \
+      {failures - failuresBefore} failures"
+  let checks ← h.checks.get
+  let failures ← h.failures.get
+  IO.println s!"{checks} checks, {failures} failures"
+  return if failures == 0 then 0 else 1
