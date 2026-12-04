@@ -1,13 +1,13 @@
 /-
-Stream — the streaming API's write path (design-mvcc/08):
-`Tx.streamPut` and the `PutStream` handle, the
+Stream — the streaming API (design-mvcc/08): the write path
+(`Tx.streamPut` and the `PutStream` handle, the
 `PutStreamState` of `src/core/stream_state.hpp`, and the
 `ChainWriter` of `src/tree/overflow_chain.cpp` that the
-stream assembles its value chain through. The read paths
-(`stream_get`, `stream_scan_range`, the `ChainReader`, and
-the get/scan stream states of the same header) land with
-their own TODO items; what is here is exactly the put
-stream's machinery.
+stream assembles its value chain through) and the read
+paths (`Tx.streamGet` / `Tx.streamScanRange` and the
+`GetStream` / `ScanStream` handles, the `GetStreamState` /
+`ScanStreamState` of the same header, and the
+`ChainReader` the read paths serve chains through).
 
 The state machine, as in tx.cpp: open takes the key's
 exclusive lock (waiting, in put's order) and claims the
@@ -295,6 +295,153 @@ def finish (w : ChainWriter)
   return .ok (← w.state.get).head
 
 end ChainWriter
+
+-- ------------------------------------------------------------------
+-- ChainReader (src/tree/overflow_chain.cpp; design-mvcc/08
+-- sections 4.2 and 5.2)
+-- ------------------------------------------------------------------
+
+/-- The chain reader's mutable state (the C++ class's
+members), behind the reference the reader carries. -/
+private structure ChainReaderState where
+  /-- The chain's first page. -/
+  head : PageId := kNoPage
+  /-- The chain's total length, as declared by its owner. -/
+  total : UInt64 := 0
+  /-- The chain kind every page must carry. -/
+  kind : UInt16 := 0
+  /-- Bytes served so far. -/
+  served : UInt64 := 0
+  /-- The index of the page `payload` holds. -/
+  pageIndex : UInt64 := 0
+  /-- The page `payload` was copied from. -/
+  current : PageId := kNoPage
+  /-- The successor named by that page. -/
+  next : PageId := kNoPage
+  /-- The current page's payload, copied out under its
+  fetch: at most `kOverflowPayloadSize` bytes. -/
+  payload : ByteArray := ByteArray.empty
+  /-- The read position within `payload`. -/
+  pageOffset : Nat := 0
+  loaded : Bool := false
+  deriving Inhabited
+
+/-- The streaming strict reader over one chain
+(design-mvcc/08 sections 4.2 and 5.2): serves the chain's
+bytes in order through a forward-only cursor, one page at
+a time — fetch a page, copy its payload out, unpin — with
+`readChain`'s strictness applied per page as it is
+reached: kind, the total-length field (by the cumulative
+formula when the page's streamed bit is set, by equality
+otherwise), the payload length the page's position
+implies, and the next pointer's nullness exactly on the
+last page. Any deviation is Corrupt, and the walk is
+bounded by `ceil(total / kOverflowPayloadSize)` pages (06
+section 7) — the page count the per-page checks are made
+against. Deferred here from the overflow task, beside the
+`ChainWriter`, as that task recorded. -/
+structure ChainReader where
+  /-- The chain layer's DbInner slice (the C++ `DbInner&`). -/
+  db : ChainDb
+  state : IO.Ref ChainReaderState
+
+namespace ChainReader
+
+/-- Creates a reader over the chain at `head` whose total
+length is `totalLength`, every page of which must carry
+`kind` (the C++ constructor). -/
+def new (db : ChainDb) (head : PageId) (totalLength : UInt64)
+    (kind : UInt16) : IO ChainReader := do
+  let state ← IO.mkRef
+    ({ head, total := totalLength, kind } : ChainReaderState)
+  return { db, state }
+
+/-- The chain's total length (the C++ `size()`). -/
+def size (r : ChainReader) : IO UInt64 := do
+  return (← r.state.get).total
+
+/-- Bytes served so far (the C++ `position()`). -/
+def position (r : ChainReader) : IO UInt64 := do
+  return (← r.state.get).served
+
+/-- Fetches and validates the page at the cursor's page
+index, copying its payload into the state. -/
+private def loadPage (r : ChainReader) : IO (Result Unit) := do
+  let st ← r.state.get
+  let id := if st.loaded then st.next else st.head
+  match ← r.db.pool.fetch id .read with
+  | .error e => return .error e
+  | .ok guard =>
+    let img ← guard.bytes
+    guard.release
+    if !OverflowPage.isOverflowImage img then
+      return .error { error := .corrupt }
+    if OverflowPage.kind img != st.kind then
+      return .error { error := .corrupt }
+    -- The total-length field, by the page's own convention
+    -- (06 section 2.1, 08 section 3.2) — the same check
+    -- readChain applies.
+    let expectedTotal :=
+      if OverflowPage.streamed img then
+        min st.total
+          ((st.pageIndex + 1) * kOverflowPayloadSize.toUInt64)
+      else
+        st.total
+    if OverflowPage.totalLength img != expectedTotal then
+      return .error { error := .corrupt }
+    let pageCount :=
+      (st.total + kOverflowPayloadSize.toUInt64 - 1) /
+        kOverflowPayloadSize.toUInt64
+    let last := st.pageIndex + 1 == pageCount
+    let expectedPayload :=
+      if last then
+        st.total - st.pageIndex * kOverflowPayloadSize.toUInt64
+      else
+        kOverflowPayloadSize.toUInt64
+    if (OverflowPage.payloadLength img).toUInt64 !=
+        expectedPayload then
+      return .error { error := .corrupt }
+    if last then
+      if OverflowPage.nextPage img != kNoPage then
+        return .error { error := .corrupt }
+    else
+      if OverflowPage.nextPage img == kNoPage then
+        return .error { error := .corrupt }
+    r.state.modify fun s => { s with
+      payload := OverflowPage.payload img, current := id,
+      next := OverflowPage.nextPage img, pageOffset := 0,
+      loaded := true }
+    return .ok ()
+
+/-- Serves the next bytes of the chain: up to `dstSize`
+bytes, fewer at the chain's end, and an empty array once
+the chain is exhausted. (The C++ fills a caller span and
+returns the count copied; the port returns the bytes
+themselves, whose size is that count.) -/
+def read (r : ChainReader) (dstSize : Nat) :
+    IO (Result ByteArray) := do
+  let mut out := ByteArray.empty
+  while out.size < dstSize &&
+      (← r.state.get).served < (← r.state.get).total do
+    let st ← r.state.get
+    if !st.loaded || st.pageOffset == st.payload.size then
+      if st.loaded then
+        r.state.modify fun s =>
+          { s with pageIndex := s.pageIndex + 1 }
+      match ← r.loadPage with
+      | .error e => return .error e
+      | .ok () => pure ()
+    let st ← r.state.get
+    let take :=
+      min (dstSize - out.size) (st.payload.size - st.pageOffset)
+    out := out ++
+      st.payload.extract st.pageOffset (st.pageOffset + take)
+    r.state.modify fun s => { s with
+      pageOffset := s.pageOffset + take,
+      served := s.served + take.toUInt64 }
+  return .ok out
+
+end ChainReader
 
 -- ------------------------------------------------------------------
 -- The put stream's state (src/core/stream_state.hpp)
@@ -740,5 +887,879 @@ def destroy (ps : PutStream) : IO Unit := do
     { s with charge := MemoryCharge.discharged }
 
 end PutStream
+
+-- ------------------------------------------------------------------
+-- Read-stream liveness (shared by the get and scan streams)
+-- ------------------------------------------------------------------
+
+/-- Whether a read stream is live in its transaction: its
+own open flag is set, the transaction's slot still names
+its owner, and the transaction is active — `streamLive`
+for the read states (whose fields differ from the put
+state's only in what they carry). This is the C++ methods'
+pair of checks (`state_->open`, then the transaction's
+phase), with the slot term realising the discard
+dereference, exactly as for the put stream: the terminal
+transitions take the slot before anything else runs, so a
+discarded read stream reports `TxNotActive` from its next
+call on. The accessors that check only `open` in the C++
+(`key_size` / `value_size`) use this too: a discarded
+stream's C++ state has `open` cleared by the discard
+itself, so the observable answers agree. -/
+private def readStreamLive (openFlag : Bool)
+    (owner : StreamOwner) (s : TxState) : Bool :=
+  openFlag && s.streamSlot.owner == some owner && s.isActive
+
+/-- `memcmp` ordering over two byte strings: the first
+differing byte decides (as unsigned bytes), then the
+shorter string sorts first. (The same function the tree
+layer, TxState and Tx keep privately.) -/
+private def byteCompare (a b : ByteArray) : Int := Id.run do
+  let n := min a.size b.size
+  for i in [0:n] do
+    if a[i]! != b[i]! then
+      return if a[i]! < b[i]! then -1 else 1
+  if a.size < b.size then return -1
+  if a.size > b.size then return 1
+  return 0
+
+-- ------------------------------------------------------------------
+-- The get stream's state (src/core/stream_state.hpp)
+-- ------------------------------------------------------------------
+
+/-- Which of the visible value's four homes a get stream is
+bound to (`GetStreamState::Source`). -/
+inductive GetStreamSource where
+  | bytes
+  | stagedBytes
+  | spill
+  | chain
+  deriving DecidableEq, Inhabited
+
+/-- A get stream's state (08 section 4): the binding made
+at open — one of the visible value's four homes — plus the
+forward cursor. Nothing is pinned and no latch is held
+between calls; the transaction's own liveness is the pin
+(08 section 4.3). The C++ state borrows the transaction's
+TxState; the port's handle carries the Tx beside this
+state, which is the same tie. -/
+structure GetStreamState where
+  /-- The slot identity token, minted at open (see
+  `mintStreamOwner`). -/
+  owner : StreamOwner
+  /-- True while the stream holds the transaction's stream
+  slot and has not been closed. The terminal transitions
+  clear the slot (through the owner token — see
+  `readStreamLive`); every method consults it first. -/
+  «open» : Bool := true
+  /-- The bound value's total length, fixed at open. -/
+  size : UInt64 := 0
+  /-- Bytes served so far. -/
+  served : UInt64 := 0
+  source : GetStreamSource := .bytes
+  /-- `bytes` source: the value's bytes, copied out at open
+  (an inline value — a cell's or a batch record's stored
+  bytes). -/
+  bytes : ByteArray := ByteArray.empty
+  /-- `stagedBytes` source: the unapplied staged entry
+  whose memory copy is served in place (08 section 4.1).
+  The index is stable for the stream's life: staged
+  entries are never erased except a just-staged delete
+  discarding itself (always the last entry), and the bound
+  entry applies only on the commit path, which closes read
+  streams before its apply phase. -/
+  stagedIndex : Nat := 0
+  /-- `spill` source: the staged entry's spill record,
+  served by sequential pread at increasing offsets. -/
+  spillRef : SpillReference := {}
+  /-- `chain` source: the value's overflow chain, served
+  through the streaming strict reader (a committed
+  version's chain, or a chain-resident staged entry's). -/
+  reader : Option ChainReader := none
+  /-- The fixed stream-state charge of 07 section 2. -/
+  charge : MemoryCharge := {}
+
+/-- The `Type` parts of an opened get stream: everything
+`Tx.streamGet`'s IO phase produces (see `PutStreamParts`). -/
+structure GetStreamParts where
+  state : IO.Ref GetStreamState
+
+/-- A streamed read of the value visible to the owning
+transaction (C++ `GetStream`): the transaction plus the
+stream state. Move-only in the C++; the port's counterpart
+of the destructor is `GetStream.destroy`, called
+explicitly. -/
+structure GetStream where
+  tx : Tx
+  state : IO.Ref GetStreamState
+
+-- ------------------------------------------------------------------
+-- The open (Tx::stream_get)
+-- ------------------------------------------------------------------
+
+namespace Tx
+
+/-- `Tx::stream_get`: opens a streamed read of the value
+visible to this transaction for `key`. Resolution is
+exactly `get`'s (08 section 4.1): the transaction's own
+staged writes first, and only when no unapplied staged
+entry decides the key, the snapshot walk — made here, at
+open, and never revisited. A staged Delete, and a key with
+no visible version, answer `NotFound` with no stream
+created and the slot never claimed; the transaction
+continues either way, as with `get`. A storage failure in
+the resolution aborts the transaction, as `get`'s does. -/
+def streamGet (tx : Tx) (key : ByteArray) :
+    IO (Result GetStreamParts) := do
+  let db := tx.db
+  let stateRef := tx.state
+  match ← checkUsable db stateRef with
+  | .error e => return .error e
+  | .ok () => pure ()
+  match checkStreamOpen db (← stateRef.get) key with
+  | .error e => return .error e
+  | .ok () => pure ()
+  let mut source : GetStreamSource := .bytes
+  let mut size : UInt64 := 0
+  let mut bytes : ByteArray := ByteArray.empty
+  let mut stagedIndex : Nat := 0
+  let mut spillRef : SpillReference := {}
+  let mut reader : Option ChainReader := none
+  let mut bound := false
+  match ← findLatestStaged stateRef key with
+  | .error e =>
+    let _ ← tx.abortTransaction
+    return .error e
+  | .ok latest =>
+    if let some index := latest then
+      let entry := (← stateRef.get).stagedWrites[index]!
+      if !entry.applied then
+        if entry.kind = .delete then
+          return .error { error := .notFound }
+        if let some head := entry.valueChainHead then
+          source := .chain
+          reader := some (← ChainReader.new db.treeDb.chainDb
+            head entry.valueChainLength kChainKindValue)
+          size := entry.valueChainLength
+        else if let some r := entry.valueRef then
+          source := .spill
+          spillRef := r
+          size := r.valueLength
+        else
+          source := .stagedBytes
+          stagedIndex := index
+          size := entry.value.size.toUInt64
+        bound := true
+  if !bound then
+    let s ← stateRef.get
+    match ← db.versionStore.resolve s.id s.snapshot key with
+    | .error e =>
+      let _ ← tx.abortTransaction
+      return .error e
+    | .ok none => return .error { error := .notFound }
+    | .ok (some visible) =>
+      size := visible.totalLength
+      if visible.chainHead == 0 then
+        source := .bytes
+        bytes := visible.stored
+      else
+        source := .chain
+        reader := some (← ChainReader.new db.treeDb.chainDb
+          visible.chainHead visible.totalLength
+          kChainKindValue)
+  let owner ← mintStreamOwner
+  let charge ← db.budget.charge kReadStreamChargeBytes
+  let streamRef ← IO.mkRef
+    { owner, size, source, bytes, stagedIndex, spillRef,
+      reader, charge : GetStreamState }
+  stateRef.modify fun s =>
+    { s with streamSlot := { kind := .get, owner := some owner } }
+  return .ok { state := streamRef }
+
+end Tx
+
+-- ------------------------------------------------------------------
+-- The get stream's operations (GetStream methods)
+-- ------------------------------------------------------------------
+
+namespace GetStream
+
+/-- Assembles the stream handle from `Tx.streamGet`'s
+parts. -/
+def ofParts (tx : Tx) (parts : GetStreamParts) : GetStream :=
+  { tx := tx, state := parts.state }
+
+/-- The visible version's total value length, fixed when
+the stream opened. The C++ accessor consults nothing but
+the state — no liveness check — and neither does this. -/
+def size (gs : GetStream) : IO UInt64 := do
+  return (← gs.state.get).size
+
+/-- Serves the next bytes of the value: up to `dstSize`
+bytes, fewer at the value's end, and an empty array once
+the value is exhausted. There is no way to move
+backwards. (The C++ fills a caller span and returns the
+count copied; the port returns the bytes themselves, whose
+size is that count.) An empty request is a no-op success.
+The bytes pass through the call: a transient operation
+copy, charged while it runs (08 section 6.1). A
+storage-class failure aborts the transaction before the
+error is returned (08 sections 2.5 and 4.4). -/
+def read (gs : GetStream) (dstSize : Nat) :
+    IO (Result ByteArray) := do
+  let st ← gs.state.get
+  let s ← gs.tx.state.get
+  if !readStreamLive st.«open» st.owner s then
+    return .error { error := .txNotActive }
+  if dstSize == 0 then return .ok ByteArray.empty
+  let db := gs.tx.db
+  let stateRef := gs.tx.state
+  let hold ← db.budget.charge dstSize.toUInt64
+  -- The serving match yields its result as the inner do
+  -- block's value (a `return` there would leave the
+  -- function, skipping the discharge below — the C++ hold
+  -- is an RAII guard, released on every exit).
+  let result : Result ByteArray ← do
+    match st.source with
+    | .bytes | .stagedBytes =>
+      let bytes ←
+        if st.source = .bytes then
+          pure st.bytes
+        else
+          pure (← stateRef.get).stagedWrites[st.stagedIndex]!.value
+      let n := min dstSize (bytes.size - st.served.toNat)
+      let out :=
+        bytes.extract st.served.toNat (st.served.toNat + n)
+      gs.state.modify fun x =>
+        { x with served := x.served + n.toUInt64 }
+      pure (.ok out)
+    | .spill =>
+      let remaining := st.size - st.served
+      let n := min dstSize remaining.toNat
+      if n == 0 then
+        pure (.ok ByteArray.empty)
+      else
+        match (← stateRef.get).spillFile with
+        | none =>
+          let _ ← gs.tx.abortTransaction
+          pure (.error { error := .io })
+        | some sf =>
+          match ← sf.readValueAt st.spillRef st.served n with
+          | .error e =>
+            let _ ← gs.tx.abortTransaction
+            pure (.error e)
+          | .ok out =>
+            gs.state.modify fun x =>
+              { x with served := x.served + n.toUInt64 }
+            pure (.ok out)
+    | .chain =>
+      match st.reader with
+      | none => pure (.ok ByteArray.empty)  -- unreachable
+      | some reader =>
+        match ← reader.read dstSize with
+        | .error e =>
+          let _ ← gs.tx.abortTransaction
+          pure (.error e)
+        | .ok out =>
+          gs.state.modify fun x =>
+            { x with served := x.served + out.size.toUInt64 }
+          pure (.ok out)
+  let _ ← db.budget.discharge hold
+  return result
+
+/-- Releases the transaction's stream slot early.
+Idempotent; `destroy` does the same. Infallible and silent
+at any point, including mid-value: abandoning a read
+leaves nothing behind (08 section 4.4). -/
+def close (gs : GetStream) : IO Unit := do
+  let st ← gs.state.get
+  if !st.«open» then return
+  gs.state.modify fun s => { s with «open» := false }
+  gs.tx.state.modify fun s =>
+    TxState.releaseStreamSlot s st.owner
+
+/-- The destructor's counterpart (~GetStream): closes the
+stream, silently; the stream state's fixed charge is then
+released, as the C++ state's RAII charge is when the state
+object is destroyed. -/
+def destroy (gs : GetStream) : IO Unit := do
+  gs.close
+  let st ← gs.state.get
+  let _ ← gs.tx.db.budget.discharge st.charge
+  gs.state.modify fun s =>
+    { s with charge := MemoryCharge.discharged }
+
+end GetStream
+
+-- ------------------------------------------------------------------
+-- The scan stream's state (src/core/stream_state.hpp)
+-- ------------------------------------------------------------------
+
+/-- One byte-string source of a scan entry — its key or its
+value (08 section 5.2) — served sequentially from wherever
+the string lives, never assembled whole: held head bytes
+(the whole string when short, or a chained key's stored
+prefix), an optional remainder chain behind them, a spill
+record read by pread, or a staged entry's memory copy. -/
+structure ScanByteSource where
+  total : UInt64 := 0
+  served : UInt64 := 0
+  head : ByteArray := ByteArray.empty
+  /-- The remainder after `head`, when the string is
+  chained. -/
+  rest : Option ChainReader := none
+  /-- The spill record, when the string is spill-resident. -/
+  spill : Option SpillReference := none
+  /-- The spill record's key, not its value. -/
+  spillIsKey : Bool := false
+  /-- A staged entry whose memory-resident value is served
+  in place (values only; a staged key is copied into `head`
+  or served through its spill record). -/
+  stagedValue : Option Nat := none
+
+/-- A scan stream's cursor: the last returned entry's key,
+in whichever form that key already has (08 section 5.1) —
+its bytes when they are memory-resident, a key descriptor
+when the key is chained, or the staged entry's spill
+reference when the key is spill-resident. Exactly one form
+is engaged when `has` is true: `spill` set, else
+`chainHead != 0` (descriptor), else `bytes`. -/
+structure ScanLocator where
+  has : Bool := false
+  bytes : ByteArray := ByteArray.empty
+  /-- Descriptor form: the stored prefix. -/
+  «prefix» : ByteArray := ByteArray.empty
+  totalLength : UInt64 := 0
+  chainHead : PageId := 0
+  spill : Option SpillReference := none
+
+/-- One entry of a scan stream's frozen overlay: the latest
+unapplied staged entry for one in-range key, its key
+materialised exactly once, at open. -/
+structure ScanOverlayEntry where
+  key : ByteArray
+  /-- Into the transaction's staged writes. -/
+  index : Nat
+  deriving Inhabited
+
+/-- A scan stream's state (08 section 5): the bounds, the
+operation ticket held for the stream's whole life, the
+frozen overlay set, the cursor (a key, never a page), and
+the current entry's two byte sources. The C++ state's
+`ticket` is the DbInner OpTicket object; the port holds
+the ticket's number, taken through `TreeDb.beginOpTicket`
+at open and returned through `TreeDb.endOpTicket` at
+close — `none` once returned. -/
+structure ScanStreamState where
+  /-- The slot identity token, minted at open (see
+  `mintStreamOwner`). -/
+  owner : StreamOwner
+  «open» : Bool := true
+  /-- `next` has returned false. -/
+  finished : Bool := false
+  /-- The bounds as given (empty = unbounded, as in
+  scan_range). -/
+  start : ByteArray := ByteArray.empty
+  finish : ByteArray := ByteArray.empty
+  /-- The operation ticket of 01 section 5.1, held from
+  open until close: the stream's per-entry resolution
+  enters the version-batch walk across its whole life, and
+  batch pages are epoch-protected, not
+  snapshot-protected. -/
+  ticket : Option UInt64 := none
+  /-- The frozen overlay (08 section 5.1), in key order. -/
+  overlay : Array ScanOverlayEntry := #[]
+  /-- The first unconsumed overlay entry. -/
+  overlayCursor : Nat := 0
+  cursor : ScanLocator := {}
+  hasCurrent : Bool := false
+  keySource : ScanByteSource := {}
+  valueSource : ScanByteSource := {}
+  /-- The fixed stream-state charge of 07 section 2. -/
+  charge : MemoryCharge := {}
+
+/-- The `Type` parts of an opened scan stream: everything
+`Tx.streamScanRange`'s IO phase produces (see
+`PutStreamParts`). -/
+structure ScanStreamParts where
+  state : IO.Ref ScanStreamState
+
+/-- A streamed scan over a key range (C++ `ScanStream`):
+the transaction plus the stream state. Move-only in the
+C++; the port's counterpart of the destructor is
+`ScanStream.destroy`, called explicitly. -/
+structure ScanStream where
+  tx : Tx
+  state : IO.Ref ScanStreamState
+
+-- ------------------------------------------------------------------
+-- Scan stream machinery (tx.cpp's file-local helpers)
+-- ------------------------------------------------------------------
+
+/-- Materialises a scan stream's cursor key for one `next`
+call. The RETAINED locator stays in its bounded form (08
+section 5.1: bytes, descriptor, or spill reference); the
+full string is a transient operation copy of this call —
+the same materialisation the tree's own scan performs for
+every key it visits. -/
+private def scanCursorKey (tx : Tx) (cursor : ScanLocator) :
+    IO (Result ByteArray) := do
+  if let some r := cursor.spill then
+    match ← spillFileOf tx.state with
+    | .error e => return .error e
+    | .ok sf => sf.readKey r
+  else if cursor.chainHead != 0 then
+    tx.db.chains.materialise
+      { stored := cursor.«prefix»,
+        totalLength := cursor.totalLength,
+        chainHead := cursor.chainHead }
+  else
+    return .ok cursor.bytes
+
+/-- Positions a scan stream on a tree entry (08 section
+5.2): the cursor takes the key's descriptor form when the
+key is chained (from `headState` — a key's descriptor
+fields are the same on every cell of the key), its bytes
+otherwise; the entry's key source is the stored bytes plus
+the key chain's remainder, its value source the visible
+version's representation. -/
+private def scanPositionOnTree (tx : Tx)
+    (streamRef : IO.Ref ScanStreamState)
+    (hit : VersionStore.VisibleEntry) : IO (Result Unit) := do
+  let db := tx.db
+  match ← db.tree.headState hit.key with
+  | .error e => return .error e
+  | .ok hs =>
+    let mut cursor : ScanLocator := { has := true }
+    if hs.keyChainHead != 0 then
+      cursor := { cursor with
+        «prefix» := hs.keyStored,
+        totalLength := hs.keyLength,
+        chainHead := hs.keyChainHead }
+    else
+      cursor := { cursor with
+        bytes := hit.key,
+        totalLength := hit.key.size.toUInt64 }
+    let mut keySource : ScanByteSource :=
+      { total := hs.keyLength, head := hs.keyStored }
+    if hs.keyChainHead != 0 then
+      keySource := { keySource with
+        rest := some (← ChainReader.new db.treeDb.chainDb
+          hs.keyChainHead
+          (hs.keyLength - hs.keyStored.size.toUInt64)
+          kChainKindKey) }
+    let mut valueSource : ScanByteSource :=
+      { total := hit.value.totalLength }
+    if hit.value.chainHead == 0 then
+      valueSource := { valueSource with head := hit.value.stored }
+    else
+      valueSource := { valueSource with
+        rest := some (← ChainReader.new db.treeDb.chainDb
+          hit.value.chainHead hit.value.totalLength
+          kChainKindValue) }
+    streamRef.modify fun s =>
+      { s with cursor := cursor, keySource := keySource, valueSource := valueSource, hasCurrent := true }
+    return .ok ()
+
+/-- Positions a scan stream on a frozen-overlay entry (a
+staged Put; deletes never position). Infallible: every
+payload home serves lazily, at read time. -/
+private def scanPositionOnOverlay (tx : Tx)
+    (streamRef : IO.Ref ScanStreamState) (index : Nat) :
+    IO Unit := do
+  let db := tx.db
+  let entry := (← tx.state.get).stagedWrites[index]!
+  let mut cursor : ScanLocator := { has := true }
+  let mut keySource : ScanByteSource := {}
+  if let some r := entry.keyRef then
+    cursor := { cursor with spill := some r }
+    keySource := { spill := some r, spillIsKey := true,
+                   total := r.keyLength }
+  else
+    cursor := { cursor with bytes := entry.key }
+    keySource := { head := entry.key,
+                   total := entry.key.size.toUInt64 }
+  let mut valueSource : ScanByteSource := {}
+  if let some head := entry.valueChainHead then
+    valueSource :=
+      { total := entry.valueChainLength,
+        rest := some (← ChainReader.new db.treeDb.chainDb
+          head entry.valueChainLength kChainKindValue) }
+  else if let some r := entry.valueRef then
+    valueSource := { total := r.valueLength, spill := some r }
+  else
+    valueSource :=
+      { total := entry.value.size.toUInt64,
+        stagedValue := some index }
+  streamRef.modify fun s =>
+    { s with cursor := cursor, keySource := keySource, valueSource := valueSource, hasCurrent := true }
+
+/-- Serves the next bytes of one scan byte source (08
+section 5.2): the spill record by sequential pread, the
+held head bytes, a staged entry's memory copy in place, or
+the remainder chain through its reader — in that
+composition, which is exactly the order the string's bytes
+live in. Returns the bytes served (whose size is the C++
+count) and the source with its cursor advanced; the
+remainder reader's own progress is in its state. -/
+private def scanServe (tx : Tx) (src : ScanByteSource)
+    (dstSize : Nat) :
+    IO (Result (ByteArray × ScanByteSource)) := do
+  if dstSize == 0 then return .ok (ByteArray.empty, src)
+  if let some r := src.spill then
+    let remaining := src.total - src.served
+    let n := min dstSize remaining.toNat
+    if n == 0 then return .ok (ByteArray.empty, src)
+    match (← tx.state.get).spillFile with
+    | none => return .error { error := .io }
+    | some sf =>
+      match ← (if src.spillIsKey then
+          sf.readKeyAt r src.served n
+        else
+          sf.readValueAt r src.served n) with
+      | .error e => return .error e
+      | .ok out =>
+        return .ok (out,
+          { src with served := src.served + n.toUInt64 })
+  let mut source := src
+  let mut out := ByteArray.empty
+  let mut room := dstSize
+  if source.served < source.head.size.toUInt64 then
+    let n :=
+      min room (source.head.size - source.served.toNat)
+    out := out ++ source.head.extract source.served.toNat
+      (source.served.toNat + n)
+    source := { source with served := source.served + n.toUInt64 }
+    room := room - n
+    if room == 0 then return .ok (out, source)
+  if let some index := source.stagedValue then
+    let value := (← tx.state.get).stagedWrites[index]!.value
+    let offset := source.served.toNat
+    let n := min room (value.size - offset)
+    out := out ++ value.extract offset (offset + n)
+    source := { source with served := source.served + n.toUInt64 }
+    return .ok (out, source)
+  if let some reader := source.rest then
+    match ← reader.read room with
+    | .error e => return .error e
+    | .ok bytes =>
+      out := out ++ bytes
+      source :=
+        { source with served := source.served + bytes.size.toUInt64 }
+      return .ok (out, source)
+  return .ok (out, source)
+
+/-- Returns the scan stream's operation ticket, if it still
+holds one. The C++ returns it inside `discard_open_stream`
+(through the slot's owner pointer) as well as in `close`;
+the port's discard takes the slot only, so the port
+returns it here — at `close` / `destroy`, and on the first
+stream call that observes the discard (see
+`readStreamLive`). The ticket's protection therefore
+extends, never shrinks, relative to the C++. -/
+private def releaseScanTicket (ss : ScanStream) : IO Unit := do
+  let st ← ss.state.get
+  if let some n := st.ticket then
+    ss.state.modify fun s => { s with ticket := none }
+    ss.tx.db.treeDb.endOpTicket n
+
+-- ------------------------------------------------------------------
+-- The open (Tx::stream_scan_range)
+-- ------------------------------------------------------------------
+
+namespace Tx
+
+/-- `Tx::stream_scan_range`: opens a streamed scan over
+[start, finish). The bounds follow scan_range's
+conventions exactly (08 section 1.3), plus the configured
+limit the design names for the stream opens: an oversized
+bound is KeyTooLarge. The frozen overlay — the latest
+unapplied staged entry per in-range key, as of this
+moment, each key materialised this once — is built before
+the slot is claimed; a failure building it is a storage
+error in an operation that has already begun resolving
+state, and aborts, as a failed overlay inside scan_range
+does. The operation ticket is taken at open and held for
+the stream's whole life (08 section 5.1). -/
+def streamScanRange (tx : Tx) (start finish : ByteArray) :
+    IO (Result ScanStreamParts) := do
+  let db := tx.db
+  let stateRef := tx.state
+  match ← checkUsable db stateRef with
+  | .error e => return .error e
+  | .ok () => pure ()
+  if start.size.toUInt64 > db.config.storage_max_key_bytes ||
+      finish.size.toUInt64 > db.config.storage_max_key_bytes then
+    return .error { error := .keyTooLarge }
+  match validateKeyArg start true with
+  | .error e => return .error e
+  | .ok () => pure ()
+  match validateKeyArg finish true with
+  | .error e => return .error e
+  | .ok () => pure ()
+  if (← stateRef.get).streamSlot.kind != .empty then
+    return .error { error := .invalidArgument }
+  let mut overlay : Array ScanOverlayEntry := #[]
+  match ← latestUnappliedIndices stateRef with
+  | .error e =>
+    let _ ← tx.abortTransaction
+    return .error e
+  | .ok indices =>
+    for index in indices do
+      let entry := (← stateRef.get).stagedWrites[index]!
+      let mut inRange := false
+      if let some r := entry.keyRef then
+        match ← spillFileOf stateRef with
+        | .error e =>
+          let _ ← tx.abortTransaction
+          return .error e
+        | .ok sf =>
+          let mut lowOk := start.isEmpty
+          let mut highOk := finish.isEmpty
+          if !lowOk then
+            match ← sf.keyCompare r start with
+            | .error e =>
+              let _ ← tx.abortTransaction
+              return .error e
+            | .ok cmp => lowOk := cmp >= 0
+          if !highOk then
+            match ← sf.keyCompare r finish with
+            | .error e =>
+              let _ ← tx.abortTransaction
+              return .error e
+            | .ok cmp => highOk := cmp < 0
+          inRange := lowOk && highOk
+      else
+        inRange :=
+          (start.isEmpty || byteCompare entry.key start >= 0) &&
+          (finish.isEmpty || byteCompare entry.key finish < 0)
+      if inRange then
+        match ← stagedKeyMaterialise stateRef entry with
+        | .error e =>
+          let _ ← tx.abortTransaction
+          return .error e
+        | .ok key => overlay := overlay.push { key, index }
+  let sortedOverlay :=
+    overlay.qsort fun a b => byteCompare a.key b.key < 0
+  let owner ← mintStreamOwner
+  let ticket ← db.treeDb.beginOpTicket
+  let charge ← db.budget.charge kReadStreamChargeBytes
+  let streamRef ← IO.mkRef
+    { owner, start, finish, ticket := some ticket,
+      overlay := sortedOverlay, charge : ScanStreamState }
+  stateRef.modify fun s =>
+    { s with streamSlot :=
+      { kind := .scan, scanStart := start, scanEnd := finish,
+        owner := some owner } }
+  return .ok { state := streamRef }
+
+end Tx
+
+-- ------------------------------------------------------------------
+-- The scan stream's operations (ScanStream methods)
+-- ------------------------------------------------------------------
+
+namespace ScanStream
+
+/-- Assembles the stream handle from
+`Tx.streamScanRange`'s parts. -/
+def ofParts (tx : Tx) (parts : ScanStreamParts) : ScanStream :=
+  { tx := tx, state := parts.state }
+
+/-- Advances to the next entry of the range; `true` when
+the stream is now positioned on an entry, `false` at the
+end of the range. Advancing discards the previous entry:
+the key/value readers then serve the new entry from its
+first byte. Calling again after `false` returns `false`
+again. The merge of 08 section 5.1 runs over two sorted
+streams — the tree walk and the frozen overlay — picking
+the smaller candidate key each round; an overlay entry
+decides its key against the tree's (a Put replaces, a
+Delete hides), and a Delete with no entry to position on
+simply raises the floor past its key. A storage-class
+failure aborts the transaction (08 section 5.3). -/
+def next (ss : ScanStream) : IO (Result Bool) := do
+  let st ← ss.state.get
+  let s ← ss.tx.state.get
+  if !readStreamLive st.«open» st.owner s then
+    releaseScanTicket ss
+    return .error { error := .txNotActive }
+  if st.finished then return .ok false
+  ss.state.modify fun x => { x with hasCurrent := false }
+  let db := ss.tx.db
+  let stateRef := ss.tx.state
+  -- The search floor for this call: the cursor key (the
+  -- first call seeks from the range start instead).
+  let mut floor : ByteArray := st.start
+  let mut excludeFloor := false
+  if st.cursor.has then
+    match ← scanCursorKey ss.tx st.cursor with
+    | .error e =>
+      let _ ← ss.tx.abortTransaction
+      return .error e
+    | .ok key =>
+      floor := key
+      excludeFloor := true
+  let mut outcome : Option (Result Bool) := none
+  while outcome.isNone do
+    -- The next overlay candidate: the frozen overlay is
+    -- key-sorted (built at open, each key materialised
+    -- once there), and its cursor advances monotonically —
+    -- past every entry the floor has passed, and past each
+    -- entry this call consumes — so the candidate is
+    -- simply the entry at the cursor. (On the first call
+    -- the floor is the range start and every overlay key
+    -- is at or past it, by the open's range filter.)
+    let st ← ss.state.get
+    let mut cursor := st.overlayCursor
+    let mut advancing := true
+    while advancing && cursor < st.overlay.size do
+      let key := st.overlay[cursor]!.key
+      if (if excludeFloor then byteCompare key floor <= 0
+          else byteCompare key floor < 0) then
+        cursor := cursor + 1
+      else
+        advancing := false
+    if cursor != st.overlayCursor then
+      ss.state.modify fun x => { x with overlayCursor := cursor }
+    let overlayEntry : Option ScanOverlayEntry :=
+      if cursor < st.overlay.size then
+        some st.overlay[cursor]!
+      else
+        none
+    let s ← stateRef.get
+    match ← db.versionStore.scanFirstVisible s.id s.snapshot
+        floor excludeFloor st.finish with
+    | .error e =>
+      let _ ← ss.tx.abortTransaction
+      outcome := some (.error e)
+    | .ok hit =>
+      let treeWins : Bool :=
+        match hit, overlayEntry with
+        | some h, some oe => byteCompare h.key oe.key < 0
+        | some _, none => true
+        | _, _ => false
+      if hit.isNone && overlayEntry.isNone then
+        ss.state.modify fun x => { x with finished := true }
+        outcome := some (.ok false)
+      else if treeWins then
+        match ← scanPositionOnTree ss.tx ss.state hit.get! with
+        | .error e =>
+          let _ ← ss.tx.abortTransaction
+          outcome := some (.error e)
+        | .ok () => outcome := some (.ok true)
+      else
+        -- The overlay decides this key (it is the smaller
+        -- candidate, or it ties the tree's). The entry is
+        -- consumed either way: a Delete raises the floor
+        -- past its key and the merge continues; a Put
+        -- positions the stream on it.
+        let oe := overlayEntry.get!
+        ss.state.modify fun x =>
+          { x with overlayCursor := cursor + 1 }
+        let entry := (← stateRef.get).stagedWrites[oe.index]!
+        if entry.kind = .delete then
+          floor := oe.key
+          excludeFloor := true
+        else
+          scanPositionOnOverlay ss.tx ss.state oe.index
+          outcome := some (.ok true)
+  return outcome.get!
+
+/-- The current entry's key length. Fails with
+InvalidArgument when there is no current entry (before the
+first `next`, or after it returned false), and with
+TxNotActive once the stream is closed or discarded. -/
+def keySize (ss : ScanStream) : IO (Result UInt64) := do
+  let st ← ss.state.get
+  let s ← ss.tx.state.get
+  if !readStreamLive st.«open» st.owner s then
+    releaseScanTicket ss
+    return .error { error := .txNotActive }
+  if !st.hasCurrent then
+    return .error { error := .invalidArgument }
+  return .ok st.keySource.total
+
+/-- The current entry's value length; the same failure
+rules as `keySize`. -/
+def valueSize (ss : ScanStream) : IO (Result UInt64) := do
+  let st ← ss.state.get
+  let s ← ss.tx.state.get
+  if !readStreamLive st.«open» st.owner s then
+    releaseScanTicket ss
+    return .error { error := .txNotActive }
+  if !st.hasCurrent then
+    return .error { error := .invalidArgument }
+  return .ok st.valueSource.total
+
+/-- Serves the next bytes of the current entry's key: up
+to `dstSize` bytes, fewer at the key's end, and an empty
+array once the key is exhausted. (The C++ fills a caller
+span and returns the count copied; the port returns the
+bytes themselves, whose size is that count.) Fails with
+InvalidArgument when there is no current entry. A
+storage-class failure aborts the transaction (08 section
+5.3). -/
+def readKey (ss : ScanStream) (dstSize : Nat) :
+    IO (Result ByteArray) := do
+  let st ← ss.state.get
+  let s ← ss.tx.state.get
+  if !readStreamLive st.«open» st.owner s then
+    releaseScanTicket ss
+    return .error { error := .txNotActive }
+  if !st.hasCurrent then
+    return .error { error := .invalidArgument }
+  match ← scanServe ss.tx st.keySource dstSize with
+  | .error e =>
+    let _ ← ss.tx.abortTransaction
+    return .error e
+  | .ok (out, source) =>
+    ss.state.modify fun x => { x with keySource := source }
+    return .ok out
+
+/-- Serves the next bytes of the current entry's value,
+with `readKey`'s contract and failure rules. The two
+readers are independent; each entry starts both at 0. -/
+def readValue (ss : ScanStream) (dstSize : Nat) :
+    IO (Result ByteArray) := do
+  let st ← ss.state.get
+  let s ← ss.tx.state.get
+  if !readStreamLive st.«open» st.owner s then
+    releaseScanTicket ss
+    return .error { error := .txNotActive }
+  if !st.hasCurrent then
+    return .error { error := .invalidArgument }
+  match ← scanServe ss.tx st.valueSource dstSize with
+  | .error e =>
+    let _ ← ss.tx.abortTransaction
+    return .error e
+  | .ok (out, source) =>
+    ss.state.modify fun x => { x with valueSource := source }
+    return .ok out
+
+/-- Releases the stream's operation ticket and the
+transaction's stream slot. Idempotent; `destroy` does the
+same. Infallible and silent at any point, including before
+the first `next` and mid-entry (08 section 5.3). -/
+def close (ss : ScanStream) : IO Unit := do
+  let st ← ss.state.get
+  if !st.«open» then return
+  ss.state.modify fun s => { s with «open» := false }
+  releaseScanTicket ss
+  ss.tx.state.modify fun s =>
+    TxState.releaseStreamSlot s st.owner
+
+/-- The destructor's counterpart (~ScanStream): closes
+the stream, silently; the stream state's fixed charge is
+then released, as the C++ state's RAII charge is when the
+state object is destroyed. -/
+def destroy (ss : ScanStream) : IO Unit := do
+  ss.close
+  let st ← ss.state.get
+  let _ ← ss.tx.db.budget.discharge st.charge
+  ss.state.modify fun s =>
+    { s with charge := MemoryCharge.discharged }
+
+end ScanStream
 
 end JomoDB

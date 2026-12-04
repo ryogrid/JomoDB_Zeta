@@ -380,7 +380,7 @@ run: staging code that spilled an entry always has one. The
 `none` case is unreachable on those paths; it answers the
 spill layer's own failure shape (`Error.io`, empty
 os_error). -/
-private def spillFileOf (stateRef : IO.Ref TxState) :
+def spillFileOf (stateRef : IO.Ref TxState) :
     IO (Result SpillFile) := do
   match (← stateRef.get).spillFile with
   | some sf => return .ok sf
@@ -485,7 +485,7 @@ where an operation needs the key bytes in hand (commit-time
 application, scan merging) — the transient copy is the
 caller's, charged there as an operation copy (07 section
 2). -/
-private def stagedKeyMaterialise (stateRef : IO.Ref TxState)
+def stagedKeyMaterialise (stateRef : IO.Ref TxState)
     (entry : StagedWrite) : IO (Result ByteArray) := do
   match entry.keyRef with
   | none => return .ok entry.key
@@ -499,7 +499,7 @@ entry, by staged index of that latest entry: the overlay
 computation of 07 section 7.2, shared by
 `overlayStagedEntries` below and (in Phase 8) by the scan
 stream's frozen overlay. -/
-private def latestUnappliedIndices (stateRef : IO.Ref TxState) :
+def latestUnappliedIndices (stateRef : IO.Ref TxState) :
     IO (Result (Array Nat)) := do
   let s ← stateRef.get
   let mut latest : Array Nat := #[]

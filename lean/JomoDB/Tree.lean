@@ -99,7 +99,9 @@ will supply this record from its own state — the allocator is
 `swap_root_page_id`, the ticket scope its `begin_op_ticket`
 (the RAII ticket becomes a scope combinator: every public tree
 operation runs its whole body inside it, and operations nest
-freely, as the C++ tickets do), the quarantine pair its
+freely, as the C++ tickets do — with the raw begin/end pair
+beside it for the one holder that outlives a call, the scan
+stream), the quarantine pair its
 `op_tickets_issued` / `note_page_quarantined`. -/
 structure TreeDb where
   /-- The chain layer's DbInner slice; the tree's
@@ -125,6 +127,19 @@ structure TreeDb where
   taken before the wrapped operation runs and returned on
   every exit path (design-mvcc/05 section 5.3). -/
   withOpTicket : {α : Type} → IO α → IO α
+  /-- `DbInner::begin_op_ticket` in its raw begin/end form:
+  takes the numbered ticket a LONG-LIVED operation holds
+  across calls. The one such holder is the scan stream of
+  design-mvcc/08 section 5.1, whose version-batch walk is
+  spread over its whole life, so the scope combinator above
+  cannot express it; the returned number is the ticket's
+  identity, and `endOpTicket` returns it. Phase 9's DbInner
+  implements the scope over this same pair. -/
+  beginOpTicket : IO UInt64
+  /-- Returns a ticket taken by `beginOpTicket` (the C++
+  `OpTicket`'s destructor, and its assignment from a
+  default ticket). -/
+  endOpTicket : UInt64 → IO Unit
   /-- `DbInner::op_tickets_issued`: the epoch counter's
   current value — the release point a batch copy records for
   the old batch's pages. -/

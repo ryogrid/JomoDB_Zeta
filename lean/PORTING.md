@@ -821,3 +821,32 @@ Deviations and notes:
   (`pageCreated`) as a function value, the OverflowChains
   precedent; it is the only sink operation the writer
   calls, so no sink type is named in its state.
+  (6) The read paths land in the same module:
+  `ChainReader` (deferred here from the overflow task,
+  beside the `ChainWriter`), `GetStreamState` /
+  `ScanStreamState`, the `GetStream` / `ScanStream`
+  handles, and `Tx.streamGet` / `Tx.streamScanRange`.
+  `GetStream.read` and the scan stream's `read_key` /
+  `read_value` take a byte count and return a fresh
+  `ByteArray` whose size is the count the C++ returns
+  (the C++ fills a caller-owned span); the get stream's
+  transient-copy charge is on the requested size, as in
+  the C++. `GetStream.size` consults nothing but the
+  state — no liveness check — as in the C++.
+  (7) The scan stream's operation ticket: the C++ ticket
+  is an RAII object held from open to close, and the
+  scope combinator `TreeDb.withOpTicket` cannot express a
+  hold across calls, so `TreeDb` gains the raw begin/end
+  pair (`beginOpTicket` / `endOpTicket`) beside it and the
+  scan state holds the ticket's number. The C++ also
+  returns the ticket inside `discard_open_stream`, through
+  the slot's owner pointer; the port's discard takes the
+  slot only (see (1)), so the port returns the ticket at
+  `close` / `destroy` and on the first stream call that
+  observes the discard — the ticket's epoch protection
+  therefore extends, never shrinks, relative to the C++.
+  (8) Three more Tx.lean helpers were de-privatized for
+  the read paths (visibility only, as in (2)): the
+  spill-file accessor, the staged-key materialisation,
+  and the latest-unapplied-indices computation the frozen
+  overlay is built from.
