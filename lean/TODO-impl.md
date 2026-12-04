@@ -98,7 +98,7 @@ with `lake exe jomodb-test` once Phase 10 lands the harness.
 
 ## Phase 9 — assembly
 
-- [ ] DbInner — composition: allocator, registries, subsystem wiring
+- [x] DbInner — composition: allocator, registries, subsystem wiring
       (`src/core/db_inner.hpp/.cpp`)
 - [ ] Open — create / open-existing / recovery dispatch
       (`src/core/jomodb.cpp`, `Db::open`)

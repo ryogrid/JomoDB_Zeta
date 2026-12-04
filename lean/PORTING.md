@@ -850,3 +850,71 @@ Deviations and notes:
   spill-file accessor, the staged-key materialisation,
   and the latest-unapplied-indices computation the frozen
   overlay is built from.
+
+- DbInner (`JomoDB/Db.lean`): the composition root —
+  subsystem handles, the per-group mutexes, the compound
+  state (meta page + current-copy marker, the ATT, the
+  status table with its commit sequence and the aborted-drop
+  deferrals, the registry, the in-flight op tickets, the
+  quarantine map, the termination flags) in one `IO.Ref`
+  behind those mutexes, and the C++ atomics as separate
+  `IO.Ref`s (`IO.Ref.modifyGet` plays `fetch_add`). It owns
+  the page allocator, root management, meta publishing, the
+  append funnel with its scheduler workload notification,
+  the FSM rebuild/correction walk, the checkpoint entry
+  points, the close/shutdown protocols, and the scheduler's
+  three built-in task registrations. Deviations:
+  (1) The C++ statics `create` / `open_existing` and their
+  file-local helpers (`write_fresh_database`,
+  `check_options`, `defaults_loaded`, the section 6.5
+  ladder) live in `Open.lean` (the next task), not here,
+  though the C++ keeps them in db_inner.cpp; `DbInner.new`
+  is the constructor-side assembly both paths call once the
+  meta content, log start and TxId seed are known.
+  (2) There is no destructor: `close` is explicit, and a
+  successful `shutdown` sets the close-attempted flag so a
+  later `close` is the no-op the C++ gets from its
+  destructor's idempotence.
+  (3) The registry is an array of (TxId, state ref) pairs
+  rather than the C++'s set of `TxState*`: the port's
+  registration signature (fixed by the Tx task) passes the
+  ID with the state, and IDs are unique.
+  (4) The abort pass (`forceRollbackAll`, and shutdown's
+  step 1b) assembles `Tx` handles over the registered state
+  refs with a FRESH claim mutex per pass, because the
+  registry stores no handle. The claim flag itself lives in
+  the state, so exactly-once still holds among callers
+  sharing one handle; the residual difference is the
+  get/set window between two claimers holding DIFFERENT
+  mutexes over the same state — the C++'s per-state atomic
+  exchange has no such window. (In practice the pass runs
+  under the close mutex, and a user thread aborting the
+  same transaction concurrently is the only second claimer.)
+  (5) `fsmResolverFor` snapshots the status table once per
+  `noteTreePage` / `rebuildFsm` call and resolves against
+  the snapshot; the C++ locks and reads the live table on
+  every `status_of` call inside one entry computation. The
+  figures are hints either way (the free list is untouched
+  by the resolver, and vacuum re-judges collectability
+  fresh), so a snapshot can only shift which outcome a
+  racing publication is seen by — never a page's fate.
+  (6) The root latch is a plain `Std.BaseMutex`; the C++
+  uses a `std::shared_mutex` whose shared side the tree
+  layer's read paths take. Exclusion semantics are the
+  C++'s; read/read concurrency under the latch is not
+  reproduced.
+  (7) The meta state field is spelled `metaPage`: Lean
+  reserves `meta` (the same reason MetaPage.lean's
+  selection record uses that spelling).
+  (8) The five DbInner slices (`ChainDb`, `TreeDb`,
+  `CheckpointDb`, `RecoveryDb`, `TxDb`, `VacuumDb`) are
+  pure on-demand builders over the instance rather than
+  stored members: the records live in `Type 1` (a
+  `TreeDb.withOpTicket` quantifies over `Type`) while
+  `DbInner` is a `Type` structure of `IO` handles, the
+  same constraint that split `Tx.begin` (see the Tx
+  entry). Each call assembles a fresh record of the same
+  field values; the C++ constructs its facades the same
+  way at each use site (`OverflowChains(inner)`,
+  `run_checkpoint(*this, ...)`, `run_vacuum_round(*this,
+  ...)`).
