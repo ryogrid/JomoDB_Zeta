@@ -210,11 +210,11 @@ semantics is recorded here with its reason._
   and no-op rules of the setters, and the snapshot chunk
   splitting and completeness validation are the C++'s exactly.
   Two things are deferred, not deviated: `load_fsm_snapshot`,
-  the one function in the C++ file that touches the log, is
-  not ported yet — it needs `LogReader` / `LogRecord`, which
-  land in Phase 4, and the loader lands with them (the
-  byte-to-enum validation it applies to wire entries is
-  already here as `FsmKind.ofByte?` / `FsmState.ofByte?`);
+  the one function in the C++ file that touches the log,
+  needed `LogReader` / `LogRecord` and has now landed with
+  them in `JomoDB/LogManager.lean` (see the LogManager entry
+  below; the byte-to-enum validation it applies to wire
+  entries is here as `FsmKind.ofByte?` / `FsmState.ofByte?`);
   and the open-time rebuild itself — the reachability walk
   that corrects a loaded snapshot — is `DbInner::rebuild_fsm`
   in the C++ and lands with DbInner (Phase 9); this module
@@ -363,3 +363,50 @@ semantics is recorded here with its reason._
   `totalLength` offsets. `load_fsm_snapshot` — deferred in
   the FreeSpaceMap entry above — consumes that scanner and
   lands with the log manager as well.
+- LogManager (`JomoDB/LogManager.lean`): the segment scheme,
+  LSN arithmetic, append/flush/truncation rules and reader
+  validation are the C++'s exactly: records never straddle
+  segments (zero padding consumes LSNs), a record larger than
+  a segment is `InvalidArgument` and does not poison, the
+  first write/sync failure poisons with a sticky error whose
+  stored form carries the error code only (the C++
+  `poison_locked` drops the `os_error`; the constructor, by
+  contrast, latches the full `ErrorState` it met, as in the
+  C++), truncation unlinks whole segments below
+  min(bound, flushed) and never the current segment, and the
+  reader requires a contiguous segment run with every
+  non-final segment exactly full. The concurrency structure
+  is preserved, not simplified: the state sits in an `IO.Ref`
+  behind a `Std.BaseMutex` (append mutex), flushers and
+  truncators serialise on a second `Std.BaseMutex` taken
+  first (the C++ lock order), waits are
+  `Std.Condvar.waitUntil` on the append mutex, and the claim
+  discipline — at most one out-of-buffer write in flight,
+  performed with the append mutex released and reacquired
+  around the file write, `writtenLsn` advanced by max so the
+  watermark invariant holds at every instant — is step for
+  step the C++'s. Three surface notes: (1) directory
+  enumeration, existence checks and unlink use Lean core's
+  filesystem operations (`readDir`, `pathExists`,
+  `IO.FS.removeFile`) where the C++ uses `std::filesystem` —
+  neither goes through the POSIX shim, and a remove failure's
+  errno is recovered from the `IO.Error` where the runtime
+  exposes one; directory durability uses the shim's
+  `syncParentDir`, as in `File`. (2) The `Scanner` cursor
+  state sits in an `IO.Ref`, so `scannerFrom` is an IO action
+  where the C++ returns a plain value; the reader's segment
+  file cache is likewise an `IO.Ref` hash map, unsynchronised
+  exactly like the C++'s mutable map (recovery opens its
+  reader on a quiescent log). (3) `load_fsm_snapshot` lands
+  in this module rather than in `FreeSpaceMap.lean`: it is a
+  driver over the log scanner, both Lean module headers
+  recorded it as landing with the log manager, and placing it
+  here keeps the storage layer from importing the WAL layer
+  (the C++ has the same cross-layer reach —
+  `free_space_map.cpp` includes `wal/log_manager.hpp` "for
+  the loader only" — but Lean has no forward declarations to
+  soften it). Its semantics are the C++'s unchanged: `none`
+  on any shortfall, the chunk set collected until the final
+  chunk or the first non-chunk record, wire kind/state bytes
+  validated through `FsmKind.ofByte?` / `FsmState.ofByte?`,
+  and coverage beyond the meta page's `page_count` rejected.
