@@ -85,7 +85,7 @@ with `lake exe jomodb-test` once Phase 10 lands the harness.
 
 - [x] Scheduler — checkpoint / vacuum triggers
       (`src/scheduler/scheduler.hpp/.cpp`)
-- [ ] Vacuum — version garbage collection, batch collection,
+- [x] Vacuum — version garbage collection, batch collection,
       quarantine (`src/scheduler/vacuum.hpp/.cpp`)
 
 ## Phase 8 — streaming API

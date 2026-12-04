@@ -31,3 +31,4 @@ import JomoDB.Spill
 import JomoDB.LockManager
 import JomoDB.Tx
 import JomoDB.Scheduler
+import JomoDB.Vacuum

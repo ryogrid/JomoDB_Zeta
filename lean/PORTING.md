@@ -735,3 +735,38 @@ Deviations and notes:
   (6) The C++ destructor stops and joins the thread; the
   port has no destructor, so DbInner calls `stop`
   explicitly at shutdown (the TextLog `close` convention).
+
+- Vacuum (`JomoDB/Vacuum.lean`): a step-for-step port of
+  the bounded round of 05 sections 4–6 — phase 0 evaluation
+  and overflow refresh, Empty leaves first, garbage leaves
+  by aggregate garbage, the discovery sweep, and the
+  round-end outcome drop gated on a complete pass with no
+  aborted trace left in a retained batch; whole-batch
+  release from the old end, severing by PageRewrite,
+  promotion with its copy batch, and the operation-epoch
+  quarantine with the aborted-outcome drop deferred to a
+  released batch's release point. Surface notes, no
+  semantic deviation: (1) The C++ runs over `DbInner&`;
+  the port runs over a `VacuumDb` slice in the RecoveryDb
+  style — the tree slice, FSM, config, text log and
+  scheduler are carried as values, and DbInner's own
+  operations (the log append, `status_of`, the horizon,
+  the aborted set, the outcome drop and its deferral, the
+  quarantine release, the delete counters) are injected
+  functions for the Phase 9 assembly to supply. (2) The
+  C++ `Round` struct is a mutable local; the port keeps
+  it in an `IO.Ref` the phases and helpers spend from,
+  with the steady-clock deadline read as Nat milliseconds
+  from `IO.monoMsNow` (the Scheduler precedent). (3)
+  `judge_version` / `walk_leaf` are IO actions because
+  status resolution is IO in the port (the VersionStore
+  precedent); the rule transcription is otherwise literal,
+  and deliberately kept in step with
+  `computeTreePageEntry`'s, as in the C++. (4) The
+  round-start aborted set (C++ `std::unordered_set`) is an
+  `Array TxId` used for membership only, and the phase-0
+  aggregate map (C++ `std::map`) is an array of pairs used
+  for lookup only. (5) `VacuumSink` does not override
+  `page_rewrite` in the C++, so the port's sink omits the
+  field and the `PageChangeSink` refusing default stands,
+  as recorded there.
