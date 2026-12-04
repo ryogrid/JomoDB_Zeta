@@ -13,3 +13,4 @@ import JomoDB.Config
 import JomoDB.TextLog
 import JomoDB.Api
 import JomoDB.Page
+import JomoDB.File

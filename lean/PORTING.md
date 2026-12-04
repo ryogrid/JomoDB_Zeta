@@ -128,3 +128,19 @@ semantics is recorded here with its reason._
   errno string (the same limitation recorded for Config above).
   The line format, the other failure reports, and the rotation
   behaviour are byte-identical.
+- File (`JomoDB/File.lean`): the C++ class is RAII — the
+  destructor closes the descriptor. Lean has no destructor, so
+  `close` is explicit (and idempotent, as in the C++); a
+  descriptor never closed explicitly is released by the OS at
+  process exit, and the Db close protocol closes its files
+  explicitly, as do the tests. `read_at` fills a caller-owned
+  span; the port's `readAt` returns the bytes as an owned
+  `ByteArray` of exactly the requested size (the short-read
+  failure is unchanged: `Error.io` with an empty `os_error`).
+  The Darwin branch of the C++ `sync_fd` (`F_FULLFSYNC`, with an
+  `::fsync` fallback) has no counterpart: the port targets
+  Linux, where the shim calls `::fsync` / `::fdatasync`
+  directly, exactly as the C++ does there. Everything else —
+  the operation set, the loop-until-transferred positioned I/O
+  with EINTR retries inside the shim, the 0644 creation mode,
+  and errno preserved in `os_error` — is the C++'s.
