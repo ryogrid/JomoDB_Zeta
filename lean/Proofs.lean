@@ -147,3 +147,15 @@ import Proofs.MetaPageTie
 -- and the tombstone case. `stateAt` is definitionally
 -- `P2Statement`'s committed-content function.
 import Proofs.Visibility
+
+-- Publication ordering and the horizon lemma (plan
+-- §6.1.4; TODO-PROOF S2.4): a commit whose csn is at or
+-- below a later-beginning transaction's snapshot precedes
+-- that transaction's begin step in the execution;
+-- `dropOutcome` preserves every active transaction's
+-- answers in both arms (committed: the dropped csn is
+-- below every active snapshot's horizon; aborted: the
+-- erased versions were never visible); and S2.3's genesis
+-- side hypothesis is discharged at reachable states, so
+-- the visibility decomposition is unconditional there.
+import Proofs.Publication

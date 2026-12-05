@@ -743,11 +743,45 @@ Mathlib/Batteries). Build with `lake build` in this directory.
 - [x] S2.3 Visibility = `stateAt` (§6.1.3: every get/scan label
       equals the §3.2 function, and the function equals
       `stateAt S(T)` overlaid with own writes)
-- [ ] S2.4 Publication ordering + horizon lemma (§6.1.4:
+- [x] S2.4 Publication ordering + horizon lemma (§6.1.4:
       commit precedes begin when `csn ≤ S`; `dropOutcome`
       preserves every active transaction's answers, both arms)
-- [ ] Gate 2 — axiom audit re-run; P1 model frozen (Stage 4's
+      — DONE 2026-12-06, in `Proofs/Publication.lean`:
+      `publication_ordering` (at the split `ls₁ ++ .begin Tj
+      :: ls₂`, `Ti` committed at `csn ≤ S(Tj)` with `Tj`
+      still active at the end already reads committed at
+      `csn` in the pre-begin state) and its list form
+      `commit_precedes_begin` (the `.commit Ti` step lies in
+      `ls₁`); the horizon lemma in both arms at the
+      `clearStatus` successor (`readKey`/`scanResult`/
+      `stateAtKey`/`stateAt` forms): committed arm by
+      `visibleVersion_aremove_committed` plus
+      `horizon_le_snapshotOf` (the dropped csn is at or
+      below every registered snapshot), aborted arm by
+      `visibleVersion_aremove_aborted` over S2.1's
+      `creatorNotAborted`/`deleterNotAborted` chain
+      condition, with the step decomposed by
+      `dropOutcome_succ` (both arms, the aborted arm's
+      three side conditions recorded as the step's own
+      preconditions). S2.3's genesis side hypothesis is
+      discharged at reachable states
+      (`statusOf_zero_of_reachable`,
+      `creatorCommittedLE_zero_of_reachable`), making the
+      decomposition unconditional on executions
+      (`readKey_decomp_of_reachable`,
+      `readKey_eq_stateAtKey_of_reachable`). All 29 new
+      audit lines report only the standard axioms; no
+      `sorry` anywhere.
+- [x] Gate 2 — axiom audit re-run; P1 model frozen (Stage 4's
       durable model may freeze only after this gate)
+      — CLOSED (2026-12-06): the axiom audit was
+      re-run over the full `Proofs` library with S2.4's
+      theorems registered in `Proofs/AxiomAudit.lean`
+      (every line reports only `propext`, `Classical.choice`,
+      `Quot.sound`; no `sorryAx`), `lake build` is green,
+      and the P1 model invariants are complete (S2.1
+      well-formedness, S2.2 lock lemmas, S2.3 visibility,
+      S2.4 publication + horizon).
 
 ## Stage 3 — P1 graph theorem
 

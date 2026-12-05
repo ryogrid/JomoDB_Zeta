@@ -32,6 +32,7 @@ import Proofs.SpliceTie
 import Proofs.LogRecordTie
 import Proofs.MetaPageTie
 import Proofs.Visibility
+import Proofs.Publication
 
 -- S2.1 (Stage 2, complete as amended 2026-12-05):
 -- well-formedness of the initial state, preservation
@@ -120,3 +121,62 @@ import Proofs.Visibility
 #print axioms walkChain_anchor_exhausted
 #print axioms mkRead_visible
 #print axioms contentAt_eq_stateAt
+
+-- S2.4 (Stage 2): publication ordering and the horizon
+-- lemma (plan §6.1.4). Publication is the linearization
+-- point: a commit whose csn is at or below a
+-- later-beginning transaction's snapshot precedes that
+-- transaction's begin step — at the begin step itself
+-- (`publication_ordering`: the committed status already
+-- holds in the pre-begin state) and as a step-order
+-- fact about the execution's label list
+-- (`commit_precedes_begin`). The supporting frame
+-- theory: the per-step `statusOf` specification, the
+-- backward committed-status run lemma, the
+-- commit-inside-a-run csn bound, snapshot framing for a
+-- continuously active transaction, persistence of
+-- non-activity, `commitSeq`/burned monotonicity, the
+-- sentinel never being burned, and well-formedness of
+-- execution states. The horizon lemma: the horizon is
+-- at or below every registered (active) snapshot, and
+-- erasing an outcome — `dropOutcome`'s `clearStatus`
+-- successor — preserves every walk, hence every active
+-- transaction's `readKey`/`scanResult` answers and the
+-- bystander `stateAtKey`/`stateAt` content, in both
+-- arms (committed: the walk tests agree between
+-- `committed csn` below the bound and `unknown`;
+-- aborted: the walk never queries the erased outcome),
+-- with the step itself decomposed into its two arms.
+-- Finally, S2.3's genesis side hypothesis is discharged
+-- at reachable states (the sentinel has no status entry
+-- there), making the visibility decomposition
+-- unconditional on executions.
+#print axioms Model.publication_ordering
+#print axioms Model.commit_precedes_begin
+#print axioms Model.statusOf_step_spec
+#print axioms Model.statusOf_committed_back_run
+#print axioms Model.commit_mem_csn_gt
+#print axioms Model.snapshotOf_frame_run_of_active
+#print axioms Model.statusOf_ne_active_run
+#print axioms Model.commitSeq_mono_run
+#print axioms Model.burned_mono_run
+#print axioms Model.zero_not_burned_of_execution
+#print axioms Model.wf_of_execution
+#print axioms Model.horizon_le_snapshotOf
+#print axioms Model.visibleVersion_aremove_committed
+#print axioms Model.visibleVersion_aremove_aborted
+#print axioms Model.readKey_clearStatus_committed
+#print axioms Model.readKey_clearStatus_aborted
+#print axioms Model.scanResult_clearStatus_committed
+#print axioms Model.scanResult_clearStatus_aborted
+#print axioms Model.stateAtKey_clearStatus_committed
+#print axioms Model.stateAtKey_clearStatus_aborted
+#print axioms Model.stateAt_clearStatus_committed
+#print axioms Model.stateAt_clearStatus_aborted
+#print axioms Model.dropOutcome_succ
+#print axioms Model.answers_dropOutcome_committed
+#print axioms Model.answers_dropOutcome_aborted
+#print axioms Model.statusOf_zero_of_reachable
+#print axioms Model.creatorCommittedLE_zero_of_reachable
+#print axioms Model.readKey_decomp_of_reachable
+#print axioms Model.readKey_eq_stateAtKey_of_reachable
