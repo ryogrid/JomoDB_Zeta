@@ -495,6 +495,7 @@ private def chunkBoundaries (h : Harness) : IO Unit := do
       -- No snapshot at LSN 0, by definition.
       check h ((← loadFsmSnapshot reader 0 10).isNone)
         "fsm-chunks: LSN 0 rejected"
+      reader.close
     -- An incomplete set (first chunk only, stream ends) is
     -- unusable.
     let lone : FsmChunkData :=
@@ -513,6 +514,7 @@ private def chunkBoundaries (h : Harness) : IO Unit := do
         check h true "fsm-chunks: reader opens (2)"
         check h ((← loadFsmSnapshot reader lsn 100).isNone)
           "fsm-chunks: incomplete set rejected"
+        reader.close
     checkShutdown h inner "fsm-chunks: shutdown"
   cleanup base
 

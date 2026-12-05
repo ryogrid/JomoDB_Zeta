@@ -288,10 +288,10 @@ def openExisting (path : String) (loaded : LoadedConfig) :
     -- segments; if the log holds none, there is nothing to
     -- stand on.
     let found ← match ← findLastEndCheckpoint reader with
-      | .error e => return .error e
+      | .error e => reader.close; return .error e
       | .ok f => pure f
     let (ckptLsn, ckpt) ← match found with
-      | none => return .error { error := .corrupt }
+      | none => reader.close; return .error { error := .corrupt }
       | some pair => pure pair
     -- (nextTxId starts at 1 here; the seed below raises it
     -- past the largest ID the analysis saw.)
@@ -320,6 +320,7 @@ def openExisting (path : String) (loaded : LoadedConfig) :
       metaPage.rootPageId >= metaPage.pageCount then
     -- Structural inconsistency in a checksum-valid restart
     -- state: corruption, not a torn page.
+    reader.close
     return .error { error := .corrupt }
   -- The FSM snapshot the meta page names (05 section 7),
   -- read now, while the reader is at hand: the chunk set at
@@ -356,7 +357,7 @@ def openExisting (path : String) (loaded : LoadedConfig) :
     loaded.config.frame_count.toNat metaPage metaCopy path
     segmentSize analysis.validLogEnd txIdSeed loaded
   match ← inner.log.stickyError with
-  | some e => return .error e
+  | some e => reader.close; return .error e
   | none => pure ()
   -- Recovery's undo writes FPIs against the PREVIOUS
   -- checkpoint's end until the recovery-end checkpoint
@@ -371,7 +372,7 @@ def openExisting (path : String) (loaded : LoadedConfig) :
   let mut recoveryCounts : RecoveryResult := {}
   if !analysis.fastPath then
     match ← runRecovery inner.recoveryDb reader analysis with
-    | .error e => return .error e
+    | .error e => reader.close; return .error e
     | .ok counts => recoveryCounts := counts
     if ladder then
       -- The ladder promises both meta copies rewritten (03
@@ -381,6 +382,12 @@ def openExisting (path : String) (loaded : LoadedConfig) :
       match ← inner.republishMeta with
       | .error e => return .error e
       | .ok () => pure ()
+  -- The reader's work is done (analysis and recovery are
+  -- its only consumers in the open): close its cached
+  -- segment files rather than leaking their descriptors
+  -- for the life of the process — one per segment read,
+  -- per open.
+  reader.close
   -- The recovery summary of 00 section 5.3: one line per
   -- open, on the fast path too (its counts are zero and
   -- analysis covered no log bytes — the directly read

@@ -213,6 +213,11 @@ private structure SchedulerState where
   and `runTaskNow`) so the loop can tell a notification
   apart from a spurious wakeup. -/
   notifyGen : Nat := 0
+  /-- Bumped by every deadline-timer spawn: the timer
+  holding the current generation owns the loop's next
+  deadline, and a timer superseded by a newer spawn
+  retires at its next poll (see `spawnDeadlineTimer`). -/
+  timerGen : Nat := 0
 
 /-- The background scheduler (C++ class `Scheduler`).
 `log` is the instance's text logger (a no-op unless a log
@@ -576,20 +581,40 @@ detached timer task that calls `notify` when the
 deadline passes (Lean's condvar has no timed wait — the
 LockManager pattern for `cv.wait_until`). The loop
 re-evaluates everything on every wakeup, so an early or
-spurious notification is harmless; the chunked sleep
-keeps even an absurd deadline from wrapping the 32-bit
-sleep. -/
+spurious notification is harmless.
+The timer polls in short chunks instead of sleeping
+the whole span in one go, and retires early: Lean's
+exit path waits for every outstanding task, so a timer
+left asleep until a far deadline (a backed-off
+checkpoint deadline can be an hour out) would hold the
+whole process open long after `main` returned — the
+full test suite hung exactly that way, its work done,
+waiting on timers nobody had cancelled. The poll
+retires the timer within one chunk of the stop flag,
+and a timer superseded by a newer spawn (which bumped
+`timerGen`) retires the same way, so at most one timer
+per scheduler is ever live for long. -/
 private def spawnDeadlineTimer (s : Scheduler)
     (deadline : Nat) : IO Unit := do
-  let now ← IO.monoMsNow
-  let remaining := deadline - now
+  -- Claim the deadline: any timer an earlier idle wait
+  -- spawned is superseded by this one.
+  let st ← s.state.get
+  let gen := st.timerGen + 1
+  s.state.set { st with timerGen := gen }
   let _ ← IO.asTask (prio := .dedicated) do
-    let mut left := remaining
-    while left > 0 do
-      let chunk := min left 2147483647
-      IO.sleep (UInt32.ofNat chunk)
-      left := left - chunk
-    s.notify
+    let mut retired := false
+    while !retired do
+      if ← s.stopFlag.get then
+        retired := true
+      else if (← s.state.get).timerGen != gen then
+        retired := true
+      else
+        let now ← IO.monoMsNow
+        if now >= deadline then
+          s.notify
+          retired := true
+        else
+          IO.sleep (UInt32.ofNat (min (deadline - now) 50))
   return
 
 /-- The scheduler thread's loop. Entered on the spawned

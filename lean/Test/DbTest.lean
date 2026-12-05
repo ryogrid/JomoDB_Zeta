@@ -213,6 +213,7 @@ private def flippedBytesAreCorrupt (h : Harness) : IO Unit := do
       check h true "db-flip: end checkpoint found"
       flipByte h (base ++ ".wal.0000000001") (lsn + 10)
     | _ => check h false "db-flip: end checkpoint found"
+    reader.close
   expectErr h (← Db.open base) .corrupt
     "db-flip: bad meta is Corrupt"
   cleanup base

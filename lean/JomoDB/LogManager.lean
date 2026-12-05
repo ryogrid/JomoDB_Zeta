@@ -973,6 +973,23 @@ private def segmentFile (reader : LogReader) (index : UInt64) :
       reader.openSegments.set (cache.insert index file)
       return .ok file
 
+/-- Closes every segment file the reader has cached and
+forgets them — the closes the C++ `LogReader`'s
+destructor performs, which the port must make explicit:
+a `File` is a raw descriptor with no finaliser, so a
+reader dropped with a populated cache leaks one
+descriptor per segment for the rest of the process's
+life (an open-heavy suite run accumulated hundreds,
+all pointing at long-deleted scratch files). Idempotent;
+the reader stays usable — a later read reopens what it
+needs. Callers close the reader when its work is done:
+`DbInner.openExisting` does, once recovery has run. -/
+def close (reader : LogReader) : IO Unit := do
+  let cache ← reader.openSegments.get
+  reader.openSegments.set ∅
+  for (_, file) in cache.toList do
+    file.close
+
 /-- Reads `count` stream bytes starting at `offset` (the C++
 `read_at` filling a caller span; here the bytes are returned).
 Reading past the stream end is `Error.io` (a short read).

@@ -399,7 +399,13 @@ semantics is recorded here with its reason._
   where the C++ returns a plain value; the reader's segment
   file cache is likewise an `IO.Ref` hash map, unsynchronised
   exactly like the C++'s mutable map (recovery opens its
-  reader on a quiescent log). (3) `load_fsm_snapshot` lands
+  reader on a quiescent log). The cache's descriptors are
+  closed by an explicit `LogReader.close` — the C++
+  destructor's closes, which the port originally omitted,
+  leaking one descriptor per cached segment per reader for
+  the process's life (hundreds across an open-heavy suite
+  run); `DbInner.openExisting` closes its reader once
+  recovery has run, and the tests close theirs. (3) `load_fsm_snapshot` lands
   in this module rather than in `FreeSpaceMap.lean`: it is a
   driver over the log scanner, both Lean module headers
   recorded it as landing with the log manager, and placing it
@@ -624,7 +630,13 @@ semantics is recorded here with its reason._
   the wait loop re-checks the deadline against
   `IO.monoMsNow` on every wakeup (the port's rendering of
   `steady_clock`), so the observable timeout behaviour is
-  the C++'s. (3) The Update-count provider is a
+  the C++'s. The timer polls in 50 ms chunks and retires
+  as soon as the wait resolves (a flag set, or the
+  manager-wide interrupt) instead of sleeping the whole
+  budget: Lean's exit path waits for every outstanding
+  task, so an uncancelled timer would hold the process
+  open after `main` returned — the mechanism behind the
+  full test suite's exit hang (see the Scheduler note). (3) The Update-count provider is a
   `TxId → IO UInt64` where the C++ takes a plain
   `std::function<std::uint64_t(TxId)>`: the registry it
   reads lives behind the port's IO state, and an unset
@@ -720,7 +732,16 @@ Deviations and notes:
   `notify` when the deadline passes (the LockManager
   pattern); every wakeup re-evaluates from scratch, so
   the extra wakeups are harmless by construction, as in
-  the C++. (4) The thread is an `IO.asTask` handle
+  the C++. The timer polls in 50 ms chunks and retires
+  early — when the scheduler stops, or when a newer
+  idle wait's timer supersedes it (a `timerGen` claim in
+  the scheduler state) — rather than sleeping until its
+  deadline: Lean's exit path waits for every outstanding
+  task, and a backed-off checkpoint deadline can be an
+  hour out, so the original one-long-sleep timer left
+  the full test suite's process hanging at exit, its
+  checks all printed, until the longest timer fired.
+  (4) The thread is an `IO.asTask` handle
   (dedicated priority) joined by `stop` via `IO.wait`,
   where the C++ has a `std::thread` it moves out and
   joins; `threadRunning` therefore returns `IO Bool`.

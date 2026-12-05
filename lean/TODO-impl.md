@@ -136,15 +136,25 @@ with `lake exe jomodb-test` once Phase 10 lands the harness.
       draining commit and the new loser E). Verified so far:
       concurrency suite standalone green (634 checks; chainfree
       1,984,502 reads, 0 bad) and storm+logmt standalone green.
-      OPEN: the FULL suite hangs (2/2) at the tail of the
-      concurrency suite in full-suite context (main thread blocked
-      after chainfree/storm cleanup, before scenarioLogmt) — the
-      same suite passes standalone, so the trigger is state from
-      the preceding suites; pre-existing infrastructure is the
-      suspect (Scheduler deadline-timer tasks are spawned per
-      idle-wait and never cancelled; a file-handle leak leaves
-      hundreds of FDs open to deleted scratch files). A debugging
-      round is required before the Phase 10 gate can be claimed.
+      The FULL-suite hang is RESOLVED (2026-12-05): the freeze was
+      at process EXIT, not inside a scenario (the earlier
+      attribution came from stdout buffered to a file and lost on
+      kill; under a pty the suite prints its final total and only
+      then blocks). Lean's exit path waits for every outstanding
+      task, and the Scheduler / LockManager deadline timers slept
+      uncancelled until their deadlines — a backed-off checkpoint
+      timer can be an hour out — so the finished process hung on
+      the longest surviving timer. Both timers now poll in 50 ms
+      chunks and retire early (scheduler: on stop, or when a
+      newer timer supersedes it via the timerGen claim; lock
+      manager: when the wait resolves), and `LogReader` gained
+      the explicit `close` its C++ destructor implied —
+      openExisting and the tests close their readers, ending the
+      per-open descriptor leak (308 fds to deleted files at the
+      hang). Full suite green with a prompt exit: 1,399,656
+      checks, 0 failures; concurrency standalone 3x green (634
+      checks each). See PORTING.md (Scheduler / LockManager /
+      LogManager notes).
       Batch 5 (stream / repl / fuzz) remains — its stream
       scenarios land with the fcw_stream_put and stream_locking
       reworks, whose implementation-side check is already in.

@@ -715,20 +715,30 @@ notifies the waiter's condvar when the deadline passes
 (Lean's condvar has no timed wait). The wait loop
 re-checks the deadline against the monotonic clock on
 every wakeup, so an early or spurious notification is
-harmless; the chunked sleep keeps even an absurd budget
-from wrapping the 32-bit sleep. -/
-private def spawnDeadlineTimer (waiter : LockWaiter)
-    (deadline : Nat) : IO Unit := do
-  let now ← IO.monoMsNow
-  let remaining := deadline - now
+harmless.
+The timer polls in short chunks instead of sleeping
+the whole budget in one go, and retires as soon as the
+wait it serves has resolved — a flag set, or the
+manager-wide interrupt: Lean's exit path waits for
+every outstanding task, so a timer left asleep until
+its deadline would hold the process open after the
+wait (and the program) is over. -/
+private def spawnDeadlineTimer (lm : LockManager)
+    (waiter : LockWaiter) (deadline : Nat) : IO Unit := do
   let _ ← IO.asTask (prio := .dedicated) do
-    let mut left := remaining
-    while left > 0 do
-      let chunk := min left 2147483647
-      IO.sleep (UInt32.ofNat chunk)
-      left := left - chunk
-      waiter.cv.notifyOne
-    waiter.cv.notifyOne
+    let mut retired := false
+    while !retired do
+      let flags ← waiter.flags.get
+      if flags.granted || flags.victim || flags.removed ||
+          (← lm.interrupted.get) then
+        retired := true
+      else
+        let now ← IO.monoMsNow
+        if now >= deadline then
+          waiter.cv.notifyOne
+          retired := true
+        else
+          IO.sleep (UInt32.ofNat (min (deadline - now) 50))
   return
 
 /-- The wait loop of 02 section 1.1 step 4, entered with
@@ -866,7 +876,7 @@ def acquire (lm : LockManager) (tx : TxId) (key : ByteArray)
   if ← lm.onWaitCheckEnabled.get then
     let _ ← runDetection lm (some tx)
   if let some d := deadline then
-    spawnDeadlineTimer waiter d
+    spawnDeadlineTimer lm waiter d
   let (outcome, timedOut) ← withStripeLock stripe do
     waitLoop lm stripe key waiter deadline
   do

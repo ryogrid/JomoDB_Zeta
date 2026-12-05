@@ -300,6 +300,7 @@ private def scanLog (h : Harness) (base : String)
         done := true
       | .ok none => done := true
       | .ok (some item) => out := out.push (item.lsn, item.decoded.record)
+    reader.close
     return out
 
 -- ------------------------------------------------------------------
@@ -419,6 +420,7 @@ private def fuzzyCheckpointUnderLoad (h : Harness) : IO Unit := do
             "ckpt-load: scan starts at the Begin record"
           check h (analysis.scanStartLsn > 0)
             "ckpt-load: scan start is past 0"
+      reader.close
     -- The crash copy recovers exactly the committed model.
     match ← Db.open copyBase with
     | .error _ => check h false "ckpt-load: open copy"
@@ -538,6 +540,7 @@ private def truncationUnlinksSegments (h : Harness) : IO Unit := do
     check h true "ckpt-truncate: reader opens"
     checkEq h reader.firstLsn metaPage.logStartLsn
       "ckpt-truncate: reader starts at log start"
+    reader.close
   -- Reopening with no config file preserves the data.
   match ← Db.open base with
   | .error _ => check h false "ckpt-truncate: reopen"
