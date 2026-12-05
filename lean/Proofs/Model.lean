@@ -27,9 +27,23 @@
     definitions executable").
   - **TxId `0` is the sentinel.** It is the genesis creator and
     the "no deleter" mark, and names no transaction: `begin`
-    requires a nonzero ID that has never been used (no entry in
-    `status` or `infos`, not in the registry) — IDs are
+    requires a nonzero ID that has never been used — IDs are
     single-use, as in the implementation's allocator.
+  - **Burned IDs (S2.1 amendment, Ryo's decision
+    2026-12-05).** As first formalised, `begin`'s freshness
+    test was state-local (no entry in `status` or `infos`,
+    not in the registry), and `dropOutcome` erases exactly
+    that evidence — so a dropped ID could begin a second
+    episode while its first episode's versions were still in
+    the chains, falsifying design invariant 4 for the model
+    (pinned counterexample, now historical, in
+    `Proofs/WellFormed.lean`). The implementation's
+    allocator is monotone (IDs are never reused), so the
+    state now carries a `burned` component — every ID ever
+    begun — which `begin` consults and no step erases. The
+    older state-local tests are retained (they are implied
+    by `T ∉ burned` in well-formed states, via the
+    burned-coherence component of `WellFormed`).
   - **A waiting transaction takes no steps** except the grant
     of the key it waits on (`acquire` of that same key, only
     once grantable), `timeoutAbort`, `deadlockAbort`, and plain
@@ -76,7 +90,8 @@
 namespace Model
 
 /-- Transaction identifiers. `0` is the sentinel (genesis
-creator / no deleter); `begin` requires a nonzero fresh ID. -/
+creator / no deleter); `begin` requires a nonzero ID that
+is not in the burned set (never begun before). -/
 abbrev TxId := Nat
 
 /-- Keys, ordered; scans range over `[lo, hi)`. -/
@@ -174,6 +189,14 @@ structure State where
   deferrals : List (TxId × Nat)
   /-- The currently active op tickets. -/
   tickets : List Nat
+  /-- Every ID ever begun (the burned set). The
+  implementation's allocator is monotone — an ID, once
+  begun, is never begun again — and this component is the
+  state's memory of that fact: `begin` requires the ID to
+  be absent here, and no step (in particular
+  `dropOutcome`) erases it. Added by the S2.1 amendment
+  (Ryo's decision, 2026-12-05); see the module header. -/
+  burned : List TxId
   deriving DecidableEq
 
 /-- The initial state: empty content, `commitSeq = 0`, no
@@ -190,6 +213,7 @@ def initialState : State where
   passComplete := false
   deferrals := []
   tickets := []
+  burned := []
 
 /-! ### State accessors -/
 
@@ -561,9 +585,11 @@ or decidable checks over the finite state — and applies its
 effect. -/
 def nextState (s : State) : Label → Option State
   | .begin T =>
-    if T ≠ 0 ∧ T ∉ akeys s.status ∧ T ∉ akeys s.infos
+    if T ≠ 0 ∧ T ∉ s.burned ∧ T ∉ akeys s.status
+        ∧ T ∉ akeys s.infos
         ∧ T ∉ s.registry ∧ s.registry.length < 1000 then
-      let s₁ := { s with registry := T :: s.registry }
+      let s₁ := { s with registry := T :: s.registry,
+                         burned := T :: s.burned }
       let s₂ := setStatus s₁ T .active
       some (setInfo s₂ T ⟨s.commitSeq, [], 0, 0, 0⟩)
     else none

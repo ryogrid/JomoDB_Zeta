@@ -279,6 +279,9 @@ never `partial def`, so equation lemmas exist (F-18).
   detector's victim criteria need the first two).
 - The transaction registry (list of active TxIds), bounded by
   A7/B2.
+- `burned`: the TxIds ever begun (a plain list; duplicate-free
+  in every reachable state), consulted by `begin` — see the
+  correction note below.
 - Collection-round bookkeeping for the aborted arm of
   `dropOutcome` (§2): the round-start aborted set (list of
   TxIds, snapshotted by a `beginCollectionRound` step), a
@@ -289,10 +292,26 @@ never `partial def`, so equation lemmas exist (F-18).
   *only* to carry rule 3's aborted-arm side conditions; no
   other step reads them.
 
+**Correction (S2.1, 2026-12-05).** As first written, this
+section's `begin` required only state-local freshness (`T`
+absent from `status`, the infos and the registry), and
+`dropOutcome` erases exactly that evidence, so a dropped ID
+could begin a second episode — falsifying invariant 4 of
+§6.1.1 for the model as formalised (kernel-checked
+counterexample; the implementation's allocator is monotone,
+so this was a formalisation gap, not an implementation
+discrepancy). Per Ryo's decision (2026-12-05), `State` gained
+the `burned` component above: `begin` also requires
+`T \notin burned` and adds `T` to `burned`; nothing else
+about `begin` changes. The pre-amendment counterexample is
+retained as a non-execution
+(`Model.lockedHeadActive_counterexample_historical`).
+
 `Step` constructors (labels carry the observable result):
 
-- `begin T` — requires `T` fresh and `< 1000` active; sets
-  `S(T) := commitSeq`.
+- `begin T` — requires `T` fresh (nonzero, never begun —
+  `burned` above — and absent from `status`/infos/registry)
+  and `< 1000` active; sets `S(T) := commitSeq`.
 - `get T k v` / `scan T lo hi result` — no lock; `v`/`result`
   must equal the visibility function of §3.2 applied to `T`'s
   snapshot overlaid with `T`'s staged writes. (The observation
