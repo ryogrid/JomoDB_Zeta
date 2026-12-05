@@ -169,6 +169,65 @@ Mathlib/Batteries). Build with `lake build` in this directory.
       are guard-disabled and abort), retained as the
       regression record of the pre-FCW falsifications
       [parallel with S0.3's latter half]
+      **RUN 2026-12-05 — RESULT NEGATIVE: the cycle-form
+      claim is FALSIFIED for the graph as defined at S0.5;
+      box left unticked for Ryo's decision (falsification
+      protocol).** Search: `Proofs/Search.lean` (Facts-based
+      mirror edges; creation-id canonicalisation; documented
+      prunings — timeout/deadlock aborts excluded as
+      graph-neutral `abortEffect` duplicates,
+      `dropOutcome`/collection graph-neutral by the horizon
+      argument, narrower scans dominated by the full-range
+      scan, duplicate get/scan/re-stage events pruned)
+      driven by a compiled BFS executable over canonical
+      states (route chosen because kernel `#eval`
+      enumeration was measured orders of magnitude too
+      slow; the in-library verdict on any concrete history
+      is kernel-checked via `Search.verdictOf`). Logs:
+      `~/workspace/s04-search/`. Coverage actually run
+      (numbers read back from logs): 2 workers × keys
+      {1,2} × depth 12, exhaustive: 1,108,457 executions
+      checked, 176 cycle-bearing, 0 violations. 2 workers
+      × keys {1,2} × depth 14: violations found — 12
+      violating executions in the first 3,600,005 checked
+      (2,320 cycle-bearing; deterministic capped rerun), 30
+      by 5,760,000 in the original run (killed by VM memory
+      before exhaustion); the pinned counterexample needs
+      13 labels, consistent with the depth-12 clean result.
+      3 workers × keys {1,2} × depth 12: 6,860,000 checked,
+      112 cycle-bearing, 0 violations before the run died
+      of VM memory (not exhausted). 4 workers × keys {1,2}
+      × depth 12: genesis shards exhausted clean (genesis
+      {1}: 128,248; {2}: 128,248; {1,2}: 1,172; 0
+      cycle-bearing); no-genesis shard interrupted at
+      4,980,000 checked (0 violations). The 2-worker ×
+      4-key configuration was not run — moot until the
+      statement is settled. Artefacts 1–3 landed as planned
+      in `Proofs/Pinning.lean` (write-skew positive;
+      interposition 2-cycle and chained 4-cycle negative,
+      guard-disabled `runFrom … = none` by `rfl`).
+      **The falsification (artefact 4, `Proofs/Pinning.lean`,
+      kernel-checked there and independently in
+      `~/workspace/s04-search/violation-verify.lean`):**
+      `T1` writes keys 1, 2, delete-marks its own key-1
+      version, commits (csn 1); `T2` (snapshot 1) scans
+      `[0, 3)` — key 1 absent (T1's mark applies), key 2 =
+      T1's version — and commits. Graph: wr `1 → 2` plus
+      rw `2 → 1` from `rwRaw`'s deleter arm against the
+      *tombstone anchor*, although `csn(1) = 1 ≤ S(T2) = 1`:
+      the (RW) commit-order fact (plan §6.1.5) fails for
+      the deleter arm exactly when the mark applies at the
+      reader's snapshot (in the visible-anchor case the arm
+      is sound). The 2-cycle has no dangerous structure.
+      Candidate restatement (Ryo's call): restrict the
+      deleter arm to non-applying marks (`anchorVisible`),
+      restoring (RW) in all cases; or amend the theorem.
+      S0.5's statement, Gate 0 and Stage 3 are blocked on
+      the decision; the search machinery itself was
+      cross-validated (canonicalisation preserves verdicts;
+      the generator proposes the skew history; verdicts
+      agree between the incremental facts and the
+      `factsOf` replay).
 - [x] S0.5 P1 stated: graph as a function of the execution,
       `Bool` edge predicates (ww/wr/rw, incl. the
       tombstone-absent and never-visible rw cases),
@@ -242,12 +301,45 @@ Mathlib/Batteries). Build with `lake build` in this directory.
       log tail is absorbed as not-durable (byte-level
       refinement is S1.4's). Whole-project `lake build`
       green (201 jobs), no `sorry`
-- [ ] S0.7 P2 stated over the S0.6 model: segmented
+- [x] S0.7 P2 stated over the S0.6 model: segmented
       `validPrefix` specification, `lastCompletedCheckpoint`,
       `committedContentOfPrefix` (semantic, csn-order —
       plan §4.1), Theorem P2-det (prefix-end headline),
       no-loss corollary, failure event F (plan §4.1 form);
-      lagging-meta probe (plan §5.3 (iii)) pinned
+      lagging-meta probe (plan §5.3 (iii)) pinned — DONE
+      2026-12-05: `Proofs/P2Statement.lean` (namespace
+      `P2`). The statement spans the two models, joined by
+      `Linked` (the prefix's runtime records are an initial
+      segment of the execution's `logOf`): the durable
+      model owns the log — `validPrefix` is the segmented
+      fold of the retained segments (whole durable stream
+      at this abstraction, agreement lemma proved; the
+      byte-level scanner refinement is S1.4's) — and the
+      runtime model owns the content. The two sides are
+      computed by different routes, per §4.1's
+      anti-reflexivity requirement: the RHS
+      `committedContentOfPrefix s R` reads the execution's
+      final state through the §3.2 visibility function at
+      the csn cut `R`'s Commit records determine
+      (`commitCut`); the LHS `recoveredContent ls R` is
+      the semantic ARIES route — redo replays the prefix's
+      steps (`prefixSteps`, repeat history), undo erases
+      each loser (records in the prefix, no Commit there)
+      by `abortEffect`, read at a fresh snapshot. F is
+      §4.1's conjunction at this abstraction: both meta
+      copies without intact content **and** no retained
+      segment (segments are unnumbered, so a gap is not a
+      representable state; the no-EndCheckpoint case is
+      pinned *not* F by a kernel check). The lagging-meta
+      probe is pinned by kernel-`rfl` artefacts: two
+      flushed Commit/EndCheckpoint pairs, the gen-2
+      publish torn at the crash — `lastCompletedCheckpoint
+      = some 3` against `namedCheckpoint = some 1`, with
+      checkpoint cuts 2 vs 1, falsifying the named reading
+      of the headline. `P2DetStatement` and
+      `NoLossStatement` are carried as `def … : Prop` (no
+      `sorry`); whole-project `lake build` green (205
+      jobs)
 - [ ] Gate 0 — statements frozen; boundary statement above
       refreshed; axiom audit trivially clean (no proofs yet)
 

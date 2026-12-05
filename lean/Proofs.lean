@@ -55,3 +55,27 @@ import Proofs.P1Statement
 -- A/B meta copies with publish-torn, landed-or-absent page
 -- write-back (the F-11 decision, recorded in the module).
 import Proofs.Durable
+
+-- The exhaustive cycle-form pinning search over tiny
+-- executions (plan §3.3; TODO-PROOF S0.4): BFS machinery
+-- over (state, id chains, facts) nodes with the FCW guard
+-- in force, its scope record, and the canonical
+-- visited-state key. The BFS itself runs in a compiled
+-- scratch driver; this module is the pure machinery.
+import Proofs.Search
+
+-- The three pinned Stage 0 artefacts (plan §3.3;
+-- TODO-PROOF S0.4): the write-skew execution (positive)
+-- and the interposition 2-cycle and chained 4-cycle as
+-- negative artefacts — guard-blocked label lists, retained
+-- as the regression record of the pre-FCW falsifications.
+import Proofs.Pinning
+
+-- The valid prefix, the committed content of a prefix, and
+-- Theorem P2-det, stated (plan §4.1; TODO-PROOF S0.7): the
+-- statement spans the two models — the durable model owns
+-- the log and failure event F, the runtime model owns the
+-- content and the visibility function — joined by a link
+-- predicate; the lagging-meta probe of plan §5.3 (iii) is
+-- pinned there.
+import Proofs.P2Statement
