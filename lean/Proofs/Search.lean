@@ -6,6 +6,10 @@
   FCW-guarded model: **every cycle of `G(E)` contains a
   dangerous structure** — the commissioned form of Theorem P1,
   pinned by exhaustive search before Stage 3 proves it.
+  (The edge functions are `P1Statement`'s, including the
+  Gate 0 amendment of `rwRaw`'s deleter arm — the first
+  search run falsified the unamended arm; see
+  `Proofs/Pinning.lean` artefact 4 and TODO-PROOF.md S0.4.)
 
   ## Method
 

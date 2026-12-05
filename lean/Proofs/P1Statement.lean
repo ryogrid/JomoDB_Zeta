@@ -49,12 +49,18 @@
     after the anchor — in creation order, skipping versions
     whose creators did not commit (they are erased or never
     enter the committed projection) — and to any transaction
-    that set a deleter mark on the anchor version.
+    that set a deleter mark on the anchor version (such a
+    mark necessarily does not apply at the reader's
+    snapshot: the version stood for the reader).
   - **Tombstone-absent.** The walk stopped *absent* on a
     version whose deleter mark applies (or on the reader's
     own delete mark): §3.3 defines the edge against that
     deleted head version, so the anchor is that version and
-    the rule is the same as the visible case.
+    the next-version arm is the same as the visible case.
+    The deleter arm is **not**: a mark that applies at the
+    reader's snapshot is not an antidependency target — the
+    absent observation is a *consequence* of that delete,
+    not an antidependency against it (amendment below).
   - **Never-visible.** The walk exhausted the chain (no
     version visible — including the empty chain): the edge
     goes to the creator of the first version of `k`, in
@@ -64,6 +70,33 @@
     antidependency): the scan event records the range and
     the keys that had chains, and the derivation scans the
     creation events for the remaining in-range keys.
+
+  ## Amendment (S0.4 falsification, Ryo's decision 2026-12-05)
+
+  As first stated at S0.5, `rwRaw`'s deleter arm fired
+  against the tombstone anchor unconditionally. The S0.4
+  exhaustive search falsified that form: `T1` writes keys
+  1, 2, delete-marks its own key-1 version, and commits
+  (csn 1); `T2` (snapshot 1) scans — key 1 absent because
+  `T1`'s mark applies, key 2 = `T1`'s version — and
+  commits. The arm recorded an antidependency `T2 →rw T1`
+  although `csn(T1) = 1 ≤ S(T2) = 1`, closing a
+  dangerous-structure-free 2-cycle (pinned, and
+  independently re-verified, as artefact 4 of
+  `Proofs/Pinning.lean`). The (RW) commit-order fact of
+  plan §6.1.5 fails for exactly this arm in exactly this
+  case. Per Ryo's decision, the **definition** is amended
+  and the theorem is not: the deleter arm is restricted to
+  anchors the reader actually observed — `anchorVisible`,
+  i.e. the mark does not apply at the reader's snapshot
+  (in the walk's terms, `deleterApplies` was false when
+  the walk returned the version as the reader's answer;
+  any mark standing on such an anchor in the final facts
+  is by a transaction that committed after the snapshot
+  was taken). Plan §3.3 carries the same correction. The
+  falsified S0.5 form is recorded in TODO-PROOF.md's
+  falsified-originals section; artefact 4 is retained as a
+  negative artefact under the amended graph.
 
   ## Statement carriage (no `sorry`)
 
@@ -372,14 +405,19 @@ def wrRaw (f : Facts) (a b : TxId) : Bool :=
 /-- Raw rw fact: `a` read a key whose next committed
 version (after the anchor, or after `a`'s snapshot cut in
 the never-visible case) was created by `b`, or whose
-anchor version `b` delete-marked. -/
+anchor version `b` delete-marked with a mark that does
+not apply at `a`'s snapshot — gated on `anchorVisible`:
+on a tombstone anchor (mark applying, or `a`'s own mark)
+the deleter arm does not fire, since the absent
+observation is a consequence of that delete (S0.4
+amendment, see the module header). -/
 def rwRaw (f : Facts) (a b : TxId) : Bool :=
   f.reads.any (fun ev =>
     ev.reader == a &&
       match ev.anchor with
       | some id =>
         (nextAfterIn f id (keyCreations f ev.key) == some b)
-        || (delOf f id != 0 && delOf f id == b)
+        || (ev.anchorVisible && delOf f id != 0 && delOf f id == b)
       | none =>
         firstAfterCsnIn f ev.snap (keyCreations f ev.key) == some b)
   || f.scans.any (fun sev =>
@@ -404,8 +442,9 @@ def edgeWR (ls : List Label) (a b : TxId) : Bool :=
 
 /-- rw antidependency: `a` read a key and `b` created the
 next version after the one `a` observed (or delete-marked
-it, or created the first version past `a`'s snapshot cut
-when `a` observed absent). -/
+the version `a` observed with a mark not applying at
+`a`'s snapshot, or created the first version past `a`'s
+snapshot cut when `a` observed absent). -/
 def edgeRW (ls : List Label) (a b : TxId) : Bool :=
   let f := factsOf ls
   isVertex f a && isVertex f b && (a != b) && rwRaw f a b

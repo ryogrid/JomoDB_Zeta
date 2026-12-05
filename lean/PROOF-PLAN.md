@@ -464,16 +464,42 @@ predicates:
   `Tj` created the next version of `k` after the one `Ti`
   observed (or created `k`'s first version after the point
   `Ti`'s snapshot cuts the chain, or set a deleter mark on the
-  observed version). Two observation cases need care
+  observed version — a mark that does not apply at `Ti`'s
+  snapshot, the version having stood for `Ti`). Two
+  observation cases need care
   (semantics F5): if `Ti` observed *absent* because the head
   was a tombstone (deleter committed ≤ `S(Ti)`), the edge is
   defined against that deleted head version — `Tj`'s new
-  version succeeds it; if `Ti` observed *absent* because no
+  version succeeds it, and no edge runs to the deleter whose
+  mark applies (the absent observation is a consequence of
+  that delete, not an antidependency against it); if `Ti`
+  observed *absent* because no
   version was visible, `Tj` must have created the first
   version of `k` whose creator committed after `S(Ti)`. Scan
   reads generate rw edges for keys in the range that `Tj`
   inserted, updated, or deleted (predicate antidependencies —
   well-defined here because scans are snapshot reads, §2).
+
+**Correction (S0.4, 2026-12-05).** As first formalised at
+S0.5, the deleter-mark arm above fired against the tombstone
+anchor unconditionally — including when the mark *applies*
+at the reader's snapshot. The Stage 0 exhaustive search
+falsified that form: with `T1` writing keys 1, 2,
+delete-marking its own key-1 version, and committing (csn
+1), a reader `T2` at snapshot 1 scans key 1 absent (the mark
+applies) and key 2 present, and commits — the arm recorded
+`T2 →rw T1` although `csn(T1) = 1 ≤ S(T2) = 1`, closing a
+2-cycle with no dangerous structure, and the (RW) fact of
+§6.1.5 fails for exactly this arm in exactly this case. Per
+Ryo's decision the **definition** is corrected as written
+above (the arm is restricted to non-applying marks — the
+anchor was visible to the reader) and the theorem is
+unchanged; the falsified form is recorded in
+TODO-PROOF.md's falsified-originals section, and the
+counterexample is retained as a negative artefact
+(`Proofs/Pinning.lean`, artefact 4). The search was re-run
+under the corrected definition before Gate 0 (TODO-PROOF.md
+S0.4).
 
 Note on the model's abort (§3.1): aborted transactions'
 versions are removed from chains atomically, so ww edges are

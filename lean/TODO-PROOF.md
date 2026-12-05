@@ -60,6 +60,29 @@ Mathlib/Batteries). Build with `lake build` in this directory.
   non-consecutive rw edges and a single interposition edge
   (`D →ww A`). Recorded with the item above; under FCW
   neither execution is an execution of the guarded model.
+- **P1, graph as first formalised at S0.5 (deleter arm)** —
+  the rw edge's deleter arm fired against the tombstone
+  anchor unconditionally. FALSIFIED by the S0.4 exhaustive
+  search (2026-12-05) for the FCW-guarded model itself:
+  `T1` writes keys 1, 2, delete-marks its own key-1 version,
+  commits (csn 1); `T2` (snapshot 1) scans `[0, 3)` — key 1
+  absent because `T1`'s mark applies (`csn(1) = 1 ≤ S(T2)`),
+  key 2 = `T1`'s version — and commits. The arm recorded an
+  antidependency `T2 →rw T1` although the absent read is a
+  *consequence* of `T1`'s delete, closing a 2-cycle with no
+  dangerous structure; the (RW) commit-order fact (plan
+  §6.1.5) fails for exactly this arm exactly when the mark
+  applies at the reader's snapshot. **Resolution (Ryo's
+  decision, 2026-12-05):** the *definition* was amended —
+  the deleter arm is restricted to non-applying marks
+  (`anchorVisible`: the anchor version stood for the
+  reader) — and the theorem (the commissioned form above)
+  is unchanged. Plan §3.3 carries the same correction; the
+  counterexample is retained as a negative artefact
+  (`Proofs/Pinning.lean`, artefact 4); the S0.4 search was
+  re-run under the amended definition (see S0.4). This was
+  a statement-level defect in the graph formalisation, not
+  a model or design discrepancy.
 - **P2, commissioned form** — "the recovered content equals
   the system state at the last completed checkpoint".
   FALSIFIED (semantics F7): ARIES recovery returns the
@@ -77,7 +100,17 @@ Mathlib/Batteries). Build with `lake build` in this directory.
 
 - Machine-checked (when the stages below complete): P1 and
   P2-det about the model; the pure codec and `spliceSpans`
-  ties; the Stage 0 falsification artefacts.
+  ties; the Stage 0 falsification artefacts. P1's graph is
+  the amended §3.3 graph (Gate 0, 2026-12-05: the rw
+  deleter arm is restricted to marks that do not apply at
+  the reader's snapshot — see the falsified-originals
+  record); its form is pinned by the S0.4 exhaustive
+  search (2 workers × 2 keys × depth 14 exhaustive;
+  3 workers × 2 keys × depth 12 past 10.5M checked;
+  4-worker genesis shards exhaustive; the no-genesis
+  4-worker shard at depth 12 was not re-run under the
+  amended definition — a named residual of the pinning,
+  not of the statement).
 - Argued, not machine-checked: the correspondence inventory
   (`Proofs/Correspondence.md`), including the
   publish-aborted-without-undo path, ww predecessor
@@ -156,7 +189,7 @@ Mathlib/Batteries). Build with `lake build` in this directory.
       smoke executions included (write/commit/read, and the
       FCW guard disabling the interposing `applyWrite`);
       whole-project `lake build` green (199 jobs), no `sorry`
-- [ ] S0.4 Cycle-form pinning by exhaustive search over tiny
+- [x] S0.4 Cycle-form pinning by exhaustive search over tiny
       executions (≤ 4 transactions, ≤ 4 keys, genesis versions
       allowed), run **with the FCW guard in force**: every
       cycle in every searched guard-respecting execution
@@ -228,6 +261,89 @@ Mathlib/Batteries). Build with `lake build` in this directory.
       the generator proposes the skew history; verdicts
       agree between the incremental facts and the
       `factsOf` replay).
+      **AMENDMENT AND RE-RUN 2026-12-05 (Ryo's decision:
+      fix the definition, not the theorem).** `rwRaw`'s
+      deleter arm in `Proofs/P1Statement.lean` is now
+      gated on `anchorVisible` — the arm fires only when
+      the anchor version stood for the reader, i.e. the
+      mark does not apply at the reader's snapshot (any
+      mark standing on such an anchor in the final facts
+      is by a transaction that committed after the
+      reader's snapshot was taken). No other edge arm was
+      changed; Theorem P1 is unchanged; plan §3.3 carries
+      the same correction, marked in place. Artefact 4 in
+      `Proofs/Pinning.lean` is now a **negative**
+      artefact: the execution is still genuine, and under
+      the amended graph the kernel checks pin exactly the
+      wr edge `1 → 2` with `edgeRW 2 1 = false`, no cycle
+      in either order, and search verdict `(true, false)`;
+      artefacts 1–3 re-check unchanged. **Re-run** (logs
+      `~/workspace/s04-rerun/`; scratch BFS/DFS drivers
+      over the unchanged `Proofs/Search.lean` machinery,
+      removed afterwards, lakefile restored): a BFS
+      driver first reproduced the original run's
+      depth-12 numbers *exactly* under the amended
+      definition (1,108,457 checked, 408,705 expanded,
+      176 cycle-bearing, 0 violations), then hit the same
+      VM memory wall at depth 14 as the original; the
+      definitive runs use a DFS driver (canonical nodes;
+      visited table keyed by a 128-bit fingerprint of
+      `encNode` storing the shallowest expansion depth,
+      with re-expansion on shallower generation, so every
+      distinct node is checked once and expanded at its
+      minimum depth; collision bound < 10^-24 at these
+      run sizes). DFS cross-validation at depth 12:
+      1,108,548 distinct nodes vs the BFS's 1,108,457
+      (+91, 0.008% — distinct-node counts are
+      exploration-order-sensitive at that level: a
+      duplicate scan event can survive in a node's facts
+      when the generator's duplicate-scan prune, a
+      list-equality test, misses on association-list
+      order; such nodes are graph-identical to their
+      duplicate-free counterparts, every edge predicate
+      being an `any`-query) — and the two explorations
+      agree *exactly* on every verdict aggregate
+      (cycle-bearing 176; rw edges 11,370; violations 0;
+      (RW) failures 0). Coverage: 2 workers × keys {1,2}
+      × depth 14 **exhaustive** (DFS): 8,114,020 checked,
+      3,003,150 expanded, 9,264 cycle-bearing,
+      0 violations — the region where the unamended graph
+      produced 12 violations within 3,600,005 checked (30
+      by 5,760,000) is fully covered. 3 workers × keys
+      {1,2} × depth 12 (DFS): interrupted by a runtime
+      restart at 10,500,000 checked (flushed progress log
+      read back; 3,524,592 expanded; 528 cycle-bearing;
+      0 violations; not exhausted — the original run died
+      of VM memory at 6,860,000, also not exhausted).
+      4 workers × keys {1,2} × depth 12, genesis shards
+      (DFS), each exhaustive and reproducing the original
+      counts exactly: {1} 128,248, {2} 128,248, {1,2}
+      1,172 checked; 0 cycle-bearing; 0 violations. The
+      no-genesis 4-worker shard was not re-run (original:
+      interrupted at 4,980,000 checked, 0 violations) —
+      a named residual of the pinning, recorded at
+      Gate 0. **(RW) check (plan §6.1.5):** every rw edge
+      of every checked node was audited for
+      `csn(target) > S(reader)` — 11,370 (depth 12) +
+      108,258 (depth 14) + 271,190 (3 workers, partial)
+      edges, **0 failures**. By construction, per rw
+      case: (i) visible anchor, next-version arm — every
+      version newer than the anchor was skipped by the
+      walk (creator active, aborted, or committed
+      after), so a committed successor creator has
+      `csn > S(reader)`; (ii) visible anchor, deleter
+      arm as amended — `anchorVisible` means
+      `deleterApplies` was false at read time, so a
+      deleter whose mark stands in the final facts
+      committed with `csn > S(reader)`; (iii) tombstone
+      anchor — the deleter arm no longer fires; the
+      next-version arm is case (i)'s walk argument;
+      (iv) never-visible arm and the scan absent-key
+      derivation — `csn > S(reader)` is the target
+      predicate's own condition (`firstAfterCsnIn`). The
+      formal (RW) proof remains S3.2's obligation; this
+      is the searched-space check. S0.4 is ticked on the
+      amended definition.
 - [x] S0.5 P1 stated: graph as a function of the execution,
       `Bool` edge predicates (ww/wr/rw, incl. the
       tombstone-absent and never-visible rw cases),
@@ -261,7 +377,9 @@ Mathlib/Batteries). Build with `lake build` in this directory.
       `decide` smoke checks pin a wr edge and the
       canonical write-skew 2-cycle (a cycle containing a
       dangerous structure with `Ta = Tc`); whole-project
-      `lake build` green, no `sorry`
+      `lake build` green, no `sorry`. The deleter arm
+      of the graph was amended at Gate 0 — see the
+      falsified-originals record and S0.4
 - [x] S0.6 Minimal writer/crash durable model (`DurableState`
       + flush/crash steps — enough to exhibit End-durable /
       publish-torn); torn-data-page decision taken and
@@ -340,8 +458,25 @@ Mathlib/Batteries). Build with `lake build` in this directory.
       `NoLossStatement` are carried as `def … : Prop` (no
       `sorry`); whole-project `lake build` green (205
       jobs)
-- [ ] Gate 0 — statements frozen; boundary statement above
-      refreshed; axiom audit trivially clean (no proofs yet)
+- [x] Gate 0 — CLOSED 2026-12-05: statements frozen
+      (Theorem P1 in the commissioned form over the
+      amended §3.3 graph — deleter arm restricted to
+      non-applying marks per Ryo's decision, S0.4 re-run
+      clean; Theorem P2-det and the no-loss corollary as
+      stated at S0.7 over the S0.6 durable model, with the
+      torn-page landed-or-absent assumption named in
+      `DurableStateOk`); boundary statement above
+      refreshed; axiom audit re-run — the 14 named Stage 0
+      artefact theorems of `Proofs/Pinning.lean` each
+      depend only on the standard axioms (`propext`,
+      `Classical.choice`, `Quot.sound`), no `sorryAx`, no
+      project axioms (scratch audit run, log
+      `~/workspace/s04-rerun/axiom-audit.log`); the
+      headline theorems are carried `def … : Prop`
+      statements with no proofs yet, their audit lines
+      scheduled at Stages 3/4 per
+      `Proofs/AxiomAudit.lean`. No `sorry` anywhere in
+      `Proofs/`.
 
 ## Stage 1 — pure ties [parallel with Stage 2]
 

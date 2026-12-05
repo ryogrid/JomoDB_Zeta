@@ -2,8 +2,12 @@
   Pinning — the pinned Stage 0 artefacts of S0.4
   (PROOF-PLAN.md §3.3, TODO-PROOF.md S0.4). Artefacts
   1–3 are the plan's three-part pins; artefact 4 is the
-  falsification the S0.4 search found, recorded per the
-  falsification protocol (TODO-PROOF.md header).
+  falsification the S0.4 search found against the graph
+  as first defined at S0.5, recorded per the falsification
+  protocol (TODO-PROOF.md header) — under the amended
+  definition (Ryo's decision, 2026-12-05) it stands as a
+  negative artefact: the execution is genuine, the
+  spurious edge is gone, and no cycle forms.
 
   Each artefact is three-part: the **execution term** (a
   label list), the **computed graph** (the `Bool` edge
@@ -39,6 +43,7 @@
 -/
 
 import Proofs.P1Statement
+import Proofs.Search
 
 namespace Pinning
 
@@ -221,15 +226,16 @@ theorem chain_noCycle : ¬ IsCycle chainAbortLs [1, 2, 3, 4] := by
   rw [show isVertex (factsOf chainAbortLs) 1 = false from rfl] at hv
   exact Bool.false_ne_true hv
 
-/-! ### Artefact 4 — the S0.4 falsification (statement-level)
+/-! ### Artefact 4 — the S0.4 falsification, now negative
 
 Found by the exhaustive search (2 workers, keys `{1, 2}`,
 depth 14; the first violating execution it reported,
-independently re-verified here against the replay). This
-is a **falsification of Theorem P1 as stated at S0.5**,
-recorded per the falsification protocol — the decision it
-calls for is Ryo's, and nothing below patches the model
-or the graph to hide it.
+independently re-verified against the replay in
+`~/workspace/s04-search/violation-verify.lean`). This was
+a **falsification of Theorem P1 as stated at S0.5** — of
+the graph definition, not of the model or the theorem:
+`rwRaw`'s deleter arm fired against the tombstone anchor
+unconditionally.
 
 The execution: `T1` writes keys 1 and 2, then delete-marks
 its own key-1 version, and commits (csn 1). `T2` begins
@@ -238,30 +244,27 @@ its own key-1 version, and commits (csn 1). `T2` begins
 so the walk stops on the tombstone — and key 2 reads
 `T1`'s version. `T2` commits (csn 2).
 
-The graph: a wr edge `1 → 2` (the key-2 read) and an rw
-edge `2 → 1` — the latter from `rwRaw`'s **deleter arm
-against the tombstone anchor**: the anchor version's
-deleter is `T1`, so an antidependency `2 →rw 1` is
-recorded even though `csn(1) = 1 ≤ S(2) = 1` — `T2`'s
-snapshot already contains `T1`'s delete; the read is a
-consequence of it, not an antidependency against it. The
-(RW) commit-order fact of plan §6.1.5 (`rw` implies
-`csn(target) > S(reader)`) fails for exactly this arm in
-exactly this case (mark applying at the reader's
-snapshot); in the visible-anchor case the arm is sound
-(a non-applying mark has `csn > S(reader)`). The 2-cycle
-`[1, 2]` therefore closes with no dangerous structure:
-the only rw edge runs `2 → 1`, and a dangerous structure
-needs rw edges in both directions.
+Under the S0.5 graph the deleter arm recorded an rw edge
+`2 → 1` (the anchor version's deleter is `T1`), although
+`csn(1) = 1 ≤ S(2) = 1` — `T2`'s snapshot already contains
+`T1`'s delete; the read is a consequence of it, not an
+antidependency against it — closing the 2-cycle `[1, 2]`
+with no dangerous structure and breaking the (RW)
+commit-order fact of plan §6.1.5 for exactly this arm in
+exactly this case.
 
-The candidate restatements are the coordinator's/Ryo's
-call, not this artefact's: restrict `rwRaw`'s deleter arm
-to anchors the reader actually observed (non-applying
-marks — `anchorVisible = true`), which restores the (RW)
-fact in all four rw cases; or amend the theorem. Stage 3
-is blocked on the decision. -/
+**Resolution (Ryo's decision, 2026-12-05):** the
+definition was amended, not the theorem — the deleter arm
+is restricted to non-applying marks (`anchorVisible`;
+`Proofs/P1Statement.lean`, plan §3.3). Under the amended
+graph this artefact is **negative**: the execution below
+is still genuine, but the spurious rw edge is absent and
+no cycle forms, as the kernel checks below pin. The
+falsified S0.5 form is recorded in TODO-PROOF.md's
+falsified-originals section. -/
 
-/-- The falsifying execution term. -/
+/-- The execution term (unchanged from the falsification
+record). -/
 def falsifyLs : List Label :=
   [.begin 1, .acquire 1 1, .acquire 1 2,
    .stage 1 1 ⟨#[11]⟩, .stage 1 2 ⟨#[11]⟩,
@@ -269,20 +272,23 @@ def falsifyLs : List Label :=
    .applyWrite 1 1, .commit 1,
    .begin 2, .scan 2 0 3 [(2, ⟨#[11]⟩)], .commit 2]
 
-/-- It is a genuine execution of the guarded model. -/
+/-- It is still a genuine execution of the guarded model. -/
 theorem falsify_isExecution : ∃ s, Execution falsifyLs s :=
   ⟨_, rfl⟩
 
-/-- The computed graph: exactly the wr edge `1 → 2` and
-the tombstone-deleter rw edge `2 → 1`. -/
+/-- The computed graph under the amended definition:
+exactly the wr edge `1 → 2`; the spurious tombstone-
+deleter rw edge `2 → 1` is absent, and there are no other
+edges. -/
 theorem falsify_graph :
-    edgeWR falsifyLs 1 2 = true ∧ edgeRW falsifyLs 2 1 = true
+    edgeWR falsifyLs 1 2 = true ∧ edgeRW falsifyLs 2 1 = false
     ∧ edgeRW falsifyLs 1 2 = false ∧ edgeWR falsifyLs 2 1 = false
     ∧ edgeWW falsifyLs 1 2 = false ∧ edgeWW falsifyLs 2 1 = false :=
   ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
 
-/-- The (RW) fact fails for the `2 →rw 1` edge:
-`csn(1) = 1 ≤ S(2) = 1`; and the key-1 read event is a
+/-- The numbers that made the S0.5 form fail (unchanged —
+they are facts about the execution, not the graph):
+`csn(1) = 1 ≤ S(2) = 1`; the key-1 read event is a
 tombstone anchor (`anchorVisible = false`, creator 1),
 while the key-2 event is a visible anchor. -/
 theorem falsify_numbers :
@@ -294,38 +300,25 @@ theorem falsify_numbers :
       = [(2, 1, false, 1), (2, 2, true, 1)] :=
   ⟨rfl, rfl⟩
 
-/-- The relational check: `[1, 2]` is a cycle of `G(E)`,
-and it contains no dangerous structure. Together with
-`falsify_isExecution`, this falsifies `P1Statement` as
-stated at S0.5. -/
-theorem falsify_cycle : IsCycle falsifyLs [1, 2] :=
-  ⟨by decide, by decide, by decide⟩
+/-- The relational check: under the amended graph neither
+`[1, 2]` nor `[2, 1]` is a cycle (wrap-around adjacency
+needs `edgeAny 2 1`, which is false), and the search
+verdict on the execution is `(ok, no cycle)`. -/
+theorem falsify_noCycle : ¬ IsCycle falsifyLs [1, 2] := by
+  intro h
+  have h2 := h.2.2
+  rw [show adjWrapOk (edgeAny falsifyLs) [1, 2] = false from rfl]
+    at h2
+  exact Bool.false_ne_true h2
 
-theorem falsify_noDangerous :
-    ¬ HasDangerousStructure falsifyLs [1, 2] := by
-  rintro ⟨Ta, Tb, Tc, hds, -⟩
-  have hcomm : committedList (factsOf falsifyLs) = [1, 2] := rfl
-  have mem : ∀ T : TxId, isVertex (factsOf falsifyLs) T = true →
-      T = 1 ∨ T = 2 := by
-    intro T hT
-    have hmem : T ∈ committedList (factsOf falsifyLs) :=
-      of_decide_eq_true hT
-    rw [hcomm] at hmem
-    simpa [List.mem_cons, List.mem_singleton] using hmem
-  have hTa := mem Ta hds.1
-  have hTb := mem Tb hds.2.1
-  have hTc := mem Tc hds.2.2.1
-  have r1 : edgeRW falsifyLs Ta Tb = true := hds.2.2.2.1
-  have r2 : edgeRW falsifyLs Tb Tc = true := hds.2.2.2.2.1
-  have e12 : edgeRW falsifyLs 1 2 = false := rfl
-  have e11 : edgeRW falsifyLs 1 1 = false := rfl
-  have e22 : edgeRW falsifyLs 2 2 = false := rfl
-  rcases hTa with rfl | rfl <;> rcases hTb with rfl | rfl
-  · rw [e11] at r1; exact Bool.noConfusion r1
-  · rw [e12] at r1; exact Bool.noConfusion r1
-  · rcases hTc with rfl | rfl
-    · rw [e11] at r2; exact Bool.noConfusion r2
-    · rw [e12] at r2; exact Bool.noConfusion r2
-  · rw [e22] at r1; exact Bool.noConfusion r1
+theorem falsify_noCycle' : ¬ IsCycle falsifyLs [2, 1] := by
+  intro h
+  have h2 := h.2.2
+  rw [show adjWrapOk (edgeAny falsifyLs) [2, 1] = false from rfl]
+    at h2
+  exact Bool.false_ne_true h2
+
+theorem falsify_verdict :
+    Search.verdictOf falsifyLs = (true, false) := rfl
 
 end Pinning
