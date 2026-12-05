@@ -37,6 +37,7 @@ import Proofs.Graph
 import Proofs.EdgeFacts
 import Proofs.Exhibits
 import Proofs.CycleTheorem
+import Proofs.Classification
 
 -- S2.1 (Stage 2, complete as amended 2026-12-05):
 -- well-formedness of the initial state, preservation
@@ -232,7 +233,7 @@ import Proofs.CycleTheorem
 -- re-checks of the S0.4 interposition artefacts (not
 -- guarded-model executions; no amended-graph cycles).
 -- (The classification proof and Theorem P1's assembly
--- follow S3.3 and add their lines then.)
+-- are the S3.4 classification block below.)
 #print axioms Exhibits.writeSkew_shape
 #print axioms Exhibits.writeSkew_isWriteSkew
 #print axioms Exhibits.readSkew_isExecution
@@ -257,3 +258,16 @@ import Proofs.CycleTheorem
 #print axioms P1.snapOf_lt_csnOf_of_vertex
 #print axioms P1.cycle_has_dangerous_structure
 #print axioms P1.cycle_theorem_full
+
+-- S3.4 (Stage 3, classification half): the anomaly
+-- classification (plan §6.1 item 7) — every dangerous
+-- structure is a write skew or a read skew — its
+-- per-cycle form, the two non-vacuity witnesses, and
+-- Theorem P1 assembled in the plan's final form
+-- (`P1.theorem_P1`: the frozen headline, the classified
+-- per-cycle form, and both branches inhabited).
+#print axioms P1.dangerous_structure_classified
+#print axioms P1.cycle_has_classified_dangerous_structure
+#print axioms P1.writeSkew_inhabited
+#print axioms P1.readSkew_inhabited
+#print axioms P1.theorem_P1

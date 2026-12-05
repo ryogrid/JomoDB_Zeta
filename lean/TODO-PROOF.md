@@ -155,9 +155,26 @@ Mathlib/Batteries). Build with `lake build` in this directory.
 
 ## Proven/unproven boundary (plan §5.2, summary)
 
-- Machine-checked (when the stages below complete): P1 and
-  P2-det about the model; the pure codec and `spliceSpans`
-  ties; the Stage 0 falsification artefacts. P1's graph is
+- Machine-checked: **P1 about the model — COMPLETE
+  (Gate 3, 2026-12-06). Theorem P1 as proved
+  (`P1.theorem_P1`, `Proofs/Classification.lean`): for
+  every execution of the guarded model, every cycle in
+  `G(E)` contains a dangerous structure on three
+  consecutive vertices of the cycle, and that structure
+  is one of the two named shapes — a write skew
+  (`P1.IsWriteSkew`) or a read skew (`P1.IsReadSkew`) —
+  and both shapes occur (the write-skew exhibit
+  `P1.skewLs`; the read-skew exhibit
+  `Exhibits.readSkewLs`). The statement is bound-free
+  (plan §3.4), hence strictly stronger than the
+  commissioned form; the S0.4-falsified original forms
+  (the pre-FCW commissioned headline and its single-rw
+  strengthening, and the S0.5 deleter arm) remain
+  recorded as falsified in the record above and are not
+  the proved statement.** P2-det about the model is
+  Stages 4–5, not yet proved. Also machine-checked: the
+  pure codec and `spliceSpans` ties; the Stage 0
+  falsification artefacts. P1's graph is
   the amended §3.3 graph (Gate 0, 2026-12-05: the rw
   deleter arm is restricted to marks that do not apply at
   the reader's snapshot — see the falsified-originals
@@ -843,21 +860,66 @@ Mathlib/Batteries). Build with `lake build` in this directory.
       gap by splitting once at `Tc` and reading both
       predecessors off that single decomposition. Axiom
       audit: only propext / Classical.choice / Quot.sound.
-- [ ] S3.4 Classification + non-vacuity: every dangerous
+- [x] S3.4 Classification + non-vacuity: every dangerous
       structure is WriteSkew or ReadSkew (§6.1.7); exhibits
       computed for both branches (the ReadSkew-branch exhibit
       located by the S0.4 search or constructed here); the
       interposition artefacts of S0.4 re-checked as negative
       exhibits (not guarded-model executions); Theorem P1
       assembled
+      — COMPLETE, 2026-12-06, in two halves. Exhibit half:
+      `Proofs/Exhibits.lean` — `P1.skewLs`'s dangerous
+      structure `(1, 2, 1)` classified `IsWriteSkew`; no
+      ReadSkew-branch execution was pinned by the S0.4
+      record, so one was constructed (§6.1 item 7's second
+      arm): the rw 3-cycle `Exhibits.readSkewLs`, whose
+      dangerous structure `(1, 2, 3)` fails the write-skew
+      shape's third clause and is `IsReadSkew`; the S0.4
+      interposition artefacts re-checked as negative
+      exhibits (not guarded-model executions; no
+      amended-graph cycles; artefact 4's spurious
+      deleter-arm edge absent). Classification half:
+      `Proofs/Classification.lean` —
+      `P1.dangerous_structure_classified` (every dangerous
+      structure is `IsWriteSkew` or `IsReadSkew`, by the
+      case split on `WriteSkewShape` that §6.1 item 7
+      prescribes), its per-cycle form
+      `P1.cycle_has_classified_dangerous_structure`, the
+      two non-vacuity witnesses `P1.writeSkew_inhabited` /
+      `P1.readSkew_inhabited`, and Theorem P1 assembled as
+      `P1.theorem_P1` (the frozen headline `P1Statement`,
+      the classified per-cycle form, and both branches
+      inhabited — the plan prescribes no Lean name for the
+      assembled theorem; `theorem_P1` was chosen here).
+      Nothing falsified, nothing weakened. Axiom audit:
+      only propext / Classical.choice / Quot.sound.
 - [ ] S3.5 [optional, droppable] Form 2 corollary:
       no dangerous structure ⇒
       conflict-equivalent to the csn-order serial history
       (topological-order construction + history equivalence +
       csn-order argument — F-3)
-- [ ] Gate 3 — **first deliverable unit (Stages 0–3)
+- [x] Gate 3 — **first deliverable unit (Stages 0–3)
       complete**: axiom audit re-run; boundary statement
       refreshed; Theorem P1 restated exactly as proved
+      — CLOSED (2026-12-06): the axiom audit was
+      re-run over the full `Proofs` library with S3.4's
+      theorems registered in `Proofs/AxiomAudit.lean`
+      (114 `#print axioms` lines; every line reports a
+      subset of `propext`, `Classical.choice`,
+      `Quot.sound` — 83 lines all three, 16
+      `propext`/`Quot.sound`, 13 `propext` only, 2 no
+      axioms — and `sorryAx` appears nowhere), `lake
+      build` is green (241 jobs), and the boundary
+      statement above is refreshed: Theorem P1 stands as
+      proved in `P1.theorem_P1` — every cycle of `G(E)`
+      contains a dangerous structure that is a write
+      skew or a read skew, both shapes inhabited, the
+      statement bound-free — while the falsified
+      original forms remain recorded as falsified in
+      the record above. S3.5 was skipped as droppable
+      (its checkbox stays open; the commission's
+      sentence is discharged by the headline +
+      classification, plan §3.3).
 
 ## Stage 4 — P2 recovery correctness
 

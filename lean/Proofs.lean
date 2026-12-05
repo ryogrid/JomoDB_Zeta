@@ -189,8 +189,8 @@ import Proofs.EdgeFacts
 -- and the S0.4 interposition artefacts re-checked as
 -- negative exhibits — not executions of the guarded model,
 -- and no cycles of the amended graph. The classification
--- proof and Theorem P1's assembly are S3.4's other half
--- and follow S3.3.
+-- proof and Theorem P1's assembly are S3.4's other half,
+-- in `Proofs/Classification.lean` below.
 import Proofs.Exhibits
 
 -- The P1 cycle theorem (plan §6.1.6; TODO-PROOF S3.3):
@@ -200,3 +200,14 @@ import Proofs.Exhibits
 -- self-snapshot fact `S(T) < csn(T)` for a vertex,
 -- proved there by a lockstep trace induction.
 import Proofs.CycleTheorem
+
+-- The anomaly classification and the final assembly of
+-- Theorem P1 (plan §3.3, §6.1 item 7; TODO-PROOF S3.4):
+-- every dangerous structure is a write skew or a read
+-- skew (case split on the write-skew shape), every cycle
+-- therefore contains a classified dangerous structure,
+-- both branches are inhabited by the Exhibits witnesses,
+-- and `P1.theorem_P1` assembles the frozen headline, the
+-- classified per-cycle form, and the non-vacuity
+-- witnesses into the plan's final form.
+import Proofs.Classification
