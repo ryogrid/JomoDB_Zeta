@@ -35,6 +35,7 @@ import Proofs.Visibility
 import Proofs.Publication
 import Proofs.Graph
 import Proofs.EdgeFacts
+import Proofs.Exhibits
 
 -- S2.1 (Stage 2, complete as amended 2026-12-05):
 -- well-formedness of the initial state, preservation
@@ -222,3 +223,26 @@ import Proofs.EdgeFacts
 #print axioms EdgeFacts.ww_csn_lt
 #print axioms EdgeFacts.rw_snap_lt_csn
 #print axioms EdgeFacts.no_interposition
+
+-- S3.4 (Stage 3, exhibit half): the non-vacuity exhibits
+-- of plan §6.1 item 7 — the write-skew classification of
+-- the canonical execution, the constructed ReadSkew
+-- 3-cycle and its non-shape proof, and the negative
+-- re-checks of the S0.4 interposition artefacts (not
+-- guarded-model executions; no amended-graph cycles).
+-- (The classification proof and Theorem P1's assembly
+-- follow S3.3 and add their lines then.)
+#print axioms Exhibits.writeSkew_shape
+#print axioms Exhibits.writeSkew_isWriteSkew
+#print axioms Exhibits.readSkew_isExecution
+#print axioms Exhibits.readSkew_numbers
+#print axioms Exhibits.readSkew_graph
+#print axioms Exhibits.readSkew_cycle
+#print axioms Exhibits.readSkew_dangerous
+#print axioms Exhibits.readSkew_not_writeSkewShape
+#print axioms Exhibits.readSkew_isReadSkew
+#print axioms Exhibits.interp_not_execution
+#print axioms Exhibits.interp_noCycle
+#print axioms Exhibits.chain_not_execution
+#print axioms Exhibits.chain_noCycle
+#print axioms Exhibits.falsify_negative

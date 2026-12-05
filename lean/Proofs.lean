@@ -179,3 +179,16 @@ import Proofs.Publication
 -- anchorVisible-gated deleter arm, absent anchor, scan);
 -- and no interposition edge exists.
 import Proofs.EdgeFacts
+
+-- The non-vacuity exhibits (plan §3.3, §6.1 item 7;
+-- TODO-PROOF S3.4, exhibit half): the canonical write-skew
+-- execution classified as `IsWriteSkew`; a constructed
+-- 3-cycle of rw antidependencies classified as
+-- `IsReadSkew` (no ReadSkew-branch execution is pinned by
+-- the S0.4 record, so this one is constructed in Stage 3);
+-- and the S0.4 interposition artefacts re-checked as
+-- negative exhibits — not executions of the guarded model,
+-- and no cycles of the amended graph. The classification
+-- proof and Theorem P1's assembly are S3.4's other half
+-- and follow S3.3.
+import Proofs.Exhibits
