@@ -50,9 +50,10 @@ import Proofs.Visibility
 -- preservation of the strengthened chain invariant
 -- `LockInv` and its reachability corollary, commit-order
 -- agreement along each chain, deleter-after-creator, the
--- strongest-true chain csn-monotonicity at reachable
--- states, and the pinned falsification of
--- `ChainCsnMonotone` as stated at S0.3.
+-- adopted chain csn-monotonicity (`Model.ChainCsnMonotone`,
+-- corrected form) at reachable states, and the pinned
+-- falsification of the S0.3 strict statement
+-- (`Model.ChainCsnMonotone_strict`).
 #print axioms Model.applyWrite_lock_and_effect
 #print axioms Model.lockInv_step
 #print axioms Model.lockInv_of_execution
@@ -60,7 +61,7 @@ import Proofs.Visibility
 #print axioms Model.commit_order_agrees_of_reachable
 #print axioms Model.deleter_commits_after_creator
 #print axioms Model.deleter_commits_after_creator_of_reachable
-#print axioms Model.chainCsnMonotone'_of_reachable
+#print axioms Model.chainCsnMonotone_of_reachable
 #print axioms Model.chainCsnMonotone_falsified
 
 -- S1.4 (Stage 1): the segmented valid prefix — every scan

@@ -126,12 +126,20 @@ Mathlib/Batteries). Build with `lake build` in this directory.
   paths are the design's). Strongest true form, proved at
   S2.2: **`ChainCsnMonotone'`** — csns weakly decrease
   head-to-tail, strictly across distinct creators
-  (`Model.chainCsnMonotone'_of_reachable`). Stage 3 is
+  (`Model.chainCsnMonotone_of_reachable`). Stage 3 is
   unaffected: its (WW) fact (§6.1.5) and the graph's edges
   quantify over distinct transactions only (`edgeWW`
-  already requires distinct endpoints). The S0.3 statement
-  in `Proofs/Model.lean` is left untouched pending Ryo's
-  decision, per the falsification protocol.
+  already requires distinct endpoints). ADOPTED (Ryo's
+  decision, 2026-12-06): the corrected form is now the
+  formal invariant — `ChainCsnMonotone` in
+  `Proofs/Model.lean` states the weak / strict-across-
+  distinct-creators form, proved as
+  `Model.chainCsnMonotone_of_reachable`; the S0.3 strict
+  statement survives only as
+  `Model.ChainCsnMonotone_strict` in
+  `Proofs/LockLemmas.lean`, the object of the falsification
+  pin above. PROOF-PLAN §3.1 and §6.1.2 are corrected in
+  place with marked correction notes.
 - **P2, commissioned form** — "the recovered content equals
   the system state at the last completed checkpoint".
   FALSIFIED (semantics F7): ARIES recovery returns the
@@ -234,7 +242,10 @@ Mathlib/Batteries). Build with `lake build` in this directory.
       active) are recorded in the module header; streaming
       collapsed per OD-P3 (`stream_put` = `stage`, the
       `applyWrite` guard subsumes the open-time check);
-      `ChainCsnMonotone` stated, not proved; two kernel-`rfl`
+      `ChainCsnMonotone` stated, not proved (the statement
+      was corrected at S2.2 and the corrected form adopted
+      as the invariant on 2026-12-06 — see the
+      falsified-originals record); two kernel-`rfl`
       smoke executions included (write/commit/read, and the
       FCW guard disabling the interposing `applyWrite`);
       whole-project `lake build` green (199 jobs), no `sorry`
@@ -716,12 +727,19 @@ Mathlib/Batteries). Build with `lake build` in this directory.
       falsified-originals record. The strongest true form
       `ChainCsnMonotone'` (weak decrease in general, strict
       across distinct creators) is proved at every reachable
-      state (`chainCsnMonotone'_of_reachable`); Stage 3
+      state (`chainCsnMonotone_of_reachable`); Stage 3
       consumes only the distinct-creator form (`edgeWW`
       already quantifies over distinct endpoints), so
       nothing downstream changes. Axiom audit: only propext
       / Classical.choice / Quot.sound (the two order facts
-      need only propext).
+      need only propext). ADOPTED (Ryo's decision,
+      2026-12-06): the corrected form is now the formal
+      invariant — it is stated as `Model.ChainCsnMonotone`
+      in `Proofs/Model.lean`, replacing the S0.3 strict
+      statement there; the strict statement survives only
+      as `Model.ChainCsnMonotone_strict` in
+      `Proofs/LockLemmas.lean`, the object of the
+      falsification pin.
 - [x] S2.3 Visibility = `stateAt` (§6.1.3: every get/scan label
       equals the §3.2 function, and the function equals
       `stateAt S(T)` overlaid with own writes)

@@ -732,22 +732,38 @@ def Reachable (s : State) : Prop :=
 
 /-! ### The chain csn-monotonicity invariant (statement)
 
-Along any key's version chain, the creators' commit sequence
-numbers strictly decrease from head to tail (plan §3.1).
-Stated here as the named obligation; the proof — from the
-FCW guard plus lock serialisation — is S2.2's. -/
+Along any key's version chain, the committed creators'
+commit sequence numbers weakly decrease from head to tail,
+and strictly decrease across distinct creators (plan §3.1,
+as corrected). Stated here as the named invariant; the
+proof — from the FCW guard plus lock serialisation — is
+S2.2's (`Model.chainCsnMonotone_of_reachable` in
+`Proofs/LockLemmas.lean`).
 
-/-- **Chain csn-monotonicity.** For every key, and every
-pair of adjacent versions `v` (newer) and `u` (immediately
-older) in its chain whose creators both committed,
-`csn (creator u) < csn (creator v)`. -/
+History: as first stated at S0.3 this required the strict
+inequality over ALL adjacent pairs. S2.2 falsified that
+form: a transaction may stack two versions on one key in
+one episode, and the two share a creator and commit at one
+csn, so the strict inequality fails on the diagonal (the
+kernel-checked pin is `Model.chainCsnMonotone_falsified`
+in `Proofs/LockLemmas.lean`, against the S0.3 statement
+preserved there as `Model.ChainCsnMonotone_strict`). Per
+Ryo's decision (2026-12-06), the corrected form below is
+the invariant. -/
+
+/-- **Chain csn-monotonicity (corrected form, adopted
+2026-12-06).** For every key, and every pair of adjacent
+versions `v` (newer) and `u` (immediately older) in its
+chain whose creators both committed, `csn (creator u) ≤
+csn (creator v)`, with strict inequality when the two
+creators are distinct transactions. -/
 def ChainCsnMonotone (s : State) : Prop :=
   ∀ (k : Key) (pre : List Version) (v u : Version) (post : List Version),
     chainOf s k = pre ++ v :: u :: post →
-    ∀ (cNew cOld : Nat),
+    ∀ {cNew cOld : Nat},
       statusOf s v.creator = .committed cNew →
       statusOf s u.creator = .committed cOld →
-      cOld < cNew
+      cOld ≤ cNew ∧ (v.creator ≠ u.creator → cOld < cNew)
 
 /-! ### Smoke checks
 

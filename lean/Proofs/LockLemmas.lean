@@ -16,20 +16,23 @@ Plan §6.1.2 / TODO-PROOF S2.2. The four deliverables:
   is strictly smaller.
 * **Deleter commits after creator** — `deleter_commits_after_creator`.
 * **Chain csn-monotonicity** — see the falsification note at the end
-  of this file: `Model.ChainCsnMonotone` as stated at S0.3 is FALSE
-  (a transaction may stack two versions on one key in one episode;
-  both creators are itself, committing at one csn, so the strict
-  inequality fails on the diagonal). The strongest true form,
-  `ChainCsnMonotone'`, is proved as `chainCsnMonotone'_of_reachable`:
-  csns weakly decrease head-to-tail, strictly across distinct
-  creators. Stage 3 consumes only the distinct-creator form
-  (`edgeWW` already quantifies over distinct endpoints), so nothing
-  downstream changes.
+  of this file: the invariant as first stated at S0.3 (strict
+  decrease over ALL adjacent pairs) is FALSE (a transaction may
+  stack two versions on one key in one episode; both creators are
+  itself, committing at one csn, so the strict inequality fails
+  on the diagonal). The strongest true form — csns weakly decrease
+  head-to-tail, strictly across distinct creators — was adopted
+  as `Model.ChainCsnMonotone` itself (Ryo's decision, 2026-12-06)
+  and is proved as `chainCsnMonotone_of_reachable`. Stage 3
+  consumes only the distinct-creator form (`edgeWW` already
+  quantifies over distinct endpoints), so nothing downstream
+  changes.
 
 ## The strengthened invariant
 
-`ChainCsnMonotone` itself is not inductive, and neither is its
-weak/strict restatement: at a `commit` step the new csn `commitSeq+1`
+`ChainCsnMonotone` is not inductive in either its original
+strict form or the adopted corrected form: at a `commit` step
+the new csn `commitSeq+1`
 must be compared against csns assigned earlier, and at an abort the
 chain surgery (filter + deleter-mark clearing) must preserve the
 order facts for the survivors. The inductive strengthening proved
@@ -1132,30 +1135,48 @@ theorem deleter_commits_after_creator_of_reachable {s : State}
 /-! ### Chain csn-monotonicity: falsification and the
 strongest true form
 
-`Model.ChainCsnMonotone` (S0.3's named obligation) quantifies
-over ALL adjacent pairs with a strict inequality. That is
-false for the model: nothing in `stage`/`applyWrite` stops a
-transaction from applying two staged writes to the same key
-in one episode — the second `stage` needs only `T` active and
-holding the lock (it still does), and the second `applyWrite`'s
-FCW creator test passes trivially against its own head version.
-The two versions share a creator, hence commit at one csn, and
-the strict inequality becomes `N < N`. The execution below is
-genuine (kernel-checked), so the stated invariant — not the
-model — is what gives: plan §3.1's justification ("a version is
-created only by the lock holder, under the FCW guard") silently
-assumes the new head's creator differs from the transaction
-applying the write.
+The invariant as first stated at S0.3 (S0.3's named
+obligation) quantifies over ALL adjacent pairs with a strict
+inequality. That is false for the model: nothing in
+`stage`/`applyWrite` stops a transaction from applying two
+staged writes to the same key in one episode — the second
+`stage` needs only `T` active and holding the lock (it still
+does), and the second `applyWrite`'s FCW creator test passes
+trivially against its own head version. The two versions
+share a creator, hence commit at one csn, and the strict
+inequality becomes `N < N`. The execution below is genuine
+(kernel-checked), so the stated invariant — not the model —
+is what gives: plan §3.1's justification ("a version is
+created only by the lock holder, under the FCW guard")
+silently assumes the new head's creator differs from the
+transaction applying the write.
 
 The strongest true form weakens the diagonal: csns weakly
 decrease head-to-tail, strictly across distinct creators.
 That is exactly what Stage 3 consumes — graph edges join
 distinct transactions by construction (`edgeWW` already
 requires distinct endpoints), and §6.1.5/§6.1.6 only ever
-quantify over pairs of distinct transactions. The original
-statement in `Model.lean` is left untouched, per the
-falsification protocol; both forms are recorded in
-TODO-PROOF's falsified-originals section for Ryo's decision. -/
+quantify over pairs of distinct transactions. Per Ryo's
+decision (2026-12-06) the corrected form is the invariant:
+it is `Model.ChainCsnMonotone` in `Proofs/Model.lean`. The
+S0.3 strict statement is preserved verbatim below as
+`ChainCsnMonotone_strict`, solely as the object of the
+falsification pin; both forms are recorded in TODO-PROOF's
+falsified-originals section. -/
+
+/-- **The S0.3 statement, preserved verbatim (falsified).**
+Chain csn-monotonicity as first stated at S0.3: the strict
+inequality over ALL adjacent pairs. Retained only as the
+object of `chainCsnMonotone_falsified` below — it is not a
+live obligation anywhere; the adopted invariant is
+`Model.ChainCsnMonotone`. -/
+def ChainCsnMonotone_strict (s : State) : Prop :=
+  ∀ (k : Key) (pre : List Version) (v u : Version) (post : List Version),
+    chainOf s k = pre ++ v :: u :: post →
+    ∀ (cNew cOld : Nat),
+      statusOf s v.creator = .committed cNew →
+      statusOf s u.creator = .committed cOld →
+      cOld < cNew
 
 /-- The counterexample execution: transaction `1` writes key
 `7` twice in one episode and commits; its two versions are
@@ -1165,38 +1186,28 @@ def doubleCreateLabels : List Label :=
   [.begin 1, .acquire 1 7, .stage 1 7 ⟨#[65]⟩, .applyWrite 1 7,
    .stage 1 7 ⟨#[66]⟩, .applyWrite 1 7, .commit 1]
 
-/-- **Falsification pin.** `ChainCsnMonotone` as stated at
-S0.3 does not hold for the model: the state reached by
-`doubleCreateLabels` is a genuine execution state violating
-it at the adjacent pair of transaction `1`'s own versions
-(the chain there is `[⟨1, 0, #[66]⟩, ⟨1, 0, #[65]⟩]`, both
-creators committed at csn `1`, so the statement demands
-`1 < 1`). -/
+/-- **Falsification pin.** `ChainCsnMonotone_strict` — the
+statement as stated at S0.3 — does not hold for the model:
+the state reached by `doubleCreateLabels` is a genuine
+execution state violating it at the adjacent pair of
+transaction `1`'s own versions (the chain there is
+`[⟨1, 0, #[66]⟩, ⟨1, 0, #[65]⟩]`, both creators committed at
+csn `1`, so the statement demands `1 < 1`). -/
 theorem chainCsnMonotone_falsified :
-    ∃ s, Execution doubleCreateLabels s ∧ ¬ ChainCsnMonotone s := by
+    ∃ s, Execution doubleCreateLabels s ∧ ¬ ChainCsnMonotone_strict s := by
   refine ⟨_, rfl, ?_⟩
   intro h
   have hlt := h 7 [] ⟨1, 0, ⟨#[66]⟩⟩ ⟨1, 0, ⟨#[65]⟩⟩ [] rfl 1 1 rfl rfl
   exact Nat.lt_irrefl 1 hlt
 
-/-- **Chain csn-monotonicity, strongest true form.** Like
-`ChainCsnMonotone`, but the conclusion is the weak inequality
-in general and the strict one across distinct creators. -/
-def ChainCsnMonotone' (s : State) : Prop :=
-  ∀ (k : Key) (pre : List Version) (v u : Version) (post : List Version),
-    chainOf s k = pre ++ v :: u :: post →
-    ∀ {cNew cOld : Nat},
-      statusOf s v.creator = .committed cNew →
-      statusOf s u.creator = .committed cOld →
-      cOld ≤ cNew ∧ (v.creator ≠ u.creator → cOld < cNew)
-
-/-- The strongest true form holds at every reachable state:
-adjacent pairs are `Above` pairs with an empty middle, so
-`commit_order_agrees` gives the strict inequality across
-distinct creators; on the diagonal (same creator) the two
-csns are equal by function-ness of `statusOf`. -/
-theorem chainCsnMonotone'_of_reachable {s : State} (h : Reachable s) :
-    ChainCsnMonotone' s := by
+/-- The adopted invariant `Model.ChainCsnMonotone` holds at
+every reachable state: adjacent pairs are `Above` pairs
+with an empty middle, so `commit_order_agrees` gives the
+strict inequality across distinct creators; on the diagonal
+(same creator) the two csns are equal by function-ness of
+`statusOf`. -/
+theorem chainCsnMonotone_of_reachable {s : State} (h : Reachable s) :
+    ChainCsnMonotone s := by
   obtain ⟨ls, hls⟩ := h
   have hInv := lockInv_of_execution hls
   intro k pre v u post hchain cNew cOld hN hO

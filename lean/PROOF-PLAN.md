@@ -399,22 +399,54 @@ retained as a non-execution
   horizon lemma is stated for both arms.
 
 **Invariant (chain csn-monotonicity).** Along any key's
-version chain, the creators' commit sequence numbers strictly
-decrease from head to tail: for adjacent versions `v` (newer)
-and `u` (immediately older) whose creators both committed,
-`csn(creator u) < csn(creator v)`. Justification: chain order
-is creation order, and creation is serialised by the key lock
-— a version is created only by the lock holder, and the
-previous head's creator has reached its terminal step before
-the lock changes hands (§6.1.2). When `T` creates the new head
-over `u`, the FCW guard has just verified that `u`'s creator
-did not commit after `S(T)`, i.e. `csn(creator u) ≤ S(T)`;
-and `T`'s own publication allocates a fresh sequence, so
-`csn(T) > S(T)`. Hence `csn(creator u) < csn(T)`, and
-induction over creations gives the invariant for the whole
-chain. This is the model-level fact the FCW adoption buys:
-it is what makes the ww case of the §3.3 cycle argument a
-contradiction rather than an exception (§6.1.5–6.1.6).
+version chain, the creators' commit sequence numbers weakly
+decrease from head to tail, and strictly decrease across
+distinct creators: for adjacent versions `v` (newer) and
+`u` (immediately older) whose creators both committed,
+`csn(creator u) ≤ csn(creator v)`, with strict inequality
+when the two creators are distinct transactions.
+Justification: chain order is creation order, and creation
+is serialised by the key lock — a version is created only
+by the lock holder, and the previous head's creator has
+reached its terminal step before the lock changes hands
+(§6.1.2). When `T` creates the new head over `u` with
+`creator u ≠ T`, the FCW guard has just verified that `u`'s
+creator did not commit after `S(T)`, i.e.
+`csn(creator u) ≤ S(T)`; and `T`'s own publication allocates
+a fresh sequence, so `csn(T) > S(T)`. Hence
+`csn(creator u) < csn(T)`. In the remaining case
+`creator u = T` — `T` stacking a second version over its
+own — the two versions share a creator and commit at one
+csn, so the decrease there is weak (equality). Induction
+over creations gives the invariant for the whole chain.
+This is the model-level fact the FCW adoption buys: it is
+what makes the ww case of the §3.3 cycle argument a
+contradiction rather than an exception (§6.1.5–6.1.6) —
+that argument only ever compares versions of distinct
+transactions.
+
+**Correction (S2.2, 2026-12-06).** As first written, this
+invariant required the strict inequality over ALL adjacent
+pairs. S2.2 falsified that form for the model
+(kernel-checked): a transaction may stage and apply two
+writes to one key in a single episode, stacking two of its
+own versions that commit at one csn, so the strict
+inequality demands `1 < 1` (execution
+`Model.doubleCreateLabels`; pin
+`Model.chainCsnMonotone_falsified`). The justification
+silently assumed the applying transaction differs from the
+head's creator — the gap is the diagonal case, not a model
+or design discrepancy (the model's apply paths are the
+design's). The strongest true form — weak decrease in
+general, strict across distinct creators — is what is
+stated above, and per Ryo's decision (2026-12-06) it is
+the formal invariant: `Model.ChainCsnMonotone` in
+`Proofs/Model.lean`, proved at S2.2
+(`Model.chainCsnMonotone_of_reachable`). The S0.3 strict
+statement survives only as `Model.ChainCsnMonotone_strict`
+in `Proofs/LockLemmas.lean`, the object of the
+falsification pin, and in TODO-PROOF.md's
+falsified-originals section.
 
 An **execution** is a finite list of steps from the initial
 state (empty content, `commitSeq = 0`, no transactions). A
@@ -1133,9 +1165,14 @@ Stage 0 includes deliberate probes:
    key agrees with creators' commit order** (for committed
    creators), and a deleter mark's transaction committed after
    the version's creator. With the FCW guard at the creation
-   step this yields the named invariant of §3.1 in its sharp
-   form: **chain csn-monotonicity** — creator csns strictly
-   decrease from head to tail along every key's chain.
+   step this yields the named invariant of §3.1: **chain
+   csn-monotonicity** — creator csns weakly decrease from
+   head to tail along every key's chain, strictly across
+   distinct creators. (**Correction (S2.2, 2026-12-06):**
+   as first written, this item claimed the strict decrease
+   over all adjacent pairs; that form was falsified at S2.2
+   on the same-creator diagonal and the corrected form
+   adopted — see §3.1's correction note.)
 3. **Visibility = snapshot state.** Define `stateAt (csn)`
    (the fold of committed versions with `csn' ≤ csn`). Prove
    every `get`/`scan` label equals the §3.2 function, and the

@@ -80,10 +80,12 @@ import Proofs.WellFormed
 -- `LockInv` (all-pairs commit-order facts plus the csn
 -- bound) and its preservation, commit-order agreement along
 -- each chain, deleter-after-creator, and chain
--- csn-monotonicity in its strongest true form — the S0.3
--- statement `ChainCsnMonotone` is pinned there as
--- falsified (same-creator adjacent pairs), with the
--- counterexample execution kernel-checked.
+-- csn-monotonicity — the S0.3 strict statement is pinned
+-- there as falsified (same-creator adjacent pairs, with
+-- the counterexample execution kernel-checked), and the
+-- corrected form, adopted as `Model.ChainCsnMonotone`
+-- (Ryo's decision, 2026-12-06), is proved there at every
+-- reachable state.
 import Proofs.LockLemmas
 
 -- The serialization graph of an execution and Theorem P1,
