@@ -75,6 +75,17 @@ import Proofs.Model
 -- module's blocker record).
 import Proofs.WellFormed
 
+-- The lock lemmas (plan §6.1.2; TODO-PROOF S2.2): creation
+-- only by the lock holder, the strengthened chain invariant
+-- `LockInv` (all-pairs commit-order facts plus the csn
+-- bound) and its preservation, commit-order agreement along
+-- each chain, deleter-after-creator, and chain
+-- csn-monotonicity in its strongest true form — the S0.3
+-- statement `ChainCsnMonotone` is pinned there as
+-- falsified (same-creator adjacent pairs), with the
+-- counterexample execution kernel-checked.
+import Proofs.LockLemmas
+
 -- The serialization graph of an execution and Theorem P1,
 -- stated (plan §3.3; TODO-PROOF S0.5): Bool edge predicates
 -- computed by replaying the execution, dangerous structures,
@@ -123,3 +134,14 @@ import Proofs.LogRecordTie
 -- encode/decode round trip, the A/B selection law, and
 -- seal-then-verify for tree pages.
 import Proofs.MetaPageTie
+
+-- Visibility = `stateAt` (plan §6.1.3; TODO-PROOF S2.3):
+-- get/scan labels observe exactly the §3.2 visibility
+-- function of the pre-state; that function is the
+-- bystander content `stateAt` at the reader's snapshot
+-- overlaid with the reader's own staged writes; and
+-- `P1Statement`'s `walkChain` anchor is the version
+-- `visibleVersion`'s walk stops at, in both the visible
+-- and the tombstone case. `stateAt` is definitionally
+-- `P2Statement`'s committed-content function.
+import Proofs.Visibility

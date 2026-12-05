@@ -104,6 +104,34 @@ Mathlib/Batteries). Build with `lake build` in this directory.
   `Model.lockedHeadActive_counterexample_historical`;
   invariant 4 is a component of `WellFormed`, proved for
   every reachable state (S2.1 complete).
+- **Chain csn-monotonicity as stated at S0.3 (S2.2)** —
+  "along each key's version chain, committed creators' csns
+  strictly decrease from head to tail", quantified over ALL
+  adjacent pairs. FALSIFIED for the model (2026-12-05,
+  kernel-checked): transaction `1` acquires key `7`, stages
+  and applies a write, stages and applies a second write,
+  and commits — the chain is `[⟨1, 0, #[66]⟩, ⟨1, 0, #[65]⟩]`
+  with both creators `1`, committed at csn `1`, so the
+  statement demands `1 < 1`
+  (`Model.chainCsnMonotone_falsified`, execution
+  `Model.doubleCreateLabels` in `Proofs/LockLemmas.lean`).
+  Nothing in `stage`/`applyWrite` prevents the second
+  application: the lock is still held by `1`, and the FCW
+  creator test passes trivially against its own head
+  version. Plan §3.1's justification ("a version is created
+  only by the lock holder, under the FCW guard") silently
+  assumes the applying transaction differs from the head's
+  creator — the gap is in the statement's diagonal case,
+  not a model or design discrepancy (the model's apply
+  paths are the design's). Strongest true form, proved at
+  S2.2: **`ChainCsnMonotone'`** — csns weakly decrease
+  head-to-tail, strictly across distinct creators
+  (`Model.chainCsnMonotone'_of_reachable`). Stage 3 is
+  unaffected: its (WW) fact (§6.1.5) and the graph's edges
+  quantify over distinct transactions only (`edgeWW`
+  already requires distinct endpoints). The S0.3 statement
+  in `Proofs/Model.lean` is left untouched pending Ryo's
+  decision, per the falsification protocol.
 - **P2, commissioned form** — "the recovered content equals
   the system state at the last completed checkpoint".
   FALSIFIED (semantics F7): ARIES recovery returns the
@@ -648,13 +676,53 @@ Mathlib/Batteries). Build with `lake build` in this directory.
       `dropOutcome`/`begin` boundaries. Invariant 1's order
       content is by construction (versions enter only at
       the head, leave only by filter — no step reorders).
-- [ ] S2.2 Lock lemmas (§6.1.2: creation only by the lock
+- [x] S2.2 Lock lemmas (§6.1.2: creation only by the lock
       holder; version order agrees with creators' commit
       order; deleter commits after creator; chain
       csn-monotonicity — creator csns strictly decrease from
       head to tail — from the FCW guard plus lock
       serialisation, plan §3.1)
-- [ ] S2.3 Visibility = `stateAt` (§6.1.3: every get/scan label
+      — COMPLETE with one falsified original, 2026-12-05:
+      `Proofs/LockLemmas.lean` proves
+      `applyWrite_lock_and_effect` (an `applyWrite T k` step
+      fires only with `lockHolder s k = some T`, and its
+      chain effect is exactly: push `⟨T, 0, v⟩`, mark the
+      head's deleter `T`, or nothing on an empty chain);
+      `commit_order_agrees` (+ `_of_reachable`): above/below
+      versions with distinct committed creators are strictly
+      csn-ordered — this is §6.1.5's (WW) fact for Stage 3;
+      `deleter_commits_after_creator` (+ `_of_reachable`):
+      `csn(creator) ≤ csn(deleter)`, strict for a distinct
+      deleter (the diagonal is the self-delete). All three
+      rest on the strengthened inductive invariant `LockInv`
+      (per-entry `ChainOk`: every version `VersionOk` —
+      deleter-after-creator (E) plus "an active creator's
+      marks are self-marks" (F) — and every ordered pair
+      `PairOk` — distinct-creator order (A) plus "nothing
+      foreign above an active creator" (B), the lock
+      serialisation content — plus the bound `csn ≤
+      commitSeq` for every committed status), proved initial
+      and step-preserving alongside `WellFormed`
+      (`lockInv_initial`, `lockInv_step`,
+      `lockInv_of_execution`); the all-pairs form of
+      `ChainOk` is what abort's filter surgery preserves,
+      and (B)/(F) are exactly what the `commit` transfer's
+      mixed cases consume. FALSIFIED ORIGINAL:
+      `ChainCsnMonotone` as stated at S0.3 is false for the
+      model — a transaction may apply two staged writes to
+      one key in a single episode, stacking two versions of
+      its own that commit at one csn, so the strict
+      inequality fails on the diagonal; see the
+      falsified-originals record. The strongest true form
+      `ChainCsnMonotone'` (weak decrease in general, strict
+      across distinct creators) is proved at every reachable
+      state (`chainCsnMonotone'_of_reachable`); Stage 3
+      consumes only the distinct-creator form (`edgeWW`
+      already quantifies over distinct endpoints), so
+      nothing downstream changes. Axiom audit: only propext
+      / Classical.choice / Quot.sound (the two order facts
+      need only propext).
+- [x] S2.3 Visibility = `stateAt` (§6.1.3: every get/scan label
       equals the §3.2 function, and the function equals
       `stateAt S(T)` overlaid with own writes)
 - [ ] S2.4 Publication ordering + horizon lemma (§6.1.4:

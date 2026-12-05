@@ -26,10 +26,12 @@
 -/
 
 import Proofs.WellFormed
+import Proofs.LockLemmas
 import Proofs.ValidPrefix
 import Proofs.SpliceTie
 import Proofs.LogRecordTie
 import Proofs.MetaPageTie
+import Proofs.Visibility
 
 -- S2.1 (Stage 2, complete as amended 2026-12-05):
 -- well-formedness of the initial state, preservation
@@ -42,6 +44,24 @@ import Proofs.MetaPageTie
 #print axioms Model.wellFormed_of_execution
 #print axioms Model.wellFormed_lockedHeadActive
 #print axioms Model.lockedHeadActive_counterexample_historical
+
+-- S2.2 (Stage 2): the lock lemmas — creation only by the
+-- lock holder (with the step's exact chain effect),
+-- preservation of the strengthened chain invariant
+-- `LockInv` and its reachability corollary, commit-order
+-- agreement along each chain, deleter-after-creator, the
+-- strongest-true chain csn-monotonicity at reachable
+-- states, and the pinned falsification of
+-- `ChainCsnMonotone` as stated at S0.3.
+#print axioms Model.applyWrite_lock_and_effect
+#print axioms Model.lockInv_step
+#print axioms Model.lockInv_of_execution
+#print axioms Model.commit_order_agrees
+#print axioms Model.commit_order_agrees_of_reachable
+#print axioms Model.deleter_commits_after_creator
+#print axioms Model.deleter_commits_after_creator_of_reachable
+#print axioms Model.chainCsnMonotone'_of_reachable
+#print axioms Model.chainCsnMonotone_falsified
 
 -- S1.4 (Stage 1): the segmented valid prefix — every scan
 -- stop is explained by one of the five stop conditions, and
@@ -77,3 +97,25 @@ import Proofs.MetaPageTie
 #print axioms JomoDB.Proofs.selectMetaPage_encode_error
 #print axioms JomoDB.Proofs.selectMetaPage_error_encode
 #print axioms JomoDB.Proofs.verifyChecksum_sealChecksum
+
+-- S2.3 (Stage 2): visibility = `stateAt` — the get/scan
+-- label observations are the §3.2 function of the
+-- pre-state; the read-your-writes decomposition of
+-- `readKey` into the bystander content `stateAt` at the
+-- reader's snapshot overlaid with its own staged writes
+-- (and the untouched-chain special case); the anchor
+-- agreement between `P1.walkChain` and `visibleVersion`,
+-- in the visible, tombstone, and exhaustion forms and as
+-- `P1.mkRead` records it; and the definitional tie of
+-- `stateAt` to `P2Statement`'s committed-content function.
+#print axioms Model.get_observation
+#print axioms Model.scan_observation
+#print axioms Model.readKey_decomp
+#print axioms Model.readKey_eq_stateAtKey
+#print axioms walkV_walkChain_agree
+#print axioms walkChain_visibleVersion_agree
+#print axioms walkChain_anchor_visible
+#print axioms walkChain_anchor_absent
+#print axioms walkChain_anchor_exhausted
+#print axioms mkRead_visible
+#print axioms contentAt_eq_stateAt
