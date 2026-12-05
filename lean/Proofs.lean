@@ -43,3 +43,15 @@ import Proofs.AxiomAudit
 -- finite association-list state, the FCW-guarded step
 -- function, the visibility function, both `dropOutcome` arms.
 import Proofs.Model
+
+-- The serialization graph of an execution and Theorem P1,
+-- stated (plan §3.3; TODO-PROOF S0.5): Bool edge predicates
+-- computed by replaying the execution, dangerous structures,
+-- the WriteSkew/ReadSkew classification predicates.
+import Proofs.P1Statement
+
+-- The minimal writer/crash durable model for P2 (plan §4.1;
+-- TODO-PROOF S0.6): durable segments + flush frontier, the
+-- A/B meta copies with publish-torn, landed-or-absent page
+-- write-back (the F-11 decision, recorded in the module).
+import Proofs.Durable

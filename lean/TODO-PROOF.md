@@ -86,7 +86,9 @@ Mathlib/Batteries). Build with `lake build` in this directory.
   being materialised — backed in the implementation by the
   deferred-free rule of commit `74364fc`, design `06` §5.3).
 - Assumed: the premise set (plan §1), mutex/latch atomicity,
-  and (pending S0.6) page write-back landed-or-absent.
+  and page write-back landed-or-absent (torn-page decision
+  taken at S0.6 — named platform assumption in
+  `DurableStateOk`, `Proofs/Durable.lean`).
 - Not claimed: liveness/fairness, performance, an
   unconditional proved "≥ 99 %" for P2 (plan §4.2), and the
   C++ implementation directly.
@@ -167,21 +169,79 @@ Mathlib/Batteries). Build with `lake build` in this directory.
       are guard-disabled and abort), retained as the
       regression record of the pre-FCW falsifications
       [parallel with S0.3's latter half]
-- [ ] S0.5 P1 stated: graph as a function of the execution,
+- [x] S0.5 P1 stated: graph as a function of the execution,
       `Bool` edge predicates (ww/wr/rw, incl. the
       tombstone-absent and never-visible rw cases),
       dangerous-structure definition, Theorem P1 in the
       commissioned form (plan §3.3), WriteSkew/ReadSkew
       classification predicates (the interposition-edge
       definition is retained only as falsification-record
-      vocabulary, not as part of the statement)
-- [ ] S0.6 Minimal writer/crash durable model (`DurableState`
+      vocabulary, not as part of the statement) — DONE
+      2026-12-05: `Proofs/P1Statement.lean` (namespace
+      `P1`); the graph is computed by a replay of the label
+      list through `nextState`, accumulating commit csns,
+      begin snapshots, creation events with ids, abort-
+      cleared deleter marks, and read events whose anchor
+      is the §3.2 walk's stopping version (visible, or the
+      deleted head in the tombstone/self-deleter cases);
+      the never-visible rw case targets the first committed
+      creation of the key with `csn > S(T)`, with scan
+      ranges deriving absent-key edges from the creation
+      events; vertices are the execution's committed
+      transactions, edges require distinct vertex
+      endpoints, staged-overlay reads generate no chain
+      edges; cycles are vertex lists of length ≥ 2 with
+      wrap-around adjacency (`adjWrapOk` — the minimal
+      statement-level form; S3.1's graph layer builds on
+      it); Theorem P1 is carried as `def P1Statement :
+      Prop` (no `sorry`; Stage 3 proves it and adds the
+      axiom-audit line); `WriteSkewShape` is the §3.3 A5B
+      split, `IsReadSkew` its complement over dangerous
+      structures; `InterpositionEdge` is marked
+      falsification-record vocabulary only; kernel-`rfl`/
+      `decide` smoke checks pin a wr edge and the
+      canonical write-skew 2-cycle (a cycle containing a
+      dangerous structure with `Ta = Tc`); whole-project
+      `lake build` green, no `sorry`
+- [x] S0.6 Minimal writer/crash durable model (`DurableState`
       + flush/crash steps — enough to exhibit End-durable /
       publish-torn); torn-data-page decision taken and
       recorded here, checked against `recovery.cpp`'s
       fetch-failure paths (recommendation: page write-back
       landed-or-absent as a named platform assumption in
-      `DurableStateOk` — plan §4.1, F-11)
+      `DurableStateOk` — plan §4.1, F-11) — DONE 2026-12-05:
+      `Proofs/Durable.lean` (namespace `Durable`); `DStep`
+      via the total step function `dnext` (decidable,
+      kernel-runnable, as `Model.Step`); crash is a label
+      carrying the in-flight resolutions. Exhibited by
+      kernel-`rfl` checks: a flushed EndCheckpoint survives
+      every crash resolution and an unflushed one does not;
+      a publish in flight at the crash resolves landed /
+      torn / reverted, with selection falling back on torn.
+      **Torn-page decision: the recommendation is ADOPTED —
+      page write-back is landed-or-absent, never torn, a
+      named platform assumption carried in `DurableStateOk`
+      (`PageDurable` has no torn constructor).** The code
+      check showed the recommendation is forced, not just
+      convenient: `fetch_for_recovery`
+      (recovery.cpp:253–262) reports a checksum-failed fetch
+      as Corrupt — "the one unrecoverable page case" — and
+      `apply_forward` (recovery.cpp:299–320) gives span
+      Update/CLR records no fallback: only PageImage/
+      PageRewrite records route to `install_page_image`'s
+      `load_image` bypass (recovery.cpp:273–295), so redo of
+      a span record against a torn page fails, and admitting
+      torn pages would make P2-det false as stated (design
+      `03` §3.2 and `04` §5 state the same residual failure:
+      a torn page with no FPI at/after recLSN — only the
+      checkpoint's own write-back can produce one — fails
+      `open` with Corrupt). The conditional FPI rescue is a
+      Stage 4 invariant (S4.1/S4.4), not exhibited here.
+      Meta copies, by contrast, do carry a torn state (A/B
+      selection makes publish-torn survivable), and a torn
+      log tail is absorbed as not-durable (byte-level
+      refinement is S1.4's). Whole-project `lake build`
+      green (201 jobs), no `sorry`
 - [ ] S0.7 P2 stated over the S0.6 model: segmented
       `validPrefix` specification, `lastCompletedCheckpoint`,
       `committedContentOfPrefix` (semantic, csn-order —
