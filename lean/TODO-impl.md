@@ -109,7 +109,7 @@ with `lake exe jomodb-test` once Phase 10 lands the harness.
 - [x] Cli — the REPL client (`src/cli/main.cpp` → `Cli/Main.lean`)
 - [x] Test harness — counted checks mirroring the C++ `CHECK`
       discipline (`Test/Main.lean`)
-- [ ] Port the C++ test suites (`../tests/*.cpp` → `Test/*Test.lean`);
+- [x] Port the C++ test suites (`../tests/*.cpp` → `Test/*Test.lean`);
       suite green — batches 1–4 landed (1,398,953 checks; recovery /
       restart / crash / shutdown / scheduler / vacuum green).
       ConcurrencyTest's stress witness failure is RESOLVED: root
@@ -155,9 +155,14 @@ with `lake exe jomodb-test` once Phase 10 lands the harness.
       checks, 0 failures; concurrency standalone 3x green (634
       checks each). See PORTING.md (Scheduler / LockManager /
       LogManager notes).
-      Batch 5 (stream / repl / fuzz) remains — its stream
-      scenarios land with the fcw_stream_put and stream_locking
-      reworks, whose implementation-side check is already in.
+      Batch 5 (stream / repl / fuzz) has landed (2026-12-05):
+      StreamTest (1,219 checks, incl. the fcw_stream_put and
+      stream_locking reworks), ReplTest (26), WalFuzzTest
+      (18,519), FuzzBytesTest (40,140), FuzzOpsTest (17,966;
+      oracle mirrors TxAborted exactly as the C++ oracle does).
+      FULL suite green: 1,477,523 checks, 0 failures, exit 0
+      (all 30 suites; per-suite counts identical standalone and
+      in the full run). Phase 10 is complete.
 
 ## Open decisions
 

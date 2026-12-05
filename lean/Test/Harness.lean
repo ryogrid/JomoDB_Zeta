@@ -145,6 +145,65 @@ def removeDbFiles (base : String) : IO Unit := do
         name.startsWith walPrefix) || name.startsWith spillPrefix then
       removeQuiet (dir ++ "/" ++ name)
 
+/-- MT19937-64, bit-exact with C++ `std::mt19937_64` (the batch-5 fuzz
+    suites drive their campaigns from pinned seeds, so the exact draw
+    sequence matters there, unlike the earlier batches). The state is the
+    312-word block plus the index of the next word to temper; seeding fills
+    the block with the standard recurrence and sets the index past the end
+    so the first draw twists, exactly like the C++ engine. The twist runs
+    in place in index order, which reproduces the reference generator's
+    use of already-twisted words at the wraparound, as in MT19937ar. -/
+structure Mt19937 where
+  state : Array UInt64
+  index : Nat
+
+namespace Mt19937
+
+/-- The engine seeded as `std::mt19937_64(seed)`. -/
+def seed (s : UInt64) : Mt19937 := Id.run do
+  let mut st := Array.replicate 312 0
+  st := st.set! 0 s
+  for i in [1:312] do
+    let prev := st[i - 1]!
+    st := st.set! i ((6364136223846793005 : UInt64) * (prev ^^^ (prev >>> 62)) + i.toUInt64)
+  return ⟨st, 312⟩
+
+private def twist (g : Mt19937) : Mt19937 := Id.run do
+  let mut st := g.state
+  for i in [0:312] do
+    let x := (st[i]! &&& 0xFFFFFFFF80000000) ||| (st[(i + 1) % 312]! &&& 0x7FFFFFFF)
+    let mut xa := x >>> 1
+    if x &&& 1 != 0 then
+      xa := xa ^^^ 0xB5026F5AA96619E9
+    st := st.set! i (st[(i + 156) % 312]! ^^^ xa)
+  return ⟨st, 0⟩
+
+/-- One draw: the tempered word and the advanced engine. -/
+def next (g : Mt19937) : UInt64 × Mt19937 :=
+  let g := if g.index >= 312 then twist g else g
+  let y0 := g.state[g.index]!
+  let y1 := y0 ^^^ ((y0 >>> 29) &&& 0x5555555555555555)
+  let y2 := y1 ^^^ ((y1 <<< 17) &&& 0x71D67FFFEDA60000)
+  let y3 := y2 ^^^ ((y2 <<< 37) &&& 0xFFF7EEE000000000)
+  let y4 := y3 ^^^ (y3 >>> 43)
+  (y4, ⟨g.state, g.index + 1⟩)
+
+end Mt19937
+
+/-- An MT19937-64 engine behind a reference, for imperative fuzz drivers. -/
+abbrev MtRng := IO.Ref Mt19937
+
+namespace MtRng
+
+def new (s : UInt64) : IO MtRng := IO.mkRef (Mt19937.seed s)
+
+def next (r : MtRng) : IO UInt64 := r.modifyGet Mt19937.next
+
+/-- `rng() % n`, the C++ fuzz drivers' bounded draw (n > 0). -/
+def below (r : MtRng) (n : UInt64) : IO UInt64 := return (← r.next) % n
+
+end MtRng
+
 /-- Removes a scratch directory and the plain files directly
 inside it (the log suite's per-scenario directories; the C++
 `std::filesystem::remove_all`). -/

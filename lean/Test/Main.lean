@@ -36,6 +36,11 @@ import Test.ShutdownTest
 import Test.SchedulerTest
 import Test.VacuumTest
 import Test.ConcurrencyTest
+import Test.StreamTest
+import Test.ReplTest
+import Test.WalFuzzTest
+import Test.FuzzBytesTest
+import Test.FuzzOpsTest
 
 open Test
 
@@ -65,7 +70,12 @@ def suites : List (String × (Harness → IO Unit)) :=
     ("shutdown", ShutdownTest.run),
     ("scheduler", SchedulerTest.run),
     ("vacuum", VacuumTest.run),
-    ("concurrency", ConcurrencyTest.run) ]
+    ("concurrency", ConcurrencyTest.run),
+    ("stream", StreamTest.runStreamTest),
+    ("repl", ReplTest.runReplTest),
+    ("wal_fuzz", WalFuzzTest.runWalFuzzTest),
+    ("fuzz_bytes", FuzzBytesTest.runFuzzBytesTest),
+    ("fuzz_ops", FuzzOpsTest.runFuzzOpsTest) ]
 
 /-- Runs every registered suite (the no-argument path). -/
 def runSuites : IO UInt32 := do
@@ -93,4 +103,6 @@ binary; see Test/CrashTest.lean). -/
 def main (args : List String) : IO UInt32 := do
   match args with
   | "crash-helper" :: rest => CrashTest.helperMain rest
+  | "fuzz-bytes-exercise" :: base :: mode :: _ =>
+    FuzzBytesTest.exerciseMain base mode.toNat!
   | _ => runSuites

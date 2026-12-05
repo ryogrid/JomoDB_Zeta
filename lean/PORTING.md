@@ -1171,7 +1171,40 @@ abort pass. Three structural notes, none semantic:
   post-fix form — B commits, which is what drains the
   deferral and frees A's key chain page for C's reuse, and
   the new transaction E is the crash-time loser.
-- The stream suite is batch 5 (not yet ported); its
+- The stream suite (batch 5) has since landed; its
   `fcw_stream_put` scenario and the `stream_locking`
-  rework land with it. The `streamPut` check they exercise
-  is implemented now (above).
+  rework exercise the `streamPut` check described above.
+
+## Batch 5 test-port notes (stream / repl / fuzz)
+
+The final test batch (StreamTest, ReplTest, WalFuzzTest,
+FuzzBytesTest, FuzzOpsTest) needed four adaptations worth
+recording; everything else is a check-for-check port.
+
+- **MT19937-64 in the harness** (`Test/Harness.lean`): the
+  fuzz suites' oracle draws must match the C++'s
+  `std::mt19937_64` bit for bit, so the generator is ported
+  exactly (seed expansion, in-place twist, tempering) and
+  was verified against a g++ reference over 10,000 draws
+  across the 312-draw twist boundary for five seeds.
+- **REPL pump reads one byte at a time** (`Test/ReplTest.lean`):
+  this runtime's `IO.FS.Handle.read n` waits until n bytes
+  arrive or EOF, so a chunk-sized pump sees an interactive
+  child's reply only when the child exits. Verified
+  empirically against the CLI and /bin/sh; with byte-wise
+  reads the kill -9 scenario's acknowledgements arrive
+  promptly. Transcripts are a few hundred bytes, so the
+  cost is nil. (No earlier suite read a live child's
+  output, which is why this surfaced only now.)
+- **WAL segment enumeration is a directory scan**
+  (`Test/FuzzBytesTest.lean`, as in the C++ `segment_files`):
+  truncation removes low segment indices, so probing upward
+  from index 1 finds nothing after a checkpointing
+  shutdown. Indices are preserved verbatim in the snapshot.
+- **FuzzOpsTest's driver is continuation-passing**: `Tx`
+  and the stream handles are `Type 1` and cannot be stored
+  in `IO.Ref`s, loop state, or even returned from `IO`
+  computations, so the campaign threads the handle array
+  through explicit continuations while the model state
+  (a `Std.TreeMap` oracle) stays `Type 0`. The oracle's
+  TxAborted mirroring is the C++'s, unchanged under FCW.
