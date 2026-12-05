@@ -124,7 +124,7 @@ Mathlib/Batteries). Build with `lake build` in this directory.
       (liveness/fairness of victim choice, lock-timeout aborts
       as nondeterministic aborts, vacuum safety only through
       the drop rule)
-- [ ] S0.3 Model core: `State` with finite association-list
+- [x] S0.3 Model core: `State` with finite association-list
       representations throughout (status, locks, waiting,
       registry, content, per-transaction info, collection-round
       bookkeeping), `Step` (decidable; `deadlockAbort` victim
@@ -136,7 +136,24 @@ Mathlib/Batteries). Build with `lake build` in this directory.
       S2.2); visibility function with the hoisted self-deleter
       order (plan §3.2); `dropOutcome` in both arms
       (plan §3.1). `Bool`-valued predicates; structural
-      recursion only, no `partial def`
+      recursion only, no `partial def` — DONE 2026-12-05:
+      `Proofs/Model.lean` (namespace `Model`); `Step` is
+      defined through the total step function `nextState`
+      (unique successor or `none`), so `Step`/`Execution`
+      carry `Decidable` instances and executions run by the
+      kernel — the representation choices the plan left open
+      (TxId `0` sentinel and single-use IDs, waiting
+      transactions step only via grant/`timeoutAbort`/
+      `deadlockAbort`/`abort`, `commit` requires an empty
+      staged overlay, delete over a committed tombstone is
+      step-disabled, deferral draining when no ticket is
+      active) are recorded in the module header; streaming
+      collapsed per OD-P3 (`stream_put` = `stage`, the
+      `applyWrite` guard subsumes the open-time check);
+      `ChainCsnMonotone` stated, not proved; two kernel-`rfl`
+      smoke executions included (write/commit/read, and the
+      FCW guard disabling the interposing `applyWrite`);
+      whole-project `lake build` green (199 jobs), no `sorry`
 - [ ] S0.4 Cycle-form pinning by exhaustive search over tiny
       executions (≤ 4 transactions, ≤ 4 keys, genesis versions
       allowed), run **with the FCW guard in force**: every

@@ -38,3 +38,8 @@ import JomoDB.Crc32c
 
 -- The axiom-audit skeleton; stage gates extend it.
 import Proofs.AxiomAudit
+
+-- The P1 execution model (plan §3.1–§3.2; TODO-PROOF S0.3):
+-- finite association-list state, the FCW-guarded step
+-- function, the visibility function, both `dropOutcome` arms.
+import Proofs.Model
