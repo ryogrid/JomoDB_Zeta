@@ -926,13 +926,39 @@ Mathlib/Batteries). Build with `lake build` in this directory.
 (Starts after Gate 2; commitment sequential after Gate 3's
 review — F-17.)
 
-- [ ] S4.1 Writer-side durability invariants: the full durable
+- [x] S4.1 Writer-side durability invariants: the full durable
       model extending S0.6; the F8 invariant proved inductively
       over all steps including open/recovery (a valid meta
       copy always exists; the loaded-from copy is never the
       next publish target; the retained log keeps the last
       truncating checkpoint's EndCheckpoint); named ≤ actual
       log-start form (§6.2.2)
+      — COMPLETE, 2026-12-06: `Proofs/DurableInv.lean`
+      (4,247 lines). The extended writer model `WState` /
+      `WLabel` / `wnext` is built as a new layer over S0.6
+      (no existing definition changed): checkpoint
+      completion (`endCkpt`), publish with inflight
+      tracking, crash with landed/reverted resolution,
+      truncation within the named bound, and the
+      open/recovery steps (rung 1, rung 2, republish).
+      `F8Inv` (18 components) includes the required
+      `validMeta`, `targetNe` (loaded-from is never the
+      next publish target), `truncRetained` (the last
+      truncating checkpoint's EndCheckpoint is retained),
+      and `namedStartOk` in the weakened named ≤ actual
+      form; `f8_initial`, `f8_step` (all labels, open
+      included), `f8_of_execution` proved. ONE recorded
+      restatement: the WAL rule is carried in global form
+      (`targetStamp ≤ deleted + flushedUpto`) because
+      S0.6's local form is not preserved under truncation
+      (its frontier is a local length); the two agree when
+      `deleted = 0`, and S0.6 itself is untouched.
+      Reconciliation with S4.2: `WState` records the
+      truncation licence (`truncBound`, `lastTrunc`) whose
+      numeric content is exactly `Truncation.CkptBound`'s
+      three components; the mechanical projection is left
+      to the S4.6 composition if it needs it. Axiom
+      audit: only propext / Quot.sound.
 - [x] S4.2 Truncation safety (§6.2.3: the bound's three terms
       keep every record redo, undo, and analysis need)
       — COMPLETE, 2026-12-06: `Proofs/Truncation.lean`

@@ -224,3 +224,10 @@ import Proofs.Classification
 -- S4.1's full writer model, from which it is to be
 -- projected at integration.
 import Proofs.Truncation
+
+-- Stage 4 (S4.1): the full durable model extending
+-- S0.6 (checkpoint / truncation / publish / open steps
+-- over the durable state) and the F8 writer-side
+-- durability invariant, proved initially and preserved
+-- by every step including open/recovery steps.
+import Proofs.DurableInv

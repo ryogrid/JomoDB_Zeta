@@ -39,6 +39,7 @@ import Proofs.Exhibits
 import Proofs.CycleTheorem
 import Proofs.Classification
 import Proofs.Truncation
+import Proofs.DurableInv
 
 -- S2.1 (Stage 2, complete as amended 2026-12-05):
 -- well-formedness of the initial state, preservation
@@ -299,3 +300,20 @@ import Proofs.Truncation
 #print axioms Truncation.validPrefix_suffix_preserved
 #print axioms Truncation.truncate_segs_nonempty
 #print axioms Truncation.current_segment_kept
+
+-- S4.1 (Stage 4): the F8 writer-side durability
+-- invariant — the base case, per-step preservation,
+-- and the reachability headline, with the plan-facing
+-- projections (a valid meta copy always exists; the
+-- loaded-from copy is never the next publish target;
+-- the WAL rule in global form; the last truncating
+-- checkpoint's EndCheckpoint retained; the deleted
+-- count bounded by the licensing bound).
+#print axioms DurableInv.f8_initial
+#print axioms DurableInv.f8_step
+#print axioms DurableInv.f8_of_execution
+#print axioms DurableInv.f8_valid_meta
+#print axioms DurableInv.f8_publish_target_ne_loaded
+#print axioms DurableInv.f8_wal
+#print axioms DurableInv.f8_lastTrunc_retained
+#print axioms DurableInv.f8_deleted_le_bound
