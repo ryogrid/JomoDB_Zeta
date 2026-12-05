@@ -93,6 +93,16 @@ import Proofs.LockLemmas
 -- computed by replaying the execution, dangerous structures,
 -- the WriteSkew/ReadSkew classification predicates.
 import Proofs.P1Statement
+-- The graph layer (plan §6.4 F-1; TODO-PROOF S3.1): paths
+-- and cycles as vertex lists with wrap-around adjacency —
+-- `pathOk` concatenation/decomposition, `cycOk` proved
+-- equal to `P1.adjWrapOk`, rotation invariance, the
+-- predecessor/successor (cyclic-triple) extraction at a
+-- cycle vertex, and least-csn extraction over a cycle's
+-- vertex list (`P1.IsCycle.least_csn_neighbors`, the first
+-- step of the §6.1.6 first-committer argument).
+import Proofs.Graph
+
 
 -- The minimal writer/crash durable model for P2 (plan §4.1;
 -- TODO-PROOF S0.6): durable segments + flush frontier, the
@@ -159,3 +169,13 @@ import Proofs.Visibility
 -- side hypothesis is discharged at reachable states, so
 -- the visibility decomposition is unconditional there.
 import Proofs.Publication
+
+-- The edge / commit-order facts (plan §6.1.5; TODO-PROOF
+-- S3.2): for the FCW-guarded model, a wr edge implies
+-- `csn(a) ≤ S(b)`; a ww edge implies `csn(a) ≤ S(b)`
+-- (the FCW guard fact) and `csn(a) < csn(b)`; an rw edge
+-- implies `S(a) < csn(b)` across the amended definition's
+-- read-side shapes (next-after-anchor, the
+-- anchorVisible-gated deleter arm, absent anchor, scan);
+-- and no interposition edge exists.
+import Proofs.EdgeFacts

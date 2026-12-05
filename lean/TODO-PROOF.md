@@ -785,16 +785,44 @@ Mathlib/Batteries). Build with `lake build` in this directory.
 
 ## Stage 3 — P1 graph theorem
 
-- [ ] S3.1 Graph layer: cycles as vertex lists with
+- [x] S3.1 Graph layer: cycles as vertex lists with
       wrap-around adjacency; path concatenation/decomposition
       lemmas; least-csn extraction over a cycle's vertex list
       (F-1)
-- [ ] S3.2 Edge/commit-order facts (§6.1.5: (W) wr implies
+      — COMPLETE, 2026-12-06: `Proofs/Graph.lean` (715
+      lines). Generic layer over an arbitrary `Bool`
+      adjacency: `pathOk` concatenation/decomposition,
+      `wrapOk` proved identical to `P1.adjWrapOk.go` and
+      `cycOk` proved equal to `P1.adjWrapOk`
+      (`cycOk_eq_adjWrapOk`), rotation invariance,
+      predecessor/successor cyclic-triple extraction at a
+      cycle vertex, and least-element extraction
+      (`Graph.exists_min`); P1 specialisations
+      `P1.IsCycle.least_csn` and
+      `P1.IsCycle.least_csn_neighbors` (the first step of
+      the §6.1.6 first-committer argument). Axiom audit:
+      only propext / Classical.choice / Quot.sound.
+- [x] S3.2 Edge/commit-order facts (§6.1.5: (W) wr implies
       `csn ≤ S`; (WW) ww implies `csn` increases; (RW) rw
       implies `csn(Tc) > S(Tb)`, discharging the
       tombstone-absent, never-visible, and staged-overlay
       cases; (FCW) ww implies `csn(Ta) ≤ S(Tb)` — the guard
       fact; no interposition edge exists)
+      — COMPLETE, 2026-12-06: `Proofs/EdgeFacts.lean`
+      (9,254 lines). All five facts hold for the guarded
+      model as formulated; no falsification, nothing
+      weakened. Headline theorems: `wr_csn_le_snap` (W);
+      `ww_facts` = the (FCW) guard fact `csn(a) ≤ S(b)`
+      conjoined with the (WW) strict increase
+      `csn(a) < csn(b)`, with corollaries `ww_csn_le_snap`
+      and `ww_csn_lt`; `rw_snap_lt_csn` (RW), discharging
+      the amended definition's read-side shapes
+      (next-after-anchor incl. skipped-invisible chains,
+      the `anchorVisible`-gated deleter arm, the
+      absent-anchor cut, and the scan arm; staged-overlay
+      observations produce no read event and cannot fire
+      an rw edge); `no_interposition`. Axiom audit: only
+      propext / Classical.choice / Quot.sound.
 - [ ] S3.3 Cycle theorem (§6.1.6: first-committer argument —
       incoming edge is rw; edge into its source is rw →
       dangerous structure, wr → contradiction, ww →

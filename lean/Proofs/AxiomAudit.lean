@@ -33,6 +33,8 @@ import Proofs.LogRecordTie
 import Proofs.MetaPageTie
 import Proofs.Visibility
 import Proofs.Publication
+import Proofs.Graph
+import Proofs.EdgeFacts
 
 -- S2.1 (Stage 2, complete as amended 2026-12-05):
 -- well-formedness of the initial state, preservation
@@ -180,3 +182,43 @@ import Proofs.Publication
 #print axioms Model.creatorCommittedLE_zero_of_reachable
 #print axioms Model.readKey_decomp_of_reachable
 #print axioms Model.readKey_eq_stateAtKey_of_reachable
+
+-- S3.1 (Stage 3): the graph layer (plan §6.4 F-1) —
+-- path concatenation/decomposition over vertex lists,
+-- `wrapOk` identified with `P1.adjWrapOk.go`, `cycOk`
+-- proved equal to `P1.adjWrapOk` and characterised by
+-- head/middle/last decomposition, rotation invariance of
+-- cycles (in both forms), the predecessor/successor
+-- cyclic-triple extraction at a cycle vertex, the
+-- least-element extraction, and its least-csn
+-- specialisations for cycles of `G(E)` — including
+-- `P1.IsCycle.least_csn_neighbors`, the first step of
+-- the §6.1.6 first-committer argument.
+#print axioms Graph.pathOk_append
+#print axioms Graph.pathOk_append_left
+#print axioms Graph.pathOk_append_right
+#print axioms Graph.pathOk_adj_of_append_pair
+#print axioms Graph.wrapOk_eq_go
+#print axioms Graph.wrapOk_append_singleton
+#print axioms Graph.cycOk_eq_adjWrapOk
+#print axioms Graph.cycOk_iff_exists
+#print axioms Graph.cycOk_rotate_append
+#print axioms Graph.adjWrapOk_rotate_append
+#print axioms Graph.cycOk_neighbors_triple
+#print axioms Graph.exists_min
+#print axioms P1.exists_least_csn
+#print axioms P1.IsCycle.least_csn
+#print axioms P1.IsCycle.exists_split_least_csn
+#print axioms P1.IsCycle.least_csn_neighbors
+
+-- S3.2 (Stage 3): the edge / commit-order facts of
+-- §6.1.5 — (W), (WW) with its (FCW) guard half, (RW)
+-- across the amended definition's shapes, and the
+-- non-existence of interposition edges in the guarded
+-- model.
+#print axioms EdgeFacts.wr_csn_le_snap
+#print axioms EdgeFacts.ww_facts
+#print axioms EdgeFacts.ww_csn_le_snap
+#print axioms EdgeFacts.ww_csn_lt
+#print axioms EdgeFacts.rw_snap_lt_csn
+#print axioms EdgeFacts.no_interposition
