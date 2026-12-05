@@ -192,3 +192,11 @@ import Proofs.EdgeFacts
 -- proof and Theorem P1's assembly are S3.4's other half
 -- and follow S3.3.
 import Proofs.Exhibits
+
+-- The P1 cycle theorem (plan §6.1.6; TODO-PROOF S3.3):
+-- every cycle in `G(E)` contains a dangerous structure,
+-- by the first-committer argument assembled from S3.1's
+-- least-csn extraction and S3.2's edge facts, plus the
+-- self-snapshot fact `S(T) < csn(T)` for a vertex,
+-- proved there by a lockstep trace induction.
+import Proofs.CycleTheorem

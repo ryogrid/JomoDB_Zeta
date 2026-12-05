@@ -823,10 +823,26 @@ Mathlib/Batteries). Build with `lake build` in this directory.
       observations produce no read event and cannot fire
       an rw edge); `no_interposition`. Axiom audit: only
       propext / Classical.choice / Quot.sound.
-- [ ] S3.3 Cycle theorem (§6.1.6: first-committer argument —
+- [x] S3.3 Cycle theorem (§6.1.6: first-committer argument —
       incoming edge is rw; edge into its source is rw →
       dangerous structure, wr → contradiction, ww →
       contradiction by the FCW guard fact)
+      — COMPLETE, 2026-12-06: `Proofs/CycleTheorem.lean`
+      (515 lines). Headline `P1.cycle_has_dangerous_structure`
+      (every cycle has a dangerous structure) and
+      `P1.cycle_theorem_full : P1.P1Statement` — the frozen
+      statement held exactly; nothing weakened. Auxiliary:
+      `P1.snapOf_lt_csnOf_of_vertex` (`S(T) < csn(T)` for a
+      vertex, by a lockstep trace induction using the
+      burned-ID guard) and `P1.pred_pair_of_cycle`. NOTE:
+      the brief's suggested packaging via two applications
+      of `least_csn_neighbors` does not work when a vertex
+      repeats in the cycle list (the second extraction
+      splits at the first occurrence, so its successor
+      need not be `Tc`); `pred_pair_of_cycle` closes the
+      gap by splitting once at `Tc` and reading both
+      predecessors off that single decomposition. Axiom
+      audit: only propext / Classical.choice / Quot.sound.
 - [ ] S3.4 Classification + non-vacuity: every dangerous
       structure is WriteSkew or ReadSkew (§6.1.7); exhibits
       computed for both branches (the ReadSkew-branch exhibit

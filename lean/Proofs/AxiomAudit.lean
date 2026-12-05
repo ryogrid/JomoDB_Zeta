@@ -36,6 +36,7 @@ import Proofs.Publication
 import Proofs.Graph
 import Proofs.EdgeFacts
 import Proofs.Exhibits
+import Proofs.CycleTheorem
 
 -- S2.1 (Stage 2, complete as amended 2026-12-05):
 -- well-formedness of the initial state, preservation
@@ -246,3 +247,13 @@ import Proofs.Exhibits
 #print axioms Exhibits.chain_not_execution
 #print axioms Exhibits.chain_noCycle
 #print axioms Exhibits.falsify_negative
+
+-- S3.3 (Stage 3): the P1 cycle theorem (plan §6.1.6) —
+-- every cycle in `G(E)` contains a dangerous structure,
+-- by the first-committer argument; with the
+-- self-snapshot fact `S(T) < csn(T)` for a vertex and
+-- the assembled per-cycle form of the frozen
+-- `P1.P1Statement`.
+#print axioms P1.snapOf_lt_csnOf_of_vertex
+#print axioms P1.cycle_has_dangerous_structure
+#print axioms P1.cycle_theorem_full
