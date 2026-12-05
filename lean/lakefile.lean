@@ -23,6 +23,14 @@ extern_lib «jomodb-posix» pkg := do
 lean_lib JomoDB where
   roots := #[`JomoDB]
 
+/-- The formal-verification library (PROOF-PLAN.md / TODO-PROOF.md).
+Its root `Proofs` imports only the pure codec modules of `JomoDB`
+by name, never the `JomoDB` root — see `Proofs.lean` and
+`Proofs/README.md` for the import-graph decision (plan §6.4). -/
+@[default_target]
+lean_lib Proofs where
+  roots := #[`Proofs]
+
 /-- The test-suite modules (harness + one module per C++ test
 program), claimed so the `jomodb-test` executable can import them. -/
 lean_lib JomoDBTest where

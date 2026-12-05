@@ -1,0 +1,40 @@
+/-
+  Proofs — formal verification of JomoDB_Zeta's design semantics.
+
+  Root module of the `Proofs` library (PROOF-PLAN.md, TODO-PROOF.md).
+  Two headline properties are proved about a pure state-machine
+  model of the design semantics:
+
+  - P1 (isolation): serializability except snapshot isolation's
+    write skew and read skew.
+  - P2 (recovery): recovery returns the committed content of the
+    full durable valid prefix.
+
+  Import graph (plan §6.4, F-19 — decided at S0.1): this library
+  imports only the implementation's pure codec modules, by name —
+  `JomoDB.LogRecord`, `JomoDB.MetaPage`, `JomoDB.Page`,
+  `JomoDB.PageDiff`, `JomoDB.Crc32c` — never the `JomoDB` root.
+  The root transitively elaborates every `Type 1` structure and
+  `partial def` in the implementation; importing it would couple
+  the proof build to every implementation module for no soundness
+  benefit. The model types are plain `Type` data and nothing in
+  the plan needs `DbInner`.
+
+  Discipline: **no `sorry` anywhere in `Proofs/`** (nor `admit`,
+  nor axiom-adding escapes). The stage gates re-run the axiom
+  audit in `Proofs/AxiomAudit.lean` (`#print axioms` over the
+  headline theorems) and the boundary statement in
+  TODO-PROOF.md; a proof that needs a new axiom is not a proof.
+  Lean core only — no Mathlib/Batteries.
+-/
+
+-- The pure codec modules the Stage 1 ties are proved against,
+-- imported by name per the import-graph decision above.
+import JomoDB.LogRecord
+import JomoDB.MetaPage
+import JomoDB.Page
+import JomoDB.PageDiff
+import JomoDB.Crc32c
+
+-- The axiom-audit skeleton; stage gates extend it.
+import Proofs.AxiomAudit

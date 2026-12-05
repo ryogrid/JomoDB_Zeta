@@ -93,22 +93,37 @@ Mathlib/Batteries). Build with `lake build` in this directory.
 
 ## Stage 0 — statement formalisation and form pinning
 
-- [ ] S0.1 `Proofs` lib target in lakefile.lean; `Proofs.lean`
+- [x] S0.1 `Proofs` lib target in lakefile.lean; `Proofs.lean`
       root; narrow import graph decided and recorded (import
       `JomoDB.LogRecord`, `JomoDB.MetaPage`, `JomoDB.Page`,
       `JomoDB.PageDiff`, `JomoDB.Crc32c` by name, not the
       `JomoDB` root — plan §6.4, F-19); `AxiomAudit.lean`
-      skeleton; no-`sorry` rule recorded
-- [ ] S0.2 OD decision gate — OD-P0 **RESOLVED 2026-12-04/05**
+      skeleton; no-`sorry` rule recorded — DONE 2026-12-05:
+      `Proofs` lib is a default target; decision recorded in
+      `Proofs.lean` and `Proofs/README.md`; whole-project
+      `lake build` green (197 jobs)
+- [x] S0.2 OD decision gate — OD-P0 **RESOLVED 2026-12-04/05**
       (FCW adopted per design `09`, OD-F1–F7; C++ commits
       `74364fc` + `ba5c32d`; OD-5 superseded; interposition
       exception withdrawn — see the falsified-originals record
-      above). Remaining: OD-P1 (probability model A/B/C),
-      OD-P2 (visibility-walk tie), OD-P3 (streaming in the
-      model), OD-P5 (faithful dropOutcome), OD-P6 (copy
-      original-port lemma files), OD-P7 (scope exclusions) put
-      to Ryo; decisions recorded here. Before S0.3: OD-P5
-      changes the model, OD-P2 changes Stage 1/4 scoping (F-22)
+      above). Remaining decisions DECIDED 2026-12-05 per the
+      plan's §7 recommendations (put to Ryo with the plan, not
+      countermanded): **OD-P1 = Option A** (deterministic
+      theorem + enumerated crash windows; Option C folded in —
+      enumeration kept, measure dropped; the verbatim "no
+      option yields an unconditional proved ≥ 99 %" sentence
+      of plan §4.2 stands and must appear in S5.3's
+      deliverable); **OD-P2 = deferred** (visibility-walk tie
+      only if Stage 2 finishes early; not in the critical
+      path); **OD-P3 = streaming modelled** as
+      `stage`/`get`/`scan` operations (plan §3/§7);
+      **OD-P5 = faithful two-armed `dropOutcome`** as written
+      in plan §3.1; **OD-P6 = copy-and-adapt** the original
+      port's Bytes/Crc/KeyOrder lemma files with provenance;
+      **OD-P7 = scope exclusions as listed** in plan §7
+      (liveness/fairness of victim choice, lock-timeout aborts
+      as nondeterministic aborts, vacuum safety only through
+      the drop rule)
 - [ ] S0.3 Model core: `State` with finite association-list
       representations throughout (status, locks, waiting,
       registry, content, per-transaction info, collection-round
