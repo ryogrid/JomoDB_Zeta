@@ -480,11 +480,18 @@ Mathlib/Batteries). Build with `lake build` in this directory.
 
 ## Stage 1 — pure ties [parallel with Stage 2]
 
-- [ ] S1.1 De-privatisation sub-step: drop `private` markers
+- [x] S1.1 De-privatisation sub-step: drop `private` markers
       on codec helpers needed by the ties (22 in
       `LogRecord.lean`, 19 in `MetaPage.lean`, 25 in
       `Page.lean`) — visibility only, no body changes,
-      diff-verified (F-8)
+      diff-verified (F-8) — DONE 2026-12-05: all 66 markers
+      dropped; the diff against the pre-change files changes
+      exactly those 66 lines, each only by removing the
+      `private ` token. Full test suite after the change:
+      1,477,527 checks, 0 failures, exit 0 (log
+      `~/workspace/s11-verify/full-suite.log`; the +4 against
+      batch 5's 1,477,523 is the known run-to-run variance in
+      a pre-existing suite).
 - [x] S1.2 Bytes/Crc lemma files copied-adapted from the
       original port (OD-P6) with provenance note; CRC test
       vector by the symbolic table-entry method [parallel]

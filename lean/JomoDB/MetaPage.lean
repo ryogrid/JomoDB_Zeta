@@ -128,29 +128,29 @@ deriving DecidableEq, Repr, Inhabited
 -- Field offsets (meta_page.cpp; 03 section 6.2's table). The
 -- `meta` prefix keeps them apart from the tree page codec's
 -- offsets in `JomoDB/Page.lean`.
-private def metaOffMagic : Nat := 0              -- 8: "JomoDB02"
-private def metaOffFormatVersion : Nat := 8      -- 4
-private def metaOffPageSize : Nat := 12          -- 4
-private def metaOffGeneration : Nat := 16        -- 8
-private def metaOffRootPageId : Nat := 24        -- 8
-private def metaOffPageCount : Nat := 32         -- 8
-private def metaOffNextTxId : Nat := 40          -- 8
-private def metaOffLastCheckpointLsn : Nat := 48 -- 8
-private def metaOffRedoStartLsn : Nat := 56      -- 8
-private def metaOffLogStartLsn : Nat := 64       -- 8
-private def metaOffLogSegmentSize : Nat := 72    -- 8
-private def metaOffFsmSnapshotLsn : Nat := 80    -- 8
-private def metaOffCreatedWithVersion : Nat := 88 -- 8
-private def metaOffFlags : Nat := 96             -- 1 (+ 7 reserved)
-private def metaOffLogEndAtShutdown : Nat := 104 -- 8
-private def metaOffChecksum : Nat := 4084        -- 4
+def metaOffMagic : Nat := 0              -- 8: "JomoDB02"
+def metaOffFormatVersion : Nat := 8      -- 4
+def metaOffPageSize : Nat := 12          -- 4
+def metaOffGeneration : Nat := 16        -- 8
+def metaOffRootPageId : Nat := 24        -- 8
+def metaOffPageCount : Nat := 32         -- 8
+def metaOffNextTxId : Nat := 40          -- 8
+def metaOffLastCheckpointLsn : Nat := 48 -- 8
+def metaOffRedoStartLsn : Nat := 56      -- 8
+def metaOffLogStartLsn : Nat := 64       -- 8
+def metaOffLogSegmentSize : Nat := 72    -- 8
+def metaOffFsmSnapshotLsn : Nat := 80    -- 8
+def metaOffCreatedWithVersion : Nat := 88 -- 8
+def metaOffFlags : Nat := 96             -- 1 (+ 7 reserved)
+def metaOffLogEndAtShutdown : Nat := 104 -- 8
+def metaOffChecksum : Nat := 4084        -- 4
 
-private def flagCleanShutdown : UInt8 := 1
+def flagCleanShutdown : UInt8 := 1
 
 /-- The 8-byte magic at offset 0 of every format-2 meta page. -/
-private def metaMagic : ByteArray := "JomoDB02".toUTF8
+def metaMagic : ByteArray := "JomoDB02".toUTF8
 
-private def magicMatches (img : ByteArray) : Bool :=
+def magicMatches (img : ByteArray) : Bool :=
   (List.range 8).all fun i => img[i]! == metaMagic[i]!
 
 /-- Lays the fields out in a fresh page image (fully zeroed

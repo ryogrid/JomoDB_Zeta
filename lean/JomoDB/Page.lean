@@ -145,38 +145,38 @@ def flagInitialized : UInt8 := 1
 -- Leaf cell fixed-part field offsets (design-mvcc/06 section 3.1):
 -- seven 8-byte fields, then the stored key bytes, then the stored
 -- value bytes.
-private def leafOffKeyLength : Nat := 0
-private def leafOffKeyChainHead : Nat := 8
-private def leafOffValueLength : Nat := 16
-private def leafOffValueChainHead : Nat := 24
-private def leafOffCreator : Nat := 32
-private def leafOffDeleter : Nat := 40
-private def leafOffVersionChainHead : Nat := 48
+def leafOffKeyLength : Nat := 0
+def leafOffKeyChainHead : Nat := 8
+def leafOffValueLength : Nat := 16
+def leafOffValueChainHead : Nat := 24
+def leafOffCreator : Nat := 32
+def leafOffDeleter : Nat := 40
+def leafOffVersionChainHead : Nat := 48
 
 -- Internal cell field offsets (design-mvcc/06 section 4.2).
-private def intOffTotalLength : Nat := 0
-private def intOffChainHead : Nat := 8
-private def intOffChild : Nat := 16
-private def intOffStored : Nat := 24
+def intOffTotalLength : Nat := 0
+def intOffChainHead : Nat := 8
+def intOffChild : Nat := 16
+def intOffStored : Nat := 24
 
 /-- The stored byte count of an internal cell's separator, derived
 from its total length (design-mvcc/06 section 1.2: stored =
 min(total, kKeyPrefixBytes), with no separate stored length field —
 the representation is a pure function of the total). -/
-private def internalStoredSize (totalLength : UInt64) : Nat :=
+def internalStoredSize (totalLength : UInt64) : Nat :=
   min totalLength.toNat kKeyPrefixBytes
 
 /-- The stored byte count of a leaf cell's key, derived from its
 fixed part (design-mvcc/06 section 1.2). A key whose chain head is
 set stores only its prefix. -/
-private def leafStoredKeySize (keyLength : UInt64)
+def leafStoredKeySize (keyLength : UInt64)
     (keyChainHead : PageId) : Nat :=
   if keyChainHead == 0 then keyLength.toNat else kKeyPrefixBytes
 
 /-- The stored byte count of a leaf cell's value, derived from its
 fixed part (design-mvcc/06 section 1.2). A value whose chain head
 is set stores nothing. -/
-private def leafStoredValueSize (valueLength : UInt64)
+def leafStoredValueSize (valueLength : UInt64)
     (valueChainHead : PageId) : Nat :=
   if valueChainHead == 0 then valueLength.toNat else 0
 
@@ -737,23 +737,23 @@ def kChainKindVersion : UInt16 := 3
 -- header mirrors the tree header's field positions where they
 -- coincide (type at 0, flags at 1, page LSN at 8), so the page LSN
 -- handling stays uniform; the checksum sits at offset 60.
-private def ovOffKind : Nat := 2
-private def ovOffPayloadLength : Nat := 4
-private def ovOffPageLsn : Nat := 8
-private def ovOffNextPage : Nat := 16
-private def ovOffTotalLength : Nat := 24
-private def ovOffPreviousBatch : Nat := 32
-private def ovOffChecksum : Nat := 60
-private def ovOffPayload : Nat := 64
+def ovOffKind : Nat := 2
+def ovOffPayloadLength : Nat := 4
+def ovOffPageLsn : Nat := 8
+def ovOffNextPage : Nat := 16
+def ovOffTotalLength : Nat := 24
+def ovOffPreviousBatch : Nat := 32
+def ovOffChecksum : Nat := 60
+def ovOffPayload : Nat := 64
 
-private def ovFlagInitialized : UInt8 := 1
+def ovFlagInitialized : UInt8 := 1
 /-- Flags bit 1: a streamed chain page (design-mvcc/06 section 2.1,
 design-mvcc/08 section 3.2). -/
-private def ovFlagStreamed : UInt8 := 2
+def ovFlagStreamed : UInt8 := 2
 
 /-- CRC-32C of the whole overflow page with the checksum field (at
 offset 60) treated as zero (design-mvcc/06 section 2.1). -/
-private def overflowChecksum (img : ByteArray) : UInt32 :=
+def overflowChecksum (img : ByteArray) : UInt32 :=
   let crc := Crc32c.fresh.updateRange img 0 ovOffChecksum
   let crc := crc.updateRange ⟨#[0, 0, 0, 0]⟩ 0 4
   let crc := crc.updateRange img (ovOffChecksum + 4)

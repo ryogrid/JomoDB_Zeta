@@ -236,15 +236,15 @@ def kMaxUpdateRecordSize : Nat := 9 * 1024
 -- Encoding (log_record.cpp)
 -- ------------------------------------------------------------------
 
-private def putU16 (out : ByteArray) (v : UInt16) : ByteArray :=
+def putU16 (out : ByteArray) (v : UInt16) : ByteArray :=
   let out := out.push (v &&& 0xFF).toUInt8
   out.push ((v >>> 8) &&& 0xFF).toUInt8
 
-private def putU32 (out : ByteArray) (v : UInt32) : ByteArray :=
+def putU32 (out : ByteArray) (v : UInt32) : ByteArray :=
   let out := putU16 out (v &&& 0xFFFF).toUInt16
   putU16 out ((v >>> 16) &&& 0xFFFF).toUInt16
 
-private def putU64 (out : ByteArray) (v : UInt64) : ByteArray :=
+def putU64 (out : ByteArray) (v : UInt64) : ByteArray :=
   let out := putU32 out (v &&& 0xFFFFFFFF).toUInt32
   putU32 out ((v >>> 32) &&& 0xFFFFFFFF).toUInt32
 
@@ -253,7 +253,7 @@ private def putU64 (out : ByteArray) (v : UInt64) : ByteArray :=
 the two lengths, and the before/after bytes. The count and the
 lengths narrow to `UInt16` exactly as the C++ casts narrow
 them; the codec performs no validation on encode. -/
-private def putSpans (out : ByteArray) (record : LogRecord) :
+def putSpans (out : ByteArray) (record : LogRecord) :
     ByteArray := Id.run do
   let mut o := putU64 out record.pageId
   o := putU16 o record.spans.size.toUInt16
@@ -265,7 +265,7 @@ private def putSpans (out : ByteArray) (record : LogRecord) :
     o := o ++ span.after
   return o
 
-private def putEndCheckpoint (out : ByteArray)
+def putEndCheckpoint (out : ByteArray)
     (record : LogRecord) : ByteArray := Id.run do
   let mut o := putU64 out record.beginCheckpointLsn
   o := putU64 o record.redoStartLsn
@@ -283,7 +283,7 @@ private def putEndCheckpoint (out : ByteArray)
     o := putU64 o entry.recLsn
   return o
 
-private def putFsmSnapshot (out : ByteArray) (record : LogRecord) :
+def putFsmSnapshot (out : ByteArray) (record : LogRecord) :
     ByteArray := Id.run do
   let mut o := putU32 out record.chunkIndex
   o := putU32 o record.chunkCount
@@ -324,33 +324,33 @@ def encodeLogRecord (record : LogRecord) : ByteArray := Id.run do
 /-- A bounds-checked cursor over a record body — any overrun is
 a structural defect (`Error.corrupt` at the decode call site),
 as in the C++ `Reader`. -/
-private structure Reader where
+structure Reader where
   bytes : ByteArray
   pos : Nat := 0
 
 namespace Reader
 
-private def remaining (r : Reader) : Nat := r.bytes.size - r.pos
+def remaining (r : Reader) : Nat := r.bytes.size - r.pos
 
-private def done (r : Reader) : Bool := r.pos == r.bytes.size
+def done (r : Reader) : Bool := r.pos == r.bytes.size
 
-private def u8 (r : Reader) : Option (UInt8 × Reader) :=
+def u8 (r : Reader) : Option (UInt8 × Reader) :=
   if r.pos + 1 > r.bytes.size then none
   else some (r.bytes[r.pos]!, { r with pos := r.pos + 1 })
 
-private def u16 (r : Reader) : Option (UInt16 × Reader) :=
+def u16 (r : Reader) : Option (UInt16 × Reader) :=
   if r.pos + 2 > r.bytes.size then none
   else some (loadU16 r.bytes r.pos, { r with pos := r.pos + 2 })
 
-private def u32 (r : Reader) : Option (UInt32 × Reader) :=
+def u32 (r : Reader) : Option (UInt32 × Reader) :=
   if r.pos + 4 > r.bytes.size then none
   else some (loadU32 r.bytes r.pos, { r with pos := r.pos + 4 })
 
-private def u64 (r : Reader) : Option (UInt64 × Reader) :=
+def u64 (r : Reader) : Option (UInt64 × Reader) :=
   if r.pos + 8 > r.bytes.size then none
   else some (loadU64 r.bytes r.pos, { r with pos := r.pos + 8 })
 
-private def take (r : Reader) (n : Nat) :
+def take (r : Reader) (n : Nat) :
     Option (ByteArray × Reader) :=
   if r.pos + n > r.bytes.size then none
   else some (r.bytes.extract r.pos (r.pos + n),
@@ -374,7 +374,7 @@ exactly right once the earlier spans' deltas are applied.
 Whether a list actually splices onto a page — total length
 preserved, result exactly one page — is the splice's own check
 at application time (`spliceSpans`, `JomoDB/PageDiff.lean`). -/
-private def readSpans (r0 : Reader) :
+def readSpans (r0 : Reader) :
     Option (PageId × Array LogSpan × Reader) := do
   let (pageId, r1) ← r0.u64
   let (count, r2) ← r1.u16
@@ -395,7 +395,7 @@ private def readSpans (r0 : Reader) :
   let (spans, r3) ← loop r2 0 #[] count.toNat
   return (pageId, spans, r3)
 
-private def readAttEntries (r : Reader) (entries : Array AttEntry) :
+def readAttEntries (r : Reader) (entries : Array AttEntry) :
     Nat → Option (Array AttEntry × Reader)
   | 0 => some (entries, r)
   | n + 1 => do
@@ -406,7 +406,7 @@ private def readAttEntries (r : Reader) (entries : Array AttEntry) :
     let (lastLsn, r) ← r.u64
     readAttEntries r (entries.push { txId, status, firstLsn, lastLsn }) n
 
-private def readDptEntries (r : Reader) (entries : Array DptEntry) :
+def readDptEntries (r : Reader) (entries : Array DptEntry) :
     Nat → Option (Array DptEntry × Reader)
   | 0 => some (entries, r)
   | n + 1 => do
@@ -414,7 +414,7 @@ private def readDptEntries (r : Reader) (entries : Array DptEntry) :
     let (recLsn, r) ← r.u64
     readDptEntries r (entries.push { pageId, recLsn }) n
 
-private def readFsmEntries (r : Reader)
+def readFsmEntries (r : Reader)
     (entries : Array FsmSnapshotEntry) :
     Nat → Option (Array FsmSnapshotEntry × Reader)
   | 0 => some (entries, r)
@@ -426,7 +426,7 @@ private def readFsmEntries (r : Reader)
     readFsmEntries r
       (entries.push { freeBytes, garbageBytes, kind, state }) n
 
-private def decodeEndCheckpoint (record : LogRecord) (r : Reader) :
+def decodeEndCheckpoint (record : LogRecord) (r : Reader) :
     Option (LogRecord × Reader) := do
   let (beginCheckpointLsn, r) ← r.u64
   let (redoStartLsn, r) ← r.u64
@@ -444,7 +444,7 @@ private def decodeEndCheckpoint (record : LogRecord) (r : Reader) :
     beginCheckpointLsn, redoStartLsn, rootPageId, pageCount,
     att, dpt }, r)
 
-private def decodeFsmSnapshot (record : LogRecord) (r : Reader) :
+def decodeFsmSnapshot (record : LogRecord) (r : Reader) :
     Option (LogRecord × Reader) := do
   let (chunkIndex, r) ← r.u32
   let (chunkCount, r) ← r.u32
@@ -465,7 +465,7 @@ private def decodeFsmSnapshot (record : LogRecord) (r : Reader) :
 
 /-- Parses one record body, dispatching on the type exactly as
 the C++ switch does. -/
-private def decodeBody (type : LogRecordType) (record : LogRecord)
+def decodeBody (type : LogRecordType) (record : LogRecord)
     (r : Reader) : Option (LogRecord × Reader) :=
   match type with
   | .commit | .abort | .«end» | .beginCheckpoint =>
@@ -489,7 +489,7 @@ private def decodeBody (type : LogRecordType) (record : LogRecord)
 /-- The decode proper: every failure is the same structural
 defect, so the parse runs in `Option` and `decodeLogRecord`
 maps failure to `Error.corrupt`. -/
-private def decodeRecord? (bytes : ByteArray) :
+def decodeRecord? (bytes : ByteArray) :
     Option DecodedRecord := do
   if bytes.size < kLogRecordMinSize then none
   let total := (loadU32 bytes 0).toNat
