@@ -83,6 +83,27 @@ Mathlib/Batteries). Build with `lake build` in this directory.
   re-run under the amended definition (see S0.4). This was
   a statement-level defect in the graph formalisation, not
   a model or design discrepancy.
+- **Design invariant 4 for the model as first formalised
+  (S2.1)** — "at a locked head, an active head creator (or
+  active nonzero head deleter) is the lock holder".
+  FALSIFIED for the pre-amendment model (2026-12-05):
+  `begin`'s freshness test was state-local (`status`,
+  infos, registry) and `dropOutcome` erases exactly that
+  evidence, so transaction `1` — having written key `7`,
+  committed, and had its outcome dropped — could begin a
+  second episode while transaction `2` acquired key `7`:
+  head creator `1` active, lock holder `2` (kernel-checked
+  counterexample). The implementation's TxId allocator is
+  monotone (IDs are never reused), so this was a gap in
+  the model's formalisation, not an implementation
+  discrepancy. **Resolution (Ryo's decision, 2026-12-05):**
+  `State` gained a `burned` component (every ID ever
+  begun); `begin` requires `T \notin burned` and records
+  `T` there. The counterexample label list is now a
+  non-execution, re-pinned as
+  `Model.lockedHeadActive_counterexample_historical`;
+  invariant 4 is a component of `WellFormed`, proved for
+  every reachable state (S2.1 complete).
 - **P2, commissioned form** — "the recovered content equals
   the system state at the last completed checkpoint".
   FALSIFIED (semantics F7): ARIES recovery returns the
@@ -505,59 +526,128 @@ Mathlib/Batteries). Build with `lake build` in this directory.
       no counterparts; the encoder appends with `++`). Build
       green; axiom spot-check on the test vector and readback
       lemmas shows only the standard three axioms.
-- [ ] S1.3 LogRecord codec round trips
+- [x] S1.3 LogRecord codec round trips
       (`decodeLogRecord ∘ encodeLogRecord = id` on well-formed
       records) + framing/prefix lemma [parallel]
-- [ ] S1.4 Segmented `validPrefix`: definition over the
+      — DONE 2026-12-05: `Proofs/LogRecordTie.lean` landed
+      (2,089 lines). The encoder is characterised as a header
+      chunk ++ per-kind body chunk; `LogRecord.WellFormed` is
+      the field-wise predicate the decoder's field resets and
+      checks force (type-irrelevant fields at their defaults,
+      per-kind count bounds, span byte-length bounds, and
+      `SpansValidFrom` — the decoder's ascending/non-overlap/
+      in-page span discipline). Reader evaluations for the
+      span loop and the ATT/DPT/FSM entry loops give
+      `decodeBody_eval` for all ten record kinds; the framing
+      lemma `decodeRecord?_framing` (decoding
+      `encodeLogRecord r ++ suffix` returns `r` with its own
+      total length) and `decodeLogRecord_roundtrip` follow.
+      Axiom audit: only the standard three axioms.
+- [x] S1.4 Segmented `validPrefix`: definition over the
       segment byte model reproducing the scanner's five stop
       conditions (segment-end padding, verified zero padding,
       torn tail, CRC/decode failure, stream end); proved a
       record prefix (F-12)
-- [ ] S1.5 MetaPage encode/decode round trip + selection;
+      — DONE 2026-12-05: `Proofs/ValidPrefix.lean` landed.
+      Segment model `SegLog` (retained segments renumbered
+      from 0; LSNs are stream offsets; retained tail
+      zero-padded to the segment size). `scanStep` mirrors
+      `LogReader::Scanner::next()` / the port's `Scanner.next`
+      branch for branch; `StopCondition` has six constructors
+      for the five named conditions (the torn tail splits
+      into hole and length). Proved: `scanStep_stop_condition`
+      (every stop is explained by a stop condition — the
+      maximality half), `scanStep_emit_spec` (emitted steps
+      carry a header-consistent whole record), the `Reaches`
+      scan relation with fuel completeness at `size + 1`, and
+      `segLog_validPrefix` via the `Tiling` form (records
+      tile the prefix contiguously, LSNs strictly increasing,
+      stop explained). Connection to the abstract
+      `validPrefix` of `Proofs/P2Statement.lean` is Stage 4
+      work (S4.1/S4.6), as scoped in plan §6.2 item 1.
+      Axiom audit: only the standard three axioms.
+- [x] S1.5 MetaPage encode/decode round trip + selection;
       Page seal/verify checksum (second half is the cut
       candidate if Stage 1 must shrink — F-17) [parallel]
-- [ ] S1.6 `spliceSpans` tie (mandatory — F-10): the model's
+      — DONE 2026-12-05: `Proofs/MetaPageTie.lean` landed,
+      both halves (the Page half was NOT cut). MetaPage:
+      `copyRange` characterised as a fold of `set!`; every
+      field read back through the encoder's store chain
+      (pairwise disjoint offsets); the checksum check by
+      `updateRange_congr` (the sealing store at 4084 is
+      outside [0, 4084)); `decodeMetaPage_encodeMetaPage`;
+      selection laws `selectMetaPage_encode_encode`
+      (higher generation wins, tie to B) and the two
+      one-sided forms. Page: `pageChecksum_seal` (sealing
+      does not change the checksum — it reads only bytes
+      outside [28, 32)) and `verifyChecksum_sealChecksum`.
+      Axiom audit: only the standard three axioms.
+- [x] S1.6 `spliceSpans` tie (mandatory — F-10): the model's
       page-effect function is the implementation's
       `PageDiff.spliceSpans`, with its forward/backward splice
       laws
+      — DONE 2026-12-05: `Proofs/SpliceTie.lean` landed.
+      The tie is `spliceSpans_eq_model`: the implementation's
+      loop (via the abstract-step characterisation
+      `forIn_spliceFrom_gen` and the copied-lambda step
+      equation `spliceStep_eq`) is the structural fold
+      `spliceModel`. The general law is `splice_law`: for an
+      ordered span list whose spans satisfy `SpanOK` and
+      whose uncovered positions agree between the images,
+      splicing reconstructs the target image — in both
+      directions (forward = redo, backward = undo, via the
+      direction parameter). The diff side is tied too:
+      `diffPageSpans_eq` (the diff is the outer scan
+      `outerSpec` over the inner scan `innerSpec`, or the
+      whole-page fallback span past the encoded-size
+      threshold; both loop ties proved by fuel induction
+      against the copied step lambdas), and the two diff
+      laws `diff_forward` / `diff_backward` are instances of
+      `splice_law`. Axiom audit: only the standard three
+      axioms.
 
 ## Stage 2 — P1 model invariants
 
-- [ ] S2.1 Well-formedness preservation (plan §6.1.1: chain
+- [x] S2.1 Well-formedness preservation (plan §6.1.1: chain
       order by creation, creator/deleter written once, single
       active creator/deleter at a locked head)
-      — PARTIAL, 2026-12-05: `Proofs/WellFormed.lean` lands
-      the predicate (13 components: association-list key
+      — COMPLETE as amended, 2026-12-05:
+      `Proofs/WellFormed.lean` proves the predicate (18
+      components: the original 13 — association-list key
       uniqueness for content/status/infos/locks/waiting,
       registry and tickets duplicate-free, staged overlays
       key-unique, no empty chains, creator nonzero, no
       aborted creator, no aborted nonzero deleter, sentinel
       0 never active, registry = exactly the active
-      transactions), `wellFormed_initial`,
+      transactions — plus, by the amendment below, burned
+      coherence (every ID mentioned in chains, status,
+      infos, locks, waiting, registry, the round-aborted
+      set, or deferrals is in `burned`; op tickets and
+      deferral ticket numbers are operation numbers, not
+      TxIds, and are excluded), creator-holds-lock and
+      deleter-holds-lock for every version, and invariant 4
+      itself, `LockedHeadActive`), `wellFormed_initial`,
       `wellFormed_step` (preservation for all 17 labels,
       per-label lemmas following `nextState`'s branches),
-      and `wellFormed_of_execution`; invariant 1's order
+      `wellFormed_of_execution`, and
+      `wellFormed_lockedHeadActive`. Axiom audit: only
+      propext / Classical.choice / Quot.sound. AMENDMENT
+      (Ryo's decision, 2026-12-05): invariant 4 was FALSE
+      for the model as first formalised — `begin`'s
+      freshness test was state-local and `dropOutcome`
+      erases exactly that evidence, so a dropped ID could
+      begin a second episode while its first episode's
+      version was still a chain head (see the
+      falsified-originals record). `State` gained the
+      `burned` component (every ID ever begun) and `begin`
+      consults it, matching the implementation's monotone
+      allocator; the pre-amendment counterexample is
+      re-pinned as the non-execution
+      `Model.lockedHeadActive_counterexample_historical`.
+      S2.2 may rely on invariant 4 across
+      `dropOutcome`/`begin` boundaries. Invariant 1's order
       content is by construction (versions enter only at
       the head, leave only by filter — no step reorders).
-      Axiom audit: only propext / Classical.choice /
-      Quot.sound. BLOCKER for the remaining component:
-      invariant 4 (single active creator/deleter at a
-      locked head) is FALSE for the model as formalised —
-      pinned, kernel-checked counterexample
-      `Model.lockedHeadActive_counterexample` in the same
-      module: `begin`'s freshness test is state-local and
-      `dropOutcome` erases exactly that evidence, so a
-      dropped ID begins a second episode while its first
-      episode's version is still a chain head (final state:
-      head creator 1 active, lock holder 2). The
-      implementation's allocator is monotone, so this is a
-      model-formalisation gap, not an implementation
-      discrepancy. Needs a model decision (e.g. `begin`
-      requiring the ID unnamed in every chain, or a
-      burned-ID `State` component) before invariant 4 can
-      join the predicate; S2.2's lock lemmas must not rely
-      on it across `dropOutcome`/`begin` boundaries until
-      then. Checkbox stays open on that decision alone.
 - [ ] S2.2 Lock lemmas (§6.1.2: creation only by the lock
       holder; version order agrees with creators' commit
       order; deleter commits after creator; chain

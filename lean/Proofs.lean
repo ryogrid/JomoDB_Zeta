@@ -47,6 +47,20 @@ import Proofs.Bytes
 import Proofs.Crc
 import Proofs.CrcVector
 
+-- The segmented valid prefix (plan §4.1/§6.2; TODO-PROOF
+-- S1.4): the byte-level scanner over the segment model, its
+-- five stop conditions (six constructors), and the record
+-- prefix theorem — the byte-level refinement of the abstract
+-- `validPrefix` in Proofs/P2Statement (connection: Stage 4).
+import Proofs.ValidPrefix
+
+-- The spliceSpans tie (plan §4.1 F-10; TODO-PROOF S1.6,
+-- mandatory): the model's page-effect function is the
+-- implementation's `PageDiff.spliceSpans`, with the general
+-- splice law and the forward/backward diff laws for
+-- `diffPageSpans`.
+import Proofs.SpliceTie
+
 -- The P1 execution model (plan §3.1–§3.2; TODO-PROOF S0.3):
 -- finite association-list state, the FCW-guarded step
 -- function, the visibility function, both `dropOutcome` arms.
@@ -96,3 +110,16 @@ import Proofs.Pinning
 -- predicate; the lagging-meta probe of plan §5.3 (iii) is
 -- pinned there.
 import Proofs.P2Statement
+
+-- The LogRecord codec tie (plan §6.2 item 1; TODO-PROOF
+-- S1.3): decode after encode is the identity on well-formed
+-- records, per record kind, with the framing/prefix lemma —
+-- decoding a stream reads exactly one record and leaves the
+-- rest of the stream untouched.
+import Proofs.LogRecordTie
+
+-- The MetaPage codec tie and the tree-page checksum law
+-- (plan §6.2 item 2, F-17; TODO-PROOF S1.5): the MetaPage
+-- encode/decode round trip, the A/B selection law, and
+-- seal-then-verify for tree pages.
+import Proofs.MetaPageTie
