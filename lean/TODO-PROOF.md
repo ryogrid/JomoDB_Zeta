@@ -485,9 +485,19 @@ Mathlib/Batteries). Build with `lake build` in this directory.
       `LogRecord.lean`, 19 in `MetaPage.lean`, 25 in
       `Page.lean`) — visibility only, no body changes,
       diff-verified (F-8)
-- [ ] S1.2 Bytes/Crc lemma files copied-adapted from the
+- [x] S1.2 Bytes/Crc lemma files copied-adapted from the
       original port (OD-P6) with provenance note; CRC test
       vector by the symbolic table-entry method [parallel]
+      — DONE 2026-12-05: `Proofs/Bytes.lean`, `Proofs/Crc.lean`,
+      `Proofs/CrcVector.lean` landed (source: ryogrid/JomoDB
+      clone commit 353c84b8; provenance notes in the files).
+      Sections (a)/(b) and the append lemmas are verbatim (the
+      `loadU*`/`storeU*` helpers are definitionally identical);
+      sections (c)/(d) adapted to this port's ByteArray-native
+      `putU*` builders (`pushBytes`/`pushImage` lemmas dropped —
+      no counterparts; the encoder appends with `++`). Build
+      green; axiom spot-check on the test vector and readback
+      lemmas shows only the standard three axioms.
 - [ ] S1.3 LogRecord codec round trips
       (`decodeLogRecord ∘ encodeLogRecord = id` on well-formed
       records) + framing/prefix lemma [parallel]
@@ -509,6 +519,38 @@ Mathlib/Batteries). Build with `lake build` in this directory.
 - [ ] S2.1 Well-formedness preservation (plan §6.1.1: chain
       order by creation, creator/deleter written once, single
       active creator/deleter at a locked head)
+      — PARTIAL, 2026-12-05: `Proofs/WellFormed.lean` lands
+      the predicate (13 components: association-list key
+      uniqueness for content/status/infos/locks/waiting,
+      registry and tickets duplicate-free, staged overlays
+      key-unique, no empty chains, creator nonzero, no
+      aborted creator, no aborted nonzero deleter, sentinel
+      0 never active, registry = exactly the active
+      transactions), `wellFormed_initial`,
+      `wellFormed_step` (preservation for all 17 labels,
+      per-label lemmas following `nextState`'s branches),
+      and `wellFormed_of_execution`; invariant 1's order
+      content is by construction (versions enter only at
+      the head, leave only by filter — no step reorders).
+      Axiom audit: only propext / Classical.choice /
+      Quot.sound. BLOCKER for the remaining component:
+      invariant 4 (single active creator/deleter at a
+      locked head) is FALSE for the model as formalised —
+      pinned, kernel-checked counterexample
+      `Model.lockedHeadActive_counterexample` in the same
+      module: `begin`'s freshness test is state-local and
+      `dropOutcome` erases exactly that evidence, so a
+      dropped ID begins a second episode while its first
+      episode's version is still a chain head (final state:
+      head creator 1 active, lock holder 2). The
+      implementation's allocator is monotone, so this is a
+      model-formalisation gap, not an implementation
+      discrepancy. Needs a model decision (e.g. `begin`
+      requiring the ID unnamed in every chain, or a
+      burned-ID `State` component) before invariant 4 can
+      join the predicate; S2.2's lock lemmas must not rely
+      on it across `dropOutcome`/`begin` boundaries until
+      then. Checkbox stays open on that decision alone.
 - [ ] S2.2 Lock lemmas (§6.1.2: creation only by the lock
       holder; version order agrees with creators' commit
       order; deleter commits after creator; chain

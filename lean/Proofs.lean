@@ -39,10 +39,27 @@ import JomoDB.Crc32c
 -- The axiom-audit skeleton; stage gates extend it.
 import Proofs.AxiomAudit
 
+-- Stage 1 pure ties, byte/CRC layer (TODO-PROOF S1.2): the
+-- Bytes/Crc lemma files copied-adapted from the original port
+-- (OD-P6, provenance notes in the files), including the CRC-32C
+-- test vector proved by the symbolic table-entry method.
+import Proofs.Bytes
+import Proofs.Crc
+import Proofs.CrcVector
+
 -- The P1 execution model (plan §3.1–§3.2; TODO-PROOF S0.3):
 -- finite association-list state, the FCW-guarded step
 -- function, the visibility function, both `dropOutcome` arms.
 import Proofs.Model
+
+-- State well-formedness and its preservation (plan §6.1.1;
+-- TODO-PROOF S2.1): the predicate over `Model.State`, its
+-- preservation under every label, the reachability
+-- corollary — and the pinned counterexample recording
+-- that design invariant 4 is not preserved by the model
+-- as formalised (ID reuse after `dropOutcome`; see the
+-- module's blocker record).
+import Proofs.WellFormed
 
 -- The serialization graph of an execution and Theorem P1,
 -- stated (plan §3.3; TODO-PROOF S0.5): Bool edge predicates

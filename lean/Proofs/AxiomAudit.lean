@@ -24,3 +24,13 @@
   imports this module). It imports the theorem modules directly
   as they appear.
 -/
+
+import Proofs.WellFormed
+
+-- S2.1 (Stage 2): well-formedness of the initial state,
+-- preservation under every step, the reachability
+-- corollary, and the pinned invariant-4 counterexample.
+#print axioms Model.wellFormed_initial
+#print axioms Model.wellFormed_step
+#print axioms Model.wellFormed_of_execution
+#print axioms Model.lockedHeadActive_counterexample
