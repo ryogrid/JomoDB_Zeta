@@ -211,3 +211,16 @@ import Proofs.CycleTheorem
 -- classified per-cycle form, and the non-vacuity
 -- witnesses into the plan's final form.
 import Proofs.Classification
+
+-- Truncation safety (plan §6.2 item 3; TODO-PROOF
+-- S4.2): from the §5.1 bound's three terms — the
+-- retained stream from `redoStart`, from `B`, and from
+-- each ATT snapshot entry's first LSN on is exactly the
+-- original stream, so redo, analysis, and undo keep
+-- every record they need; no record at an index ≥ the
+-- bound is deleted, and the last completed checkpoint
+-- survives. The checkpoint snapshot is reduced to its
+-- three numeric components (`CkptBound`) pending
+-- S4.1's full writer model, from which it is to be
+-- projected at integration.
+import Proofs.Truncation

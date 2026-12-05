@@ -38,6 +38,7 @@ import Proofs.EdgeFacts
 import Proofs.Exhibits
 import Proofs.CycleTheorem
 import Proofs.Classification
+import Proofs.Truncation
 
 -- S2.1 (Stage 2, complete as amended 2026-12-05):
 -- well-formedness of the initial state, preservation
@@ -271,3 +272,30 @@ import Proofs.Classification
 #print axioms P1.writeSkew_inhabited
 #print axioms P1.readSkew_inhabited
 #print axioms P1.theorem_P1
+
+-- S4.2 (Stage 4): truncation safety (plan §6.2 item 3)
+-- — the §5.1 bound's three terms (redo / analysis /
+-- ATT), the master suffix-preservation fact and the
+-- per-record retention fact it instantiates, the
+-- survival of the checkpoint's own End record and of
+-- the last completed checkpoint, the valid-prefix
+-- form, and the current segment's retention.
+#print axioms Truncation.boundOf_le_redoStart
+#print axioms Truncation.boundOf_le_beginLsn
+#print axioms Truncation.boundOf_le_attFirst
+#print axioms Truncation.boundOf_le_end
+#print axioms Truncation.truncate_durableRecs
+#print axioms Truncation.deleted_stream
+#print axioms Truncation.suffix_from_term
+#print axioms Truncation.record_kept
+#print axioms Truncation.record_mem_of_ge_bound
+#print axioms Truncation.redo_suffix_preserved
+#print axioms Truncation.analysis_suffix_preserved
+#print axioms Truncation.begin_record_kept
+#print axioms Truncation.undo_suffix_preserved
+#print axioms Truncation.end_record_kept
+#print axioms Truncation.lastCompletedCheckpoint_kept
+#print axioms Truncation.truncate_validPrefix
+#print axioms Truncation.validPrefix_suffix_preserved
+#print axioms Truncation.truncate_segs_nonempty
+#print axioms Truncation.current_segment_kept

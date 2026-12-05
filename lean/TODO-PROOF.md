@@ -933,8 +933,34 @@ review — F-17.)
       next publish target; the retained log keeps the last
       truncating checkpoint's EndCheckpoint); named ≤ actual
       log-start form (§6.2.2)
-- [ ] S4.2 Truncation safety (§6.2.3: the bound's three terms
+- [x] S4.2 Truncation safety (§6.2.3: the bound's three terms
       keep every record redo, undo, and analysis need)
+      — COMPLETE, 2026-12-06: `Proofs/Truncation.lean`
+      (492 lines). The checkpoint snapshot is reduced to a
+      local `CkptBound` (redoStart, beginLsn `B`, the ATT
+      snapshot's first LSNs); `boundOf` is the §5.1
+      three-term minimum, and `TruncOk` licenses deleting
+      whole leading segments under the bound, clipped to
+      the flushed frontier, never the current segment.
+      Master fact `suffix_from_term`: from any need point
+      ≥ the bound, the retained stream's suffix is exactly
+      the original's; instantiated as
+      `redo_suffix_preserved`, `analysis_suffix_preserved`
+      (+ `begin_record_kept`), `undo_suffix_preserved`;
+      `end_record_kept` and `lastCompletedCheckpoint_kept`
+      (the record-level content of F8 (iii)). NOTE on
+      formulation: "truncation does not change
+      validPrefix" is not literally true — the prefix
+      shortens from the front; what is invariant is the
+      valid prefix seen from any need point ≥ the bound
+      (`truncate_validPrefix`,
+      `validPrefix_suffix_preserved`), which is §6.2.3's
+      own exact form. RECONCILIATION PENDING: when S4.1's
+      full writer model lands, `CkptBound` is to be
+      projected from its EndCheckpoint snapshot (the
+      theorems depend only on the three numeric
+      components). Axiom audit: only propext /
+      Quot.sound.
 - [ ] S4.3 Analysis correctness (§6.2.4: scan from `B` / the
       §6.5 reconstruction yields the true ATT/DPT at the
       prefix end)
