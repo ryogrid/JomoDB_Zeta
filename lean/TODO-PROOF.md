@@ -211,7 +211,29 @@ Mathlib/Batteries). Build with `lake build` in this directory.
   the byte-level pipeline) are Stage 5 (S5.1 per OD-P1
   Option A; S5.2 Correspondence); the `CkptBound`
   projection from the snapshot model is statable but not
-  yet done. Also machine-checked: the
+  yet done. FINALISED AT GATE 5 (2026-12-06): the
+  probability layer is complete per OD-P1 Option A —
+  `Probability.f_unreachable` (event F is unreachable at
+  every reachable writer state; in-model the failure
+  probability is 1 of success, deterministically), with
+  the crash-window enumeration in
+  `Proofs/Probability.lean` (W1–W3 safe by named
+  theorems, W4 out of scope). The correspondence
+  inventory is complete (`Proofs/Correspondence.md`,
+  S5.2: argued tier, gaps G1–G11 named, incl. G4 — the
+  byte-level/abstract `validPrefix` substitution, part
+  of the two-route tie, is not discharged in the tree).
+  Final audit: **232 theorems, only propext /
+  Classical.choice / Quot.sound, sorryAx 0**. Headline
+  theorems as proved: P1 — `P1.theorem_P1` (bound-free);
+  P2-det — `RecoveryEq.p2Det_corrected :
+  P2DetStatement'` (the OD-P8/R2 corrected form; the
+  S0.7 form stands falsified on record); no-loss —
+  `NoLoss.noLoss_corrected`; failure characterisation —
+  `FailureChar.ladderSucceeds_iff`; unreachability —
+  `Probability.f_unreachable`. And the required sentence,
+  verbatim: **no OD-P1 option yields an unconditional
+  proved "≥ 99 %"**. Also machine-checked: the
   pure codec and `spliceSpans` ties; the Stage 0
   falsification artefacts. P1's graph is
   the amended §3.3 graph (Gate 0, 2026-12-05: the rw
@@ -1409,11 +1431,37 @@ review — F-17.)
       Stage 4 module discharges it — their agreement under
       encoding is not in the tree. It is part of the
       two-route tie named above, now itemised as G4.
-- [ ] S5.3 Final axiom audit (`#print axioms` over all
+- [x] S5.3 Final axiom audit (`#print axioms` over all
       headline theorems); proven/unproven boundary finalised
       here, including the verbatim sentence: **no OD-P1
       option yields an unconditional proved "≥ 99 %"**;
       headline theorems restated exactly as proved
-- [ ] Gate 5 — proof effort complete as scoped; open residuals
+      — COMPLETE, 2026-12-06 (coordinator): full-library
+      audit re-run on the integrated tree — 232 theorems,
+      axiom sets ⊆ {propext, Classical.choice, Quot.sound}
+      (154 all three, 31 propext+Quot.sound, 47 propext
+      only), sorryAx 0; main build 269 jobs green. Boundary
+      finalised in the section above, with the verbatim
+      sentence and the headlines restated exactly as
+      proved.
+- [x] Gate 5 — proof effort complete as scoped; open residuals
       (if any) listed here in the original port's
       open-checkbox style
+      — CLOSED, 2026-12-06. THE PROOF EFFORT IS COMPLETE
+      AS SCOPED (Stages 0–5). Open residuals, in the
+      original port's open-checkbox style:
+      - [ ] S3.5 Form 2 corollary (optional/droppable —
+            left open at Gate 3 by design)
+      - [ ] The two-route tie in full (semantic recovery
+            route vs byte-level pipeline), incl. G4 (the
+            byte-level/abstract `validPrefix` substitution)
+            and the analysis hypothesis restated at base
+            offset `deleted` — argued tier in
+            `Proofs/Correspondence.md`, not machine-checked
+      - [ ] The `CkptBound` projection from the snapshot
+            model (statable since SnapshotModel; not done)
+      - [ ] OD-P2 (visibility-walk tie) — deferred at S0.2,
+            never on the critical path
+      None of these is a proved-statement gap: each is a
+      named strengthening or tie that the scoped effort
+      explicitly did not claim.
