@@ -51,6 +51,7 @@ import Proofs.SnapshotModel
 import Proofs.NoLoss
 import Proofs.FailureChar
 import Proofs.Idempotence
+import Proofs.Probability
 
 -- S2.1 (Stage 2, complete as amended 2026-12-05):
 -- well-formedness of the initial state, preservation
@@ -480,3 +481,16 @@ import Proofs.Idempotence
 #print axioms Idempotence.naive_falsified
 #print axioms Idempotence.dropout_of_crashed
 #print axioms Idempotence.resume_of_crashed
+
+-- S5.1: the probability deliverable per OD-P1
+-- Option A — the unreachability corollary in its
+-- durable-state form, its step-level form, the
+-- reachability headline, the packaged "recovery always
+-- begins" form, and the initial state.
+#print axioms Probability.not_F_of_open_begins
+#print axioms Probability.f_unreachable_of_F8
+#print axioms Probability.f_unreachable_of_F8_via_open
+#print axioms Probability.f_unreachable
+#print axioms Probability.open_begins_at_reachable
+#print axioms Probability.recovery_always_begins
+#print axioms Probability.f_unreachable_initial

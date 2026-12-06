@@ -363,3 +363,16 @@ import Proofs.FailureChar
 -- loser's resume pointer is where the crashed walk
 -- stopped).
 import Proofs.Idempotence
+
+-- Stage 5 (S5.1): the probability deliverable per
+-- OD-P1 Option A — the unreachability corollary (event
+-- F cannot occur at any state the writer can produce,
+-- composed from S4.1's reachability headline and
+-- S4.7's failure characterisation) and the crash-window
+-- enumeration (meta publish, truncation, recovery
+-- itself — each safe by a named proved result;
+-- fresh-database creation — out of scope, no checkpoint
+-- completed). Boundary: probability 1 within the model;
+-- no OD-P1 option yields an unconditional proved
+-- "≥ 99 %" (plan §4.2).
+import Proofs.Probability
