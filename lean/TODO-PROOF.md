@@ -1218,7 +1218,7 @@ review — F-17.)
 - [ ] S4.6b Idempotence (§6.2.7: recovery of a durable state
       produced by a crashed recovery equals recovery of the
       original — crash during recovery)
-- [ ] S4.6c No-loss corollary (§4.3: every transaction
+- [x] S4.6c No-loss corollary (§4.3: every transaction
       committed at or before `lastCompletedCheckpoint` is
       reflected unless superseded by a later prefix-committed
       transaction)
@@ -1228,6 +1228,17 @@ review — F-17.)
       write, recovered content is empty, and the
       supersession escape cannot fire). Its fate follows
       the OD-P8 repair decision.
+      — CORRECTED FORM COMPLETE, 2026-12-06:
+      `Proofs/NoLoss.lean`: `NoLoss.noLoss_corrected :
+      P2.NoLossStatement'` proved. All three corrected
+      readings share the one prefix-time state, so the
+      corollary follows from `p2Det_corrected` plus the
+      two-cut walk lemma `walk_supersede` (a §3.2 walk
+      answer that changes between the checkpoint cut and
+      the prefix cut does so only through a commit strictly
+      inside the window — the creator or deleter arm of
+      supersession; `unknown` counts at 0, hence at both
+      cuts). Axiom audit: standard only.
 - [ ] S4.7 Failure characterisation (§6.2.8: `open` fails on
       `d` iff event F, in the conjunction form of plan §4.1 —
       both meta copies invalid *and* a needed segment missing;

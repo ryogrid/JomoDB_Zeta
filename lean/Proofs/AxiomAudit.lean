@@ -48,6 +48,7 @@ import Proofs.Recovery
 import Proofs.P2Corrected
 import Proofs.RecoveryEq
 import Proofs.SnapshotModel
+import Proofs.NoLoss
 
 -- S2.1 (Stage 2, complete as amended 2026-12-05):
 -- well-formedness of the initial state, preservation
@@ -432,3 +433,11 @@ import Proofs.SnapshotModel
 #print axioms SnapshotModel.snapshot_correct_retained
 #print axioms SnapshotModel.seeded_scan_att_of_named
 #print axioms SnapshotModel.seeded_scan_dpt_of_named
+
+-- S4.6c (Stage 4): the no-loss corollary, corrected
+-- form — the headline, its two-cut walk lemma, and the
+-- supporting cut-order and membership facts.
+#print axioms NoLoss.noLoss_corrected
+#print axioms NoLoss.walk_supersede
+#print axioms NoLoss.mem_contentAt
+#print axioms NoLoss.checkpointCut_le_commitCut

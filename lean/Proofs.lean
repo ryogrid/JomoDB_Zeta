@@ -329,3 +329,12 @@ import Proofs.RecoveryEq
 -- log's own index space (S4.3's exact form) when
 -- nothing has been truncated away.
 import Proofs.SnapshotModel
+
+-- S4.6c: the no-loss corollary, corrected form
+-- (OD-P8/R2). From the corrected headline plus a
+-- two-cut walk lemma over the prefix-time state:
+-- content read at the checkpoint cut survives at the
+-- commit cut, unless a transaction committed inside
+-- the window between the cuts superseded it (a newer
+-- version, or a delete mark that newly applies).
+import Proofs.NoLoss
