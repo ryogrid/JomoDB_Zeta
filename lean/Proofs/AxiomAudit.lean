@@ -41,6 +41,7 @@ import Proofs.Classification
 import Proofs.Truncation
 import Proofs.DurableInv
 import Proofs.Analysis
+import Proofs.RedoCompose
 
 -- S2.1 (Stage 2, complete as amended 2026-12-05):
 -- well-formedness of the initial state, preservation
@@ -342,3 +343,17 @@ import Proofs.Analysis
 #print axioms Analysis.reconstruction_att_eq_true
 #print axioms Analysis.reconstruction_dpt_eq_true
 #print axioms Analysis.reconstruction_no_ckpt
+
+-- S4.4a (Stage 4): the redo composition law (plan
+-- §6.2 item 5, first half) — the headline fold/chain
+-- composition, the weakened splice law it rests on,
+-- the diff package for the producer's spans, and the
+-- per-record step lemmas (span records, full-page-image
+-- records, and the store-level step at a touching
+-- record).
+#print axioms RedoCompose.redoFold_composition
+#print axioms RedoCompose.splice_weak_law
+#print axioms RedoCompose.diffSpansOK
+#print axioms RedoCompose.redoEffect_span
+#print axioms RedoCompose.redoEffect_fpi
+#print axioms RedoCompose.redoStep_touch

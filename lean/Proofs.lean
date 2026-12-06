@@ -247,3 +247,15 @@ import Proofs.DurableInv
 -- reconstruction (seed from the last EndCheckpoint,
 -- or the empty seed) is exact.
 import Proofs.Analysis
+
+-- The redo composition law (plan §6.2 item 5, first
+-- half; TODO-PROOF S4.4a): the fold of the per-record
+-- physiological redo effects (span splices via the tied
+-- `spliceSpans`, full-page-image installs) over a prefix
+-- equals the prefix's semantic write effect per page —
+-- stated as off-stamp agreement with the semantic
+-- chain's final image plus the stamp law (the last
+-- touching record's LSN), the exact-equality form being
+-- false via a trailing page-image install. The gated
+-- application to the durable pages is S4.4b.
+import Proofs.RedoCompose

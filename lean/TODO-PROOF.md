@@ -1023,10 +1023,29 @@ review — F-17.)
       level (real snapshots are TreeMap-ordered); its
       discharge from the checkpoint writer is S4.1/S4.6
       territory. Axiom audit: standard only.
-- [ ] S4.4a Redo composition law (§6.2.5: per-record
+- [x] S4.4a Redo composition law (§6.2.5: per-record
       physiological effects — span splices via the tied
       `spliceSpans`, FPI installs, CLR effects — compose to
       the semantic write effect of `committedContentOfPrefix`)
+      — COMPLETE, 2026-12-06: `Proofs/RedoCompose.lean`
+      (1,049 lines). FALSIFIED as naively stated, strongest
+      true form proved and recorded: the fold's final image
+      does NOT equal the semantic chain's final image — for
+      a prefix whose last touch of a page is a PageImage
+      record, the fold installs the carried image RESTAMPED
+      with that record's LSN (the implementation's
+      `installPageImage`), while the chain's image keeps
+      its old stamp. `redoFold_composition` proves the true
+      form: byte agreement outside the stamp field
+      `[8,16)` (`AgreeOffStamp`) plus the stamp law (stamp
+      = LSN of the last touching record; image unchanged
+      if none). Content bytes agree exactly; only the
+      pageLSN stamp differs, as ARIES requires. Corollary
+      engineering: the splice law needed its weakened form
+      (`splice_weak_law`) because the fold's current image
+      agrees with the chain's before-image only off-stamp.
+      S4.4b must be stated with the same off-stamp care.
+      Axiom audit: standard only.
 - [ ] S4.4b Redo = repeat history (§6.2.5: gated application
       of the prefix to the durable pages yields the pages the
       execution produced at the prefix end)
