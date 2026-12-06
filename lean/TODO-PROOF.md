@@ -1346,7 +1346,7 @@ review — F-17.)
 
 ## Stage 5 — probability layer + correspondence
 
-- [ ] S5.1 Probability deliverable per OD-P1 (§6.2.9): under
+- [x] S5.1 Probability deliverable per OD-P1 (§6.2.9): under
       Option A — F unreachable under the premises (corollary
       of S4.1 + S4.7) plus the crash-window enumeration (meta
       publish, truncation unlink/dir-sync, recovery itself,
@@ -1354,7 +1354,36 @@ review — F-17.)
       scope); under Option B — the measure bound with the
       corrected `q³`-shaped leading term and the independence
       caveat recorded (plan §4.2)
-- [ ] S5.2 Correspondence inventory complete
+      — COMPLETE (Option A), 2026-12-06:
+      `Proofs/Probability.lean`. Headline:
+      `Probability.f_unreachable` — for every reachable
+      `WState`, `¬ FailureEventF w.d` (via
+      `f8_of_execution` + `f_unreachable_of_F8`: F8's
+      `validMeta` gives rung 1 of the ladder, closed by
+      `ladderSucceeds_iff`; a second, step-level proof via
+      `open_begins_of_F8` is also recorded). Crash-window
+      enumeration in the module header: W1 meta publish in
+      flight — SAFE (F8 publish discipline; a crash
+      resolves in-flight publishes, and the §4.2 candidate
+      counterexample — torn publish of checkpoint N+1 plus
+      truncation past E_N — is impossible because publish
+      precedes unlink and truncation is bound-limited);
+      W2 truncation unlink/dir-sync — SAFE (naming meta
+      durable first, three-term bound, current segment
+      never deleted; S4.1 + S4.2); W3 recovery itself —
+      SAFE (S4.6b idempotence; a crash during rung-2
+      republish lands on rung 2 again); W4 fresh-database
+      creation — OUT OF SCOPE (no completed checkpoint for
+      the §4.1 guarantee to refer to), with
+      `f_unreachable_initial` recorded so it is not an
+      invariant hole. The real-world "< 1 %" lives only in
+      the premise exclusions (A9-violating corruption,
+      common-cause loss of ≥ 3 independent durable
+      locations), stated in the header with the verbatim
+      boundary: no OD-P1 option yields an unconditional
+      proved "≥ 99 %". Axiom audit: 232 theorems, standard
+      only (the new seven use propext / Quot.sound only).
+- [x] S5.2 Correspondence inventory complete
       (`Proofs/Correspondence.md`): every model step and
       recovery pass mapped to its implementation function and
       design section, incl. the publish-aborted-without-undo
@@ -1365,6 +1394,21 @@ review — F-17.)
       backed by the deferred-free rule of commit `74364fc`,
       design `06` §5.3 — argued tier, not machine-checked);
       remaining gaps named, none hidden
+      — COMPLETE, 2026-12-06: `Proofs/Correspondence.md`
+      (548 lines): 17 runtime-step rows, 16 durable-step
+      rows, 5 pure-tie rows, 8 recovery-pass rows, the
+      three named obligations as subsections, and 11 named
+      gaps (G1–G11). ONE gap found that the boundary had
+      not separately named — G4: the headline is proved
+      about P2Statement's ABSTRACT `validPrefix`, while
+      `Proofs/ValidPrefix.lean`'s byte-level scanner prefix
+      is proved to be a record prefix under its five stop
+      conditions; substituting the byte-level prefix for
+      the abstract one in Theorem P2-det was recorded in
+      ValidPrefix.lean's header as Stage 4 work, but no
+      Stage 4 module discharges it — their agreement under
+      encoding is not in the tree. It is part of the
+      two-route tie named above, now itemised as G4.
 - [ ] S5.3 Final axiom audit (`#print axioms` over all
       headline theorems); proven/unproven boundary finalised
       here, including the verbatim sentence: **no OD-P1
