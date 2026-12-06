@@ -987,9 +987,42 @@ review — F-17.)
       theorems depend only on the three numeric
       components). Axiom audit: only propext /
       Quot.sound.
-- [ ] S4.3 Analysis correctness (§6.2.4: scan from `B` / the
+- [x] S4.3 Analysis correctness (§6.2.4: scan from `B` / the
       §6.5 reconstruction yields the true ATT/DPT at the
       prefix end)
+      — COMPLETE, 2026-12-06: `Proofs/Analysis.lean`
+      (2,406 lines). The tree had NO record-level analysis
+      pass (`Durable.LogRec` carries only kind/page), so
+      the pass is defined in the module over the
+      implementation's decoded record type
+      (`JomoDB.LogRecord`), mirroring `Recovery.lean`
+      branch-for-branch (a model function, per §4.1).
+      Master lemma `scanFrom_eq_trueTables` (a scan seeded
+      with the true tables of `R.take B` over `R.drop B`
+      yields the true tables of `R`); ATT characterised
+      entry-wise through each transaction's current
+      incarnation (records after its last `end`); DPT as
+      each page's first touching record; adoption exact on
+      true entries; seeded scan and the §6.5 reconstruction
+      yield the true tables. Recorded formulation notes
+      (all in the module header, none silent): (1) the
+      loser clause is stated in its precise last-status
+      form — the plan's "no Commit" phrasing is not
+      literally the fold's truth (a Commit followed by a
+      later CLR/Abort leaves the entry aborting);
+      `att_loser_iff` gives the exact form, of which the
+      plan's is the no-Commit special case. (2) Two
+      modelling choices: a committing entry's undoNextLsn
+      follows the zeroing convention (the implementation's
+      two sites disagree; the field is dead for winners),
+      and ATT presence is association-list presence rather
+      than the `firstLsn == 0` sentinel (design 04 §3
+      intent). (3) Adoption carries the log
+      well-formedness hypothesis `NoWriteAfterAbort`.
+      (4) Snapshot correctness is hypothesised at lookup
+      level (real snapshots are TreeMap-ordered); its
+      discharge from the checkpoint writer is S4.1/S4.6
+      territory. Axiom audit: standard only.
 - [ ] S4.4a Redo composition law (§6.2.5: per-record
       physiological effects — span splices via the tied
       `spliceSpans`, FPI installs, CLR effects — compose to

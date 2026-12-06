@@ -231,3 +231,19 @@ import Proofs.Truncation
 -- durability invariant, proved initially and preserved
 -- by every step including open/recovery steps.
 import Proofs.DurableInv
+
+-- Stage 4 (S4.3): analysis correctness (plan §6.2.4,
+-- §6.5). The analysis pass is defined here over the
+-- implementation's decoded record type (the tree had
+-- no record-level analysis pass): the fold over the
+-- valid prefix yields the true ATT/DPT, characterised
+-- entry-wise — ATT through each transaction's current
+-- incarnation (records after its last `end`), DPT as
+-- each page's first touching record. Adoption of a
+-- checkpoint snapshot is exact on true entries (under
+-- the log well-formedness `NoWriteAfterAbort`), the
+-- seeded scan from the snapshot's BeginCheckpoint
+-- position yields the true tables, and the §6.5
+-- reconstruction (seed from the last EndCheckpoint,
+-- or the empty seed) is exact.
+import Proofs.Analysis

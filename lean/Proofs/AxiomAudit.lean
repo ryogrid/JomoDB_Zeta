@@ -40,6 +40,7 @@ import Proofs.CycleTheorem
 import Proofs.Classification
 import Proofs.Truncation
 import Proofs.DurableInv
+import Proofs.Analysis
 
 -- S2.1 (Stage 2, complete as amended 2026-12-05):
 -- well-formedness of the initial state, preservation
@@ -317,3 +318,27 @@ import Proofs.DurableInv
 #print axioms DurableInv.f8_wal
 #print axioms DurableInv.f8_lastTrunc_retained
 #print axioms DurableInv.f8_deleted_le_bound
+
+-- S4.3 (Stage 4): analysis correctness — the master
+-- scan lemma, the true ATT/DPT characterisations, the
+-- loser clause, adoption exactness, the seeded scan,
+-- and the §6.5 reconstruction.
+#print axioms Analysis.scanFrom_eq_trueTables
+#print axioms Analysis.att_eq
+#print axioms Analysis.att_present_iff
+#print axioms Analysis.att_firstLsn
+#print axioms Analysis.att_lastLsn
+#print axioms Analysis.att_status_of_lastStatus_some
+#print axioms Analysis.att_status_of_lastStatus_none
+#print axioms Analysis.att_undoNext_of_lastStatus_some
+#print axioms Analysis.att_undoNext_of_lastStatus_none
+#print axioms Analysis.att_loser_iff
+#print axioms Analysis.dpt_eq_firstTouch
+#print axioms Analysis.dpt_present_iff
+#print axioms Analysis.dpt_minimal
+#print axioms Analysis.adoptEntry_of_true
+#print axioms Analysis.seeded_scan_att_eq_true
+#print axioms Analysis.seeded_scan_dpt_eq_true
+#print axioms Analysis.reconstruction_att_eq_true
+#print axioms Analysis.reconstruction_dpt_eq_true
+#print axioms Analysis.reconstruction_no_ckpt
