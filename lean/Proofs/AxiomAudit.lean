@@ -42,6 +42,7 @@ import Proofs.Truncation
 import Proofs.DurableInv
 import Proofs.Analysis
 import Proofs.RedoCompose
+import Proofs.Undo
 
 -- S2.1 (Stage 2, complete as amended 2026-12-05):
 -- well-formedness of the initial state, preservation
@@ -357,3 +358,21 @@ import Proofs.RedoCompose
 #print axioms RedoCompose.redoEffect_span
 #print axioms RedoCompose.redoEffect_fpi
 #print axioms RedoCompose.redoStep_touch
+
+-- S4.5 (Stage 4): undo correctness and termination
+-- (plan §6.2 item 6) — the chain specification engine,
+-- the headline consequences (bounds, tx-ownership,
+-- reverse order, no duplicates, length bound, the
+-- chain's end, nothing uncompensated below the end,
+-- exactness), and the ATT start-pointer discharge.
+#print axioms Undo.chain_spec
+#print axioms Undo.undoChain_terminates
+#print axioms Undo.undoChain_mem_bounds
+#print axioms Undo.undoChain_mem_txId
+#print axioms Undo.undoChain_pairwise_gt
+#print axioms Undo.undoChain_nodup
+#print axioms Undo.undoChain_length_le
+#print axioms Undo.undoChain_end
+#print axioms Undo.undoChain_below_end_compensated
+#print axioms Undo.undoChain_update_mem_iff
+#print axioms Undo.start_ok_of_att

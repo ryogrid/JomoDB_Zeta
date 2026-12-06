@@ -1049,11 +1049,38 @@ review — F-17.)
 - [ ] S4.4b Redo = repeat history (§6.2.5: gated application
       of the prefix to the durable pages yields the pages the
       execution produced at the prefix end)
-- [ ] S4.5 Undo correctness and termination (§6.2.6:
+- [x] S4.5 Undo correctness and termination (§6.2.6:
       prev-LSN/CLR walk reaches the first record, all ≥ the
       truncation bound; CLR-compensated result removes exactly
       the loser's effects; nested top actions preserve
       structural work)
+      — COMPLETE (the walk itself), 2026-12-06:
+      `Proofs/Undo.lean` (1,368 lines). `chain_spec`:
+      from a start pointer, the walk visits only the
+      transaction's own incarnation positions, strictly
+      decreases (hence terminates and visits each record
+      at most once), ends at a pointer-0 position, and —
+      for a `StartOk` start — visits an incarnation update
+      record iff it is not already compensated
+      (`undoChain_update_mem_iff`); every update below
+      the chain's end is already compensated.
+      `start_ok_of_att` discharges the resume frontier for
+      S4.3's true ATT loser entries (under `UndoWF` and
+      S4.3's `NoWriteAfterAbort`). Explicit hypotheses
+      (module header, none silent): `UndoWF` — the chain
+      discipline (prev links are the greatest earlier
+      incarnation position; CLR targets and the CLR stack
+      discipline; antitonicity; and `genesis`: no
+      incarnation position is 0, the same sentinel
+      conflation S4.3 documented) — and `StartOk`.
+      SCOPE SPLIT recorded: the content-level clause
+      (CLR-compensated replay removes exactly the loser's
+      effects) and the truncation-bound composition (with
+      S4.2's `undo_suffix_preserved`) are S4.6a territory,
+      as the plan composes them there; the "≥ truncation
+      bound" clause here is visited ≥ `firstPos`, with
+      `firstPos` tied to the ATT's `firstLsn`. Axiom
+      audit: standard only.
 - [ ] S4.6a Recovery = committed content (§6.2.7: compose
       S4.3–S4.5 — `recover(d)` read through visibility equals
       `committedContentOfPrefix(validPrefix d)` whenever

@@ -259,3 +259,10 @@ import Proofs.Analysis
 -- false via a trailing page-image install. The gated
 -- application to the durable pages is S4.4b.
 import Proofs.RedoCompose
+
+-- Stage 4 (S4.5): undo correctness and termination
+-- (plan §6.2 item 6) — the prev-LSN/CLR chain walk
+-- from a loser's ATT undo pointer visits exactly the
+-- loser's uncompensated update records, in reverse
+-- order, down to its first record, and terminates.
+import Proofs.Undo
