@@ -280,3 +280,17 @@ import Proofs.Undo
 -- gated scan at a page's DPT recLSN instead of the
 -- prefix start changes nothing at that page.
 import Proofs.RedoHistory
+
+-- Recovery = committed content (plan §6.2 item 7;
+-- TODO-PROOF S4.6a): the composition step. Outcome:
+-- the S0.7 headline `P2DetStatement` is FALSIFIED as
+-- stated, by pinned kernel-checked counterexamples —
+-- a transaction that commits after the prefix and then
+-- has its outcome dropped reads as committed-at-0 in
+-- the final status table, which the RHS reads at the
+-- prefix cut (creator and deleter arms); the no-loss
+-- corollary falls to the same witness. The repair is a
+-- statement-level decision, recorded in the module
+-- header; S4.3–S4.5's byte-level results are
+-- unaffected.
+import Proofs.Recovery

@@ -1111,6 +1111,48 @@ review — F-17.)
       S4.3–S4.5 — `recover(d)` read through visibility equals
       `committedContentOfPrefix(validPrefix d)` whenever
       `open` succeeds)
+      — FALSIFIED AS STATED, 2026-12-06; AWAITING RYO'S
+      DECISION (OD-P8). `Proofs/Recovery.lean` pins
+      kernel-checked counterexamples to the S0.7 headline
+      `P2.P2DetStatement` satisfying every hypothesis.
+      Mechanism: a transaction that writes in the prefix,
+      commits only AFTER the prefix (csn above the cut),
+      then takes `dropOutcome`'s committed arm has its
+      status erased; an erased status reads `unknown`,
+      which the §3.2 visibility treats as committed-at-0 —
+      visible at EVERY cut. The RHS
+      (`committedContentOfPrefix`) reads the FINAL state's
+      status table at the prefix cut, so it counts the
+      phantom write; the recovery route correctly treats
+      the transaction as a prefix loser and erases it
+      (`p2Det_falsified`, creator arm; an independent
+      deleter-arm witness `p2Det_falsified_deleter`). The
+      load-bearing step is the drop itself: the same
+      execution without `dropOutcome` agrees
+      (`noDrop_agrees`). In-prefix committers' drops are
+      harmless (csn ≤ cut, `unknown` agrees at the cut).
+      The §6.1 horizon lemma does not cover this (it speaks
+      of active transactions' snapshot answers, not a fresh
+      read of the final table below a dropped csn).
+      Repair candidates (recorded in the module header,
+      NONE adopted): (R1) statement hypothesis — no step
+      drops the outcome of a transaction committed above
+      the cut; (R2) RHS reads committed content against the
+      prefix-time status table ("a Commit record in R" —
+      arguably §4.1's intended reading; changes the S0.7
+      artefacts); (R3) restrict `dropOutcome`'s committed
+      arm in the model — diverges from the implementation's
+      GC rule. Deferred items' status: snapshot correctness
+      and the `CkptBound` projection are NOT discharged —
+      no durable model in the tree carries ATT/DPT snapshot
+      payloads (`Durable.LogRec` is kind/page only;
+      `WState`'s meta is generation + named EndCheckpoint
+      index), so discharge requires extending the writer
+      model with what an EndCheckpoint record carries
+      (separate modelling gap, independent of the repair
+      choice). The content-level undo clause (from S4.5) is
+      blocked by this falsification. S4.3–S4.5's byte-level
+      theorems are unaffected.
 - [ ] S4.6b Idempotence (§6.2.7: recovery of a durable state
       produced by a crashed recovery equals recovery of the
       original — crash during recovery)
@@ -1118,6 +1160,12 @@ review — F-17.)
       committed at or before `lastCompletedCheckpoint` is
       reflected unless superseded by a later prefix-committed
       transaction)
+      — ALSO FALSIFIED by the S4.6a witness, 2026-12-06:
+      `Recovery.noLoss_falsified : ¬ P2.NoLossStatement`
+      (checkpoint content at cut 0 contains the phantom
+      write, recovered content is empty, and the
+      supersession escape cannot fire). Its fate follows
+      the OD-P8 repair decision.
 - [ ] S4.7 Failure characterisation (§6.2.8: `open` fails on
       `d` iff event F, in the conjunction form of plan §4.1 —
       both meta copies invalid *and* a needed segment missing;

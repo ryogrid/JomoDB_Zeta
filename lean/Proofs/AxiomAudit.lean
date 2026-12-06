@@ -44,6 +44,7 @@ import Proofs.Analysis
 import Proofs.RedoCompose
 import Proofs.Undo
 import Proofs.RedoHistory
+import Proofs.Recovery
 
 -- S2.1 (Stage 2, complete as amended 2026-12-05):
 -- well-formedness of the initial state, preservation
@@ -391,3 +392,19 @@ import Proofs.RedoHistory
 #print axioms RedoHistory.gatedFold_eq_of_gate_closed
 #print axioms RedoHistory.MatchesFrom.agree_targets
 #print axioms RedoHistory.gatedFold_from_recLsn
+
+-- S4.6a (Stage 4): recovery = committed content (plan
+-- §6.2 item 7) — FALSIFIED as stated at S0.7: the
+-- pinned counterexamples (creator arm, deleter arm),
+-- the falsification engine, the computed facts the
+-- creator arm rests on, the no-loss corollary's
+-- falsification, and the load-bearing-step pin (the
+-- two sides agree without the `dropOutcome` step).
+#print axioms Recovery.cex_compute
+#print axioms Recovery.cex_facts
+#print axioms Recovery.p2Det_falsified_of
+#print axioms Recovery.p2Det_falsified
+#print axioms Recovery.noLoss_falsified
+#print axioms Recovery.del_compute
+#print axioms Recovery.p2Det_falsified_deleter
+#print axioms Recovery.noDrop_agrees
