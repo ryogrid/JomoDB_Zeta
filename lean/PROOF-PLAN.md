@@ -806,6 +806,27 @@ function (via `PageDiff.spliceSpans`, whose tie is mandatory —
   recovery passes would make §6.2.7 near-reflexive and hide
   shared bugs.)
 
+  **Correction (2026-12-06, OD-P8 — Ryo's decision: R2).**
+  The S0.7 artefact (`Proofs/P2Statement.lean`) implemented
+  this definition by reading the FINAL execution state's
+  status table at the prefix cut. That reading deviates
+  from the definition above and is FALSE: a transaction
+  that commits after the prefix and then has its outcome
+  dropped by the status-table GC reads `unknown`, which
+  the visibility function treats as committed-at-0, so
+  the artefact's RHS counts a phantom write that recovery
+  correctly erases (kernel-checked counterexamples in
+  `Proofs/Recovery.lean`: `p2Det_falsified`,
+  `p2Det_falsified_deleter`, `noLoss_falsified`). The
+  definition above — committed set = transactions with a
+  Commit record in `R` — is the intended reading and is
+  reinstated: the corrected statement is stated against a
+  prefix-time committed set, with the falsified S0.7 form
+  kept on record. This is a proof-statement defect, not
+  a design or implementation defect: the implementation
+  never reads a final status table at a prefix cut, and
+  its GC is horizon-guarded.
+
 **Theorem P2-det (statement to formalise — headline).** For
 every execution, every crash point, and every resulting
 durable state `d` satisfying the model's durability

@@ -1111,8 +1111,15 @@ review — F-17.)
       S4.3–S4.5 — `recover(d)` read through visibility equals
       `committedContentOfPrefix(validPrefix d)` whenever
       `open` succeeds)
-      — FALSIFIED AS STATED, 2026-12-06; AWAITING RYO'S
-      DECISION (OD-P8). `Proofs/Recovery.lean` pins
+      — FALSIFIED AS STATED, 2026-12-06; OD-P8 DECIDED
+      BY RYO 2026-12-06: **R2** (the RHS reads the
+      prefix-time committed set — transactions with a
+      Commit record in the prefix — reinstating
+      PROOF-PLAN §4.1's own definition text, from which
+      the S0.7 artefact had deviated; Correction note in
+      PROOF-PLAN §4.1). The corrected statement and the
+      composition are the follow-on work below.
+      `Proofs/Recovery.lean` pins
       kernel-checked counterexamples to the S0.7 headline
       `P2.P2DetStatement` satisfying every hypothesis.
       Mechanism: a transaction that writes in the prefix,
