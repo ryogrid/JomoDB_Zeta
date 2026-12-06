@@ -1107,10 +1107,44 @@ review — F-17.)
       bound" clause here is visited ≥ `firstPos`, with
       `firstPos` tied to the ATT's `firstLsn`. Axiom
       audit: standard only.
-- [ ] S4.6a Recovery = committed content (§6.2.7: compose
+- [x] S4.6a Recovery = committed content (§6.2.7: compose
       S4.3–S4.5 — `recover(d)` read through visibility equals
       `committedContentOfPrefix(validPrefix d)` whenever
       `open` succeeds)
+      — COMPLETE under the OD-P8/R2 corrected statement,
+      2026-12-06: `Proofs/P2Corrected.lean` (the corrected
+      RHS `committedContentOfPrefix'` reads the prefix-time
+      state — the state the prefix's own steps produce —
+      and `P2DetStatement'`; `NoLossStatement'` stated for
+      S4.6c) and `Proofs/RecoveryEq.lean` (2,146 lines):
+      `RecoveryEq.p2Det_corrected : P2DetStatement'`
+      PROVED IN FULL. All three Recovery witnesses re-run
+      against the corrected RHS and now agree
+      (`cex_agrees'`, `del_agrees'`, `nd_agrees'`). Proof
+      spine: recovery is the fold of `abortEffect` over
+      `losersOf` from the prefix state; the core
+      `fold_erasure_walks` shows erasing erasable losers
+      leaves every key's visibility walk at the prefix
+      snapshot unchanged; loser erasability is the
+      interesting point (a loser whose outcome was dropped
+      was dropped by the committed arm, so its Commit
+      record is in the prefix — contradicting loserhood:
+      `unknown_mention_commit`). The content-level undo
+      clause deferred from S4.5 is discharged in semantic
+      form thereby. Hypotheses actually used: only
+      `Execution` and `Linked` (both sides are computed
+      from `ls` and `validPrefix d` alone). COMPOSITION
+      LEVEL, stated plainly: the headline's recovery route
+      is the model's semantic route, composed from the
+      Stage 2/3 semantic machinery plus the erasure theory;
+      the byte-level Stage 4 modules (Analysis,
+      RedoCompose, RedoHistory, Undo) are typed over the
+      implementation's record/page pipeline — per
+      P2Statement.lean's own header, that pipeline is
+      Stage 4's refinement of this route, and tying the
+      two routes together is the S5.2 correspondence, not
+      this headline. Axiom audit: 194 theorems, standard
+      only.
       — FALSIFIED AS STATED, 2026-12-06; OD-P8 DECIDED
       BY RYO 2026-12-06: **R2** (the RHS reads the
       prefix-time committed set — transactions with a
@@ -1158,7 +1192,28 @@ review — F-17.)
       model with what an EndCheckpoint record carries
       (separate modelling gap, independent of the repair
       choice). The content-level undo clause (from S4.5) is
-      blocked by this falsification. S4.3–S4.5's byte-level
+      blocked by this falsification. [Resolution updates:
+      the undo clause was discharged semantically by the
+      R2 composition above. Snapshot correctness was
+      discharged 2026-12-06 by `Proofs/SnapshotModel.lean`
+      (2,024 lines): an extended writer model whose
+      EndCheckpoint records carry the true ATT/DPT payload
+      (the fold of the stream up to the checkpoint), with
+      `xinv_of_execution` preservation and
+      `snapshot_correct_of_named`. ONE precise seam,
+      stated in the module: LSN fields are global while
+      S4.3's fold indexes the retained log from 0, so the
+      discharge is against the globally-indexed stream
+      (`gone ++ dur`) in general, and matches S4.3's exact
+      retained-log form verbatim when `deleted = 0`
+      (`snapshot_correct_retained`); restating the
+      analysis hypothesis at base offset `deleted` is the
+      remaining bridge (Analysis.analyzeFrom already takes
+      a base). The `CkptBound` projection remains open —
+      its components are snapshot contents, which the
+      snapshot model now carries, so it is statable; left
+      to Gate 4's boundary if not closed before.]
+      S4.3–S4.5's byte-level
       theorems are unaffected.
 - [ ] S4.6b Idempotence (§6.2.7: recovery of a durable state
       produced by a crashed recovery equals recovery of the

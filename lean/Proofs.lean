@@ -294,3 +294,38 @@ import Proofs.RedoHistory
 -- header; S4.3–S4.5's byte-level results are
 -- unaffected.
 import Proofs.Recovery
+
+-- The OD-P8 repair (R2): Theorem P2-det restated against
+-- the prefix-time committed set (plan §4.1 and its
+-- Correction note). The corrected right-hand side reads
+-- the state the prefix's own steps produce — the
+-- transactions with a Commit record in the prefix —
+-- through the visibility function at the prefix cut;
+-- the falsified S0.7 definitions stay frozen in
+-- P2Statement as the falsification record. The corrected
+-- no-loss corollary (S4.6c's target) is stated here too.
+import Proofs.P2Corrected
+
+-- The S4.6a composition, repaired form: recovery equals
+-- the corrected committed content. The loser-erasure
+-- fold of the recovery route agrees, key by key, with
+-- the prefix-time visibility reading (the content-level
+-- undo clause deferred by S4.5, at the model's semantic
+-- level); the Recovery counterexamples are re-run
+-- against the corrected RHS and agree.
+import Proofs.RecoveryEq
+
+-- Stage 4 support (snapshot payloads): the extended
+-- writer model that layers ghost full-record streams
+-- onto S4.1's `WState`, so that a published
+-- EndCheckpoint record carries its ATT/DPT snapshot —
+-- determined at the checkpoint step as the analysis
+-- fold's true tables of the stream up to the Begin
+-- position (`ckptRecord`). The extended invariant is
+-- preserved by every step, and S4.3's lookup-level
+-- snapshot-correctness hypothesis is discharged for
+-- every checkpoint the extended model publishes: in
+-- global index space in general, and in the retained
+-- log's own index space (S4.3's exact form) when
+-- nothing has been truncated away.
+import Proofs.SnapshotModel

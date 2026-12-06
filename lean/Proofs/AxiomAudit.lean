@@ -45,6 +45,9 @@ import Proofs.RedoCompose
 import Proofs.Undo
 import Proofs.RedoHistory
 import Proofs.Recovery
+import Proofs.P2Corrected
+import Proofs.RecoveryEq
+import Proofs.SnapshotModel
 
 -- S2.1 (Stage 2, complete as amended 2026-12-05):
 -- well-formedness of the initial state, preservation
@@ -408,3 +411,24 @@ import Proofs.Recovery
 #print axioms Recovery.del_compute
 #print axioms Recovery.p2Det_falsified_deleter
 #print axioms Recovery.noDrop_agrees
+
+-- S4.6a repair (OD-P8 = R2): the corrected headline —
+-- recovered content = prefix-time committed content —
+-- proved in full, and the two falsification witnesses
+-- plus the no-drop control re-run against the corrected
+-- RHS (all three agree).
+#print axioms RecoveryEq.p2Det_corrected
+#print axioms RecoveryEq.recovered_eq
+#print axioms RecoveryEq.cex_agrees'
+#print axioms RecoveryEq.del_agrees'
+#print axioms RecoveryEq.nd_agrees'
+
+-- the seeded-scan corollaries).
+#print axioms SnapshotModel.snapCorrect_ckptRecord
+#print axioms SnapshotModel.xinv_of_execution
+#print axioms SnapshotModel.snapCorrect_global
+#print axioms SnapshotModel.snapshot_correct_of_named
+#print axioms SnapshotModel.snapshot_correct_of_execution
+#print axioms SnapshotModel.snapshot_correct_retained
+#print axioms SnapshotModel.seeded_scan_att_of_named
+#print axioms SnapshotModel.seeded_scan_dpt_of_named
