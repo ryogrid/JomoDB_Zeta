@@ -1465,3 +1465,49 @@ review — F-17.)
       None of these is a proved-statement gap: each is a
       named strengthening or tie that the scoped effort
       explicitly did not claim.
+
+## Stage 6 — torn data pages (commissioned by Ryo 2026-12-06,
+after Gate 5)
+
+Ryo's direction: the F-11 landed-or-absent assumption
+excludes exactly the case he originally wanted the
+probability for — a page torn by the checkpoint's own
+write-back (or a victim write whose data sat in the OS
+cache) whose retained log holds no FPI at/after its
+recLSN (the FPI having been truncated at a checkpoint
+completion). Admit torn data pages and prove the
+restricted form; and, alongside (not necessarily in
+Lean), describe a probabilistic model of that
+unrecoverable case with its variables identified.
+
+- [ ] S6.1 Torn-page durable model + FPI-coverage
+      invariant: extend the durable model so a page
+      write-back may resolve TORN (the durable page image
+      unusable except via a PageImage install); model the
+      FPI discipline (an FPI precedes the first
+      post-checkpoint span record for a page — design `03`
+      §3.2 / `04` §5); prove as an invariant over the
+      writer steps that for every page, the retained log
+      from its recLSN contains an FPI before the first
+      span record, or the page's durable image is intact —
+      including that the truncation bound retains that
+      FPI (the bound is ≤ every page's recLSN ≤ the FPI
+      position)
+- [ ] S6.2 Restricted P2-det with torn pages: recovery
+      yields the corrected committed content whenever
+      every torn page is FPI-covered in the retained
+      prefix; and the failure side characterised — open
+      fails (the Corrupt case) iff some torn page lacks
+      an FPI at/after its recLSN in the retained prefix
+      (in addition to event F for the meta/segment side)
+- [ ] S6.3 Probabilistic model of the unrecoverable case
+      (document, not Lean): the event defined exactly
+      (crash during an exposed write-back ∧ torn landing ∧
+      no FPI at/after recLSN in the retained log);
+      variables identified and the probability expressed
+      through them; illustrative parameter values and
+      sensitivity — `lean/overview/` document, Japanese
+- [ ] Gate 6 — audit re-run; boundary updated (the F-11
+      assumption replaced by the proved invariant +
+      restricted theorem, with the residual probability
+      carried by the S6.3 model, not by a premise)
