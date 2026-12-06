@@ -43,6 +43,7 @@ import Proofs.DurableInv
 import Proofs.Analysis
 import Proofs.RedoCompose
 import Proofs.Undo
+import Proofs.RedoHistory
 
 -- S2.1 (Stage 2, complete as amended 2026-12-05):
 -- well-formedness of the initial state, preservation
@@ -376,3 +377,17 @@ import Proofs.Undo
 #print axioms Undo.undoChain_below_end_compensated
 #print axioms Undo.undoChain_update_mem_iff
 #print axioms Undo.start_ok_of_att
+
+-- S4.4b (Stage 4): redo = repeat history (plan
+-- §6.2 item 5, second half) — the exact repeat-history
+-- theorem and its content corollary, the two phase
+-- lemmas (gate closed over the pre-cut segment; gated
+-- and ungated folds tracking over the post-cut
+-- segment), the chain determinism lemma the bridge
+-- rests on, and the DPT/recLSN bridge itself.
+#print axioms RedoHistory.redo_repeat_history
+#print axioms RedoHistory.redo_repeat_history_content
+#print axioms RedoHistory.gatedFold_eq_redoFold_at
+#print axioms RedoHistory.gatedFold_eq_of_gate_closed
+#print axioms RedoHistory.MatchesFrom.agree_targets
+#print axioms RedoHistory.gatedFold_from_recLsn

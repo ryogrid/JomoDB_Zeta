@@ -1046,9 +1046,35 @@ review — F-17.)
       agrees with the chain's before-image only off-stamp.
       S4.4b must be stated with the same off-stamp care.
       Axiom audit: standard only.
-- [ ] S4.4b Redo = repeat history (§6.2.5: gated application
+- [x] S4.4b Redo = repeat history (§6.2.5: gated application
       of the prefix to the durable pages yields the pages the
       execution produced at the prefix end)
+      — COMPLETE, 2026-12-06: `Proofs/RedoHistory.lean`
+      (1,862 lines). For the GATED pass, EXACT equality
+      holds (`redo_repeat_history`): under the durable-cut
+      package (prefix split R₁ ++ R₂; durable image
+      off-stamp-agreeing with the chain image after R₁;
+      R₁'s touching records all ≤ the durable stamp, R₂'s
+      all above it; the stamp discipline — durable stamp =
+      R₁'s last touching LSN), the gated fold from the
+      durable store and the ungated fold from the chain
+      start end with the SAME image. Why exact here when
+      S4.4a is only off-stamp: phase 1 leaves the durable
+      image in place, and the stamp discipline identifies
+      it with S4.4a's mid-image outright (stamp
+      extensionality); in phase 2 the gate is open at every
+      touching step and both folds install the same
+      restamped effect. Bridge `gatedFold_from_recLsn`:
+      starting the gated fold at the DPT recLSN segment
+      agrees with the full gated fold; the one real
+      discrepancy between S4.3's and S4.4a's page-touch
+      notions (a spanless CLR touches for the fold but not
+      for the DPT) is a pure restamp and is absorbed.
+      Formulation notes in the module header (abstract
+      split for the bridge; positions as LSNs via
+      `UInt64.ofNat` with the single fit hypothesis
+      `R'.length < 2^64`). Axiom audit: 170 theorems
+      total, standard only.
 - [x] S4.5 Undo correctness and termination (§6.2.6:
       prev-LSN/CLR walk reaches the first record, all ≥ the
       truncation bound; CLR-compensated result removes exactly

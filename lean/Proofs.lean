@@ -266,3 +266,17 @@ import Proofs.RedoCompose
 -- loser's uncompensated update records, in reverse
 -- order, down to its first record, and terminates.
 import Proofs.Undo
+
+-- Redo = repeat history (plan §6.2 item 5, second
+-- half; TODO-PROOF S4.4b): the gated redo pass (a
+-- record applies only when its LSN exceeds the page's
+-- current stamp) over the valid prefix, started from
+-- the durable pages, reproduces the pages the
+-- execution produced — exact equality at each page:
+-- the gate plus the durable-cut stamp discipline
+-- identify the durable image with the ungated fold's
+-- cut image, and open the gate at every later touching
+-- record. Plus the DPT/recLSN bridge: starting the
+-- gated scan at a page's DPT recLSN instead of the
+-- prefix start changes nothing at that page.
+import Proofs.RedoHistory
