@@ -1480,7 +1480,7 @@ restricted form; and, alongside (not necessarily in
 Lean), describe a probabilistic model of that
 unrecoverable case with its variables identified.
 
-- [ ] S6.1 Torn-page durable model + FPI-coverage
+- [x] S6.1 Torn-page durable model + FPI-coverage
       invariant: extend the durable model so a page
       write-back may resolve TORN (the durable page image
       unusable except via a PageImage install); model the
@@ -1493,13 +1493,110 @@ unrecoverable case with its variables identified.
       including that the truncation bound retains that
       FPI (the bound is ≤ every page's recLSN ≤ the FPI
       position)
-- [ ] S6.2 Restricted P2-det with torn pages: recovery
-      yields the corrected committed content whenever
-      every torn page is FPI-covered in the retained
-      prefix; and the failure side characterised — open
-      fails (the Corrupt case) iff some torn page lacks
-      an FPI at/after its recLSN in the retained prefix
-      (in addition to event F for the meta/segment side)
+      — COMPLETE 2026-12-06, WITH THE COMMISSIONED
+      INVARIANT **FALSIFIED** (`Proofs/TornPages.lean`,
+      4,704 lines; `TInv` 22 fields over the extended
+      writer model; build 271 jobs; audit standard axioms
+      only, sorryAx 0; coordinator re-verified on the
+      integrated tree). The recLSN used is the
+      ANALYSIS-REBUILT one (seed = runtime DPT snapshot
+      taken just after BeginCheckpoint; add-if-absent scan;
+      never advanced by write-backs). With it, coverage is
+      equivalent to "the record at `anaRecLsn(p)` is an
+      FPI", and two discipline-respecting executions,
+      kernel-pinned by `decide`, violate it:
+      (α) seed-carries-span — page modified in an epoch
+      (FPI, spans), written back, re-dirtied by a span
+      (no new FPI), still dirty at the next Begin ⇒ the
+      snapshot seeds (p, span-position); the rebuilt
+      recLSN is that span; a later FPI cannot rescue.
+      (γ) the snapshot-timing case — FPI at x=2, page
+      clean at C1's Begin (absent from the snapshot),
+      re-modified at y=5 inside C1's window without a new
+      FPI, C1 completes with bound 4 > x and truncation
+      unlinks the FPI; a later write-back tears ⇒ rebuilt
+      recLSN = 5 (an Update), no FPI at/after it ⇒
+      Corrupt. Coordinator question (a) answered NO:
+      design `03` §4.1/§4.2/§5.1 do not exclude (γ) —
+      nothing re-derives the snapshot or the bound at
+      completion, and no bound term accounts for pages
+      absent from the snapshot but modified in (B, E).
+      (γ) also falsifies design `03` §3.2's confinement
+      sentence (the tear comes from a later ordinary
+      write-back, not the checkpoint's own); (α) falsifies
+      its guarantee sentence (the page WAS modified after
+      the last completed checkpoint, yet no FPI sits
+      at/after its seeded recLSN). The plain
+      flush-then-re-modify case is NOT exposed by itself.
+      Strongest true forms PROVED: `epoch_first_touch`
+      (every span is preceded in its own epoch by an FPI
+      for the page — the discipline itself holds);
+      `anaRecLsn_retained` (a rebuilt recLSN is a retained
+      durable position and every bound in force is ≤ it —
+      the truncation-retention clause in the form that
+      holds); `coverage_of_fpi_at_recLsn` (record at the
+      rebuilt recLSN is a PageImage ⇒ covered);
+      `span_shape` (record at the rebuilt recLSN is a span
+      ⇒ an FPI for the page exists EARLIER in the same
+      epoch: the FPI is never missing, it predates the
+      recLSN — and in (γ) is already truncated);
+      `naive_coverage_falsified` (the commissioned form,
+      from the (γ) witness). NOTE: unlike S4.6a, this
+      falsification is in the DESIGN's argument as written
+      (`03` §3.2/§4.1, `04` §5, bound `05` §5.1 lineage);
+      whether the C++ implementation shares it is a
+      correspondence question not yet checked. S6.3's
+      unrecoverable event is exactly shapes (α)/(γ).
+- [x] S6.2 Restricted P2-det with torn pages (RE-SCOPED
+      after the S6.1 falsification): against S6.1's
+      `anaRecLsn`/`covered` — recovery yields the
+      corrected committed content whenever every torn
+      page is covered (the record at its rebuilt recLSN
+      is a PageImage); and the failure side characterised
+      — open fails (the Corrupt case) iff event F holds
+      (meta/segment side) or some torn page is uncovered:
+      a span at its rebuilt recLSN (shapes (α)/(γ)), or —
+      the antecedent S6.1 left open — a torn page absent
+      from the rebuilt DPT entirely (where `covered` is
+      vacuous; settle whether that case is reachable and
+      what recovery does with it)
+      — COMPLETE 2026-12-06 (`Proofs/TornRecovery.lean`,
+      436 lines; build 273 jobs; audit standard axioms
+      only, sorryAx 0; coordinator re-verified on the
+      integrated tree). Case-1 verdict: a torn page
+      absent from the rebuilt DPT is REACHABLE in the
+      model — kernel-pinned witness δ: page torn, then a
+      checkpoint snapshots the post-crash empty frame and
+      publishes an empty DPT, and a second crash leaves
+      the page torn with `anaRecLsn = none` and `covered`
+      vacuously true; open does NOT fail (¬ F) and the
+      page is never repaired — the corruption is SILENT.
+      Named caveat (argued, design level): the model's
+      post-crash frame reset has no recovery step; design
+      `04` §5 item 3 + §7 (redo marks pages it applies to
+      dirty; the recovery-end checkpoint writes back all
+      dirty pages before opening) argue the implementation
+      excludes this interleaving — correspondence caveat,
+      not settled here. Consequence, pinned:
+      `naive_restricted_condition_insufficient` — the
+      naive "every torn page covered" condition is NOT
+      sufficient. Restricted headline PROVED as
+      `p2Det_torn_restricted` with the NON-VACUOUS
+      condition (∀ torn page, `fpiAtRecLsn`): recovered
+      content = corrected committed content, by collapsing
+      `openFailsT` to F and applying `p2Det_corrected`.
+      Failure characterisation PROVED against the defined
+      predicate `openFailsT` (F ∨ ∃ torn page with a span
+      at its rebuilt recLSN), both directions
+      (`openFailsT_iff_covered_form`), plus the
+      all-FPI collapse (`openFailsT_iff_F_of_all_fpi`).
+      Bridges named in the module header: B1 semantic
+      identification (hypothesis-carried, Stage 5
+      two-route seam); B2 pipeline identification
+      (argued, `04` §5 + F-11 fetch analysis); B3 case-1
+      implementation reachability (argued above).
+      Remaining Stage 6 item: Gate 6 (final audit +
+      boundary update).
 - [x] S6.3 Probabilistic model of the unrecoverable case
       (document, not Lean): the event defined exactly
       (crash during an exposed write-back ∧ torn landing ∧
@@ -1515,9 +1612,12 @@ unrecoverable case with its variables identified.
       probability given an interrupted write; decomposed
       as reach × partial, with storage-class ranges),
       f (exposed fraction of write-backs — a free
-      parameter in [0,1]: the design pins that exposure is
-      confined to the checkpoint's own write-back set, but
-      no value is derivable from the documents), s
+      parameter in [0,1]; no value is derivable from the
+      documents — and S6.1 later falsified the design's
+      confinement of exposure to the checkpoint's own
+      write-back set, see the S6.1 record and the
+      addendum's workload decomposition of f via
+      E ≈ R), s
       (sectors per page, inside p_t only). Headline
       (first order): `P_year ≈ λ · p_t · f · N · τ / T`;
       since N scales with T, the yearly risk is to first
@@ -1529,7 +1629,40 @@ unrecoverable case with its variables identified.
       per-cycle formula's rate-unit convention is now
       stated explicitly (the draft mixed per-year and
       per-second readings of λ).
-- [ ] Gate 6 — audit re-run; boundary updated (the F-11
-      assumption replaced by the proved invariant +
-      restricted theorem, with the residual probability
-      carried by the S6.3 model, not by a premise)
+- [x] Gate 6 — audit re-run; boundary updated
+      — CLOSED, 2026-12-06. Final audit on the integrated
+      tree (coordinator re-run): build 273 jobs green;
+      252 audited theorems, all depending only on subsets
+      of the three standard axioms, sorryAx 0.
+      STAGE 6 BOUNDARY (final form): the Stage 0–5
+      theorems still rest on the F-11 landed-or-absent
+      assumption — Stage 6 does not retroactively change
+      their premises. What Stage 6 adds: (1) a torn-page
+      extension of the durable/writer model in which the
+      commissioned FPI-coverage invariant is FALSE
+      (shapes (α)/(γ), kernel-pinned), and with it two
+      sentences of design `03` §3.2 as written (the
+      guarantee sentence by (α), the confinement sentence
+      by (γ)) — a design-argument gap, with
+      implementation correspondence unchecked; (2) the
+      strongest true forms (`epoch_first_touch`,
+      `anaRecLsn_retained`, `coverage_of_fpi_at_recLsn`,
+      `span_shape`); (3) the restricted headline
+      `p2Det_torn_restricted` under the non-vacuous
+      condition (a PageImage AT every torn page's rebuilt
+      recLSN) and the failure characterisation against
+      `openFailsT`, with bridges B1–B3 argued, not
+      machine-checked; (4) the case-1 result: a torn page
+      absent from the rebuilt DPT is reachable in the
+      model and corrupts SILENTLY (open succeeds), with
+      its implementation exclusion argued from design
+      `04` §5/§7 (bridge B3), not settled; (5) the S6.3
+      probability model, whose unrecoverable event is
+      exactly shapes (α)/(γ) and whose exposure fraction
+      f is a workload-driven free parameter (E ≈ R), not
+      a quantity the design's ordering pins to ~0. Open
+      follow-ons, none started: a design fix for the
+      (α)/(γ) gap (e.g. FPI on first modification after
+      write-back, or a completion-time bound accounting
+      for (B, E) first-touches) with re-proof; checking
+      the C++ implementation against shapes (α)/(γ)/(δ).

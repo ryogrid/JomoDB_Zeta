@@ -376,3 +376,11 @@ import Proofs.Idempotence
 -- no OD-P1 option yields an unconditional proved
 -- "≥ 99 %" (plan §4.2).
 import Proofs.Probability
+
+-- S6.1: torn pages and FPI coverage.
+import Proofs.TornPages
+
+-- S6.2: recovery with torn pages — the case-1 verdict,
+-- the trichotomy, the failure characterisation, and the
+-- restricted P2-det headline.
+import Proofs.TornRecovery

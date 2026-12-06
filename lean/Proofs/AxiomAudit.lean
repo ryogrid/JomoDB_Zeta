@@ -52,6 +52,8 @@ import Proofs.NoLoss
 import Proofs.FailureChar
 import Proofs.Idempotence
 import Proofs.Probability
+import Proofs.TornPages
+import Proofs.TornRecovery
 
 -- S2.1 (Stage 2, complete as amended 2026-12-05):
 -- well-formedness of the initial state, preservation
@@ -494,3 +496,33 @@ import Proofs.Probability
 #print axioms Probability.open_begins_at_reachable
 #print axioms Probability.recovery_always_begins
 #print axioms Probability.f_unreachable_initial
+
+-- S6.1: torn pages and FPI coverage — the invariant
+-- over the extended model, the four strongest-true-form
+-- headlines, and the pinned falsification of the
+-- commissioned coverage form.
+#print axioms TornPages.t_inv_initial
+#print axioms TornPages.t_inv_step
+#print axioms TornPages.t_inv_of_execution
+#print axioms TornPages.epoch_first_touch
+#print axioms TornPages.anaRecLsn_retained
+#print axioms TornPages.coverage_of_fpi_at_recLsn
+#print axioms TornPages.span_shape
+#print axioms TornPages.naive_coverage_falsified
+#print axioms TornPages.gamma_torn_uncovered
+#print axioms TornPages.alpha_torn_uncovered
+
+-- S6.2: recovery with torn pages — the pinned case-1
+-- witness, the coverage trichotomy, the failure
+-- characterisation, the insufficiency of the naive
+-- restricted condition, and the restricted headline.
+#print axioms TornRecovery.delta_torn_absent
+#print axioms TornRecovery.deltaMid_torn_covered
+#print axioms TornRecovery.delta_notF
+#print axioms TornRecovery.covered_false_iff_span
+#print axioms TornRecovery.torn_cases
+#print axioms TornRecovery.absent_torn_not_repaired
+#print axioms TornRecovery.openFailsT_iff_covered_form
+#print axioms TornRecovery.openFailsT_iff_F_of_all_fpi
+#print axioms TornRecovery.naive_restricted_condition_insufficient
+#print axioms TornRecovery.p2Det_torn_restricted
