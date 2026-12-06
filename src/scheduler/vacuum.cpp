@@ -122,6 +122,7 @@ class VacuumSink final : public PageChangeSink {
         auto published = inner_.append_log_record(record);  // tx 0
         if (!published) return std::unexpected(published.error());
         inner_.pool.note_page_record(guard.page_id(), published.value());
+        inner_.pool.note_page_fpi(guard.page_id(), published.value());
         guard.mark_dirty();
         // FSM registration, as in the recovery sink: a tree
         // page's entry is recomputed from the published image;
@@ -152,6 +153,8 @@ class VacuumSink final : public PageChangeSink {
             if (!published) return std::unexpected(published.error());
             inner_.pool.note_page_record(guard.page_id(),
                                          published.value());
+            inner_.pool.note_page_fpi(guard.page_id(),
+                                      published.value());
         }
         LogRecord record;
         record.type = LogRecordType::kUpdate;  // tx 0, unchained
@@ -1159,6 +1162,7 @@ std::expected<bool, ErrorState> collect_leaf(Round& round, PageId leaf_id) {
             auto published = inner.append_log_record(image);
             if (!published) return std::unexpected(published.error());
             inner.pool.note_page_record(leaf_id, published.value());
+            inner.pool.note_page_fpi(leaf_id, published.value());
         }
         LogRecord rewrite;
         rewrite.type = LogRecordType::kPageRewrite;  // tx 0

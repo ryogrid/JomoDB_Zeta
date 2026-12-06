@@ -1852,3 +1852,151 @@ covered by the implementation check below.
       checkpoint's own write-back. No audit re-run is
       needed: the integrated proof tree is unchanged
       since Gate 6 (252 theorems, sorryAx 0).
+
+## Stage 8 — (α)-only countermeasure applied to code
+(commissioned by Ryo 2026-12-06, after the Stage 7
+withdrawal)
+
+The seed fix, (α) only: the runtime remembers, per page,
+the position of the FPI emitted for it in the current
+checkpoint epoch (trigger 1 and trigger 2 emissions);
+the memory survives write-backs and frame evictions
+within the epoch, and an entry may be dropped only once
+the page is clean at a checkpoint completion (a later
+first modification then fires trigger 1 and records a
+fresh FPI) or when a newer FPI supersedes it. The
+checkpoint snapshot seeds such a page's DPT entry AT
+that FPI position instead of the frame's span-valued
+recLSN; redo_start and the truncation bound follow the
+seed, so the FPI is both reachable and retained. No new
+WAL records. (γ) is explicitly NOT addressed (a page
+absent from the snapshot has no seed to adjust), and the
+unmodified-page checkpoint-write-back case is untouched.
+CORRECTION during integration (2026-12-06): the seed is
+the epoch entry itself, NOT min(entry, frame recLSN) as
+first drafted — when a checkpoint completes mid-episode
+and the page is modified again, trigger 1 fires and the
+entry is refreshed to an FPI AFTER the frame recLSN;
+seeding at that (newer) FPI is correct (its before-image
+already reflects the earlier span), while the min would
+have left that interleaving unrepaired. The C++
+implementation seeds at the entry; the Lean port's
+first implementation used the min and was corrected to
+match at integration.
+
+- [x] S8.1 C++ implementation of the seed fix (src/ +
+      tests/), with the design docs updated to match
+      (`03` §3.2: (α) removed from the known holes, (γ)
+      kept; the snapshot/DPT description states the
+      seed rule)
+      — COMPLETE 2026-12-06. Mechanism: `epoch_fpi_`
+      (page → LSN map) inside BufferPool under the
+      pool's existing mutex (the snapshot reads frame
+      recLSN and epoch entry under one lock);
+      `note_page_fpi` records at every PageImage append
+      site found by grep (7 sites / 8 call points: tx
+      trigger 1, tx trigger 2 both branches, vacuum
+      sink ×3, recovery undo sink ×2). PageRewrite sites
+      deliberately do NOT record (a rewrite is a
+      post-image; its own note_page_record anchors the
+      frame at an installable whole-image record, so
+      the (α) hole does not arise through it).
+      `snapshot_dirty_pages()` seeds at the epoch entry
+      when present, else the frame recLSN;
+      checkpoint.cpp unchanged — redo_start and the
+      §5.1 bound follow the seeded values, so the FPI's
+      segment is retained whenever the page is dirty at
+      a snapshot. Pruning: `prune_epoch_fpi()` drops
+      entries for pages not currently dirty in any
+      frame (non-resident = clean, since eviction
+      writes dirty pages back), called from
+      `DbInner::note_checkpoint_end` — the single point
+      every completion passes through. Recovery
+      interplay verified: redo records nothing; undo's
+      emissions record, then the sharp recovery-end
+      checkpoint flushes everything and the prune
+      empties the map, so the post-open epoch restarts
+      coherently. Named behaviour: seeding can use an
+      epoch entry NEWER than the frame recLSN (page
+      carried dirty across a completion, then modified
+      — trigger 1 refreshes the entry); seeding at the
+      newer complete image is correct and is what the
+      Stage 8 text prescribes. Verification: clean
+      build; ctest 33/33 passed; NO existing test pinned
+      the old seed, so none was updated. New tests:
+      buffer_pool_test::epoch_fpi_seed_rule (unit: seed
+      stays at the FPI position across write-back,
+      re-dirty, and forced eviction; lapses after a
+      clean prune) and checkpoint_test::fpi_seed_rule
+      (end-to-end: EndCheckpoint DPT = {root: FPI
+      position, control: its publication position},
+      redo_start follows, the FPI record survives
+      truncation, the entry lapses at the completion
+      that found the page clean). Crash-level torn-(α)
+      recovery is NOT covered by the harness (its crash
+      tests copy files at quiescent points and cannot
+      tear a specific write-back); the evidence rests on
+      the two tests above. Docs: `03` §4.1 step 2 states
+      the epoch memory + seed rule; `03` §3.2 — (α)
+      removed from the known holes, (γ) and the
+      unmodified-page case kept; `04` §5 one sentence
+      updated; 00/05/06 swept, no seed statements.
+- [x] S8.2 Lean port mirror of the seed fix
+      (implementation modules only); full port suites
+      — COMPLETE 2026-12-06. Mirror in 5 implementation
+      files: `epochFpi : Std.TreeMap PageId Lsn` in
+      PoolState (JomoDB/BufferPool.lean) beside the
+      frames under the pool mutex;
+      `noteEpochFpi` wired at every trigger-1/trigger-2
+      append (Tx sink incl. stream publications,
+      Vacuum sink incl. the leaf-rewrite FPI,
+      Recovery undo sink); `pruneEpochFpi` called from
+      `DbInner.noteCheckpointEnd`; `snapshotDirtyPages`
+      seeds at the epoch entry when present (after the
+      integration correction from the min rule — see
+      the Stage 8 correction note; C++ parity confirmed
+      by direct read of the C++ seeding code).
+      Recovery interplay verified in the port: the
+      recovery-end sharp checkpoint leaves every page
+      clean, so its prune empties the map and the epoch
+      restarts coherently at open. Verification: build
+      green (273 jobs); full suites **1,477,566 checks,
+      0 failures** (baseline 1,477,523 + 23 for
+      `epochFpiSeed` + 20 for `epochFpiSeedLateFpi`, the
+      mid-episode scenario added with the seed-rule
+      correction: span-only episode, mid-episode
+      completion, later FPI after the frame recLSN, and
+      the next checkpoint seeds AT that FPI — the
+      assertion a min rule fails). No existing
+      expectation or transcript changed in either run.
+      Baseline honesty note: the implementer's pre-fix
+      baseline run was killed by a runtime restart; two
+      spill checks failed in its partial output and pass
+      in both fixed runs — the known timing-flake family
+      on this VM, in code the fix does not touch.
+- [x] Gate 8 — integration verified (builds + suites
+      on the integrated tree); boundary updated
+      — CLOSED 2026-12-06. Verification: C++ clean
+      build, ctest 33/33 (incl. the two new seed-rule
+      tests). Lean port: build green (273 jobs) and
+      full suites 1,477,566 checks, 0 failures on the
+      isolated integration copy (byte-identical
+      sources); the integrated tree also builds green
+      (273 jobs, axiom audit standard-only). A full
+      suite re-run on the integrated tree under load
+      showed failures ONLY in the documented
+      timing-flake family (spill ×2, scanvacuum ×1 —
+      scheduler/vacuum wall-clock checks that also
+      failed in the pre-fix baseline run in this
+      environment and pass in both isolated fixed runs;
+      the fix touches no spill/vacuum accounting).
+      Named residual (NOT fixed, out of scope): a
+      first modification landing in the narrow window
+      between the EndCheckpoint append and
+      `note_checkpoint_end` can escape the epoch's FPI
+      (the trigger's reference point then advances
+      past it) — a pre-existing (γ)-family boundary
+      race, present identically before the fix and in
+      both implementations; there is no epoch FPI to
+      seed to, so the seed rule cannot cover it.
+      (γ) itself remains open, as scoped.

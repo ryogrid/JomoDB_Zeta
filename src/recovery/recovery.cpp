@@ -586,6 +586,7 @@ class RecoveryUndoSink final : public PageChangeSink {
         auto appended = inner_.append_log_record(image);  // tx 0
         if (!appended) return fail_like<void>(appended);
         inner_.pool.note_page_record(guard.page_id(), appended.value());
+        inner_.pool.note_page_fpi(guard.page_id(), appended.value());
         guard.mark_dirty();
         // FSM registration, as in the runtime sink
         // (design-mvcc/05 sections 2–3): a tree page's entry is
@@ -656,6 +657,8 @@ class RecoveryUndoSink final : public PageChangeSink {
             if (!appended) return fail_like<void>(appended);
             inner_.pool.note_page_record(guard.page_id(),
                                          appended.value());
+            inner_.pool.note_page_fpi(guard.page_id(),
+                                      appended.value());
         }
         std::vector<LogSpan> spans = diff_page_spans(before, after);
         if (spans.empty()) return {};

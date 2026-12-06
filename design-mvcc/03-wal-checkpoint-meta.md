@@ -443,27 +443,30 @@ the page checksum when redo fetches it). Redo repairs it only from
 a PageImage record at or after the page's recLSN in the DPT
 (`04-aries-recovery.md` section 5): the image replaces the torn
 bytes wholesale, without ever trusting them, and the Update/CLR
-records after it apply on top. Such an image exists for most
-modified pages — trigger 1 precedes the first modification after
-the last completed checkpoint, and that modification is what put
-the page in the DPT — but the guarantee has two holes, both in how
-the recLSN is seeded rather than in the trigger itself. First, a
-page that was written back and then re-dirtied by a span record
-within the same epoch, and is still dirty when a checkpoint begins,
-enters that checkpoint's DPT snapshot with the *span's* position as
-its recLSN; its epoch FPI sits before that position and the redo
-gate never reaches it. Second, a page that is clean when a
-checkpoint begins (and so absent from its snapshot) but is
-re-modified inside the checkpoint's window has its DPT entry
-rebuilt from that in-window record once the checkpoint's
-EndCheckpoint is adopted; its pre-Begin FPI is then unreachable by
-the same gate, and the completion-time truncation (section 5.1)
-may unlink it as well. A torn page caught by either interleaving
-has **no** PageImage at or after its recLSN even though it was
-modified after the last completed checkpoint, and its tear need
-not have come from the checkpoint's own write-back; the retained
-log holds no image to repair it from, and open fails with
-`Error::Corrupt`. (Both interleavings were confirmed against this
+records after it apply on top. Such an image exists for every
+modified page the DPT names. Trigger 1 precedes the first
+modification after the last completed checkpoint, and that
+modification is what put the page in the DPT; and the one gap
+the trigger alone would leave — a page written back and then
+re-dirtied by a span record within the same epoch, whose frame
+recLSN names the span rather than the epoch's PageImage — is
+closed by the snapshot's seed rule (section 4.1, step 2): the
+snapshot seeds such a page at its epoch PageImage's position,
+and the truncation bound follows the seeded redo point, so the
+image is retained as well as reachable. The guarantee has one
+remaining hole, and it is in how the DPT is seeded rather than
+in the trigger itself. A page that is clean when a checkpoint
+begins (and so absent from its snapshot) but is re-modified
+inside the checkpoint's window has its DPT entry rebuilt from
+that in-window record once the checkpoint's EndCheckpoint is
+adopted; its pre-Begin FPI is then unreachable by the same gate,
+and the completion-time truncation (section 5.1) may unlink it
+as well. A torn page caught by that interleaving has **no**
+PageImage at or after its recLSN even though it was modified
+after the last completed checkpoint, and its tear need not have
+come from the checkpoint's own write-back; the retained log
+holds no image to repair it from, and open fails with
+`Error::Corrupt`. (That interleaving was confirmed against this
 design and the implementation by the formal proof effort; the
 residual exposure is workload- and storage-dependent and is
 quantified in the proof tree's probability model,
@@ -505,6 +508,22 @@ is the protocol each run executes.)
    - DPT entry: page ID, recLSN (the LSN of the oldest record whose
      effect on this page might not be on disk — the page's stamp
      before its first modification since it was last known clean).
+     One derivation applies to the copied value: the runtime also
+     remembers, per page, the position of the PageImage most
+     recently appended for it in the current checkpoint epoch
+     (either trigger of section 3.1). The memory is keyed by page,
+     so it survives the page's write-backs and frame evictions; a
+     newer PageImage replaces an entry, and an entry is dropped at
+     a checkpoint completion if its page is clean at that moment
+     (a later first modification then fires trigger 1 against the
+     new reference point and records a fresh entry, while a page
+     still dirty keeps its entry). A page with such an entry is
+     seeded at the entry's position instead of its frame recLSN —
+     the seed rule of section 3.2. The redo point of section 4.2
+     and the truncation bound of section 5.1 are computed from the
+     seeded values, so the PageImage a seed names is both the
+     first record redo reaches for its page and inside the
+     retained log.
    The snapshot describes the state at `B`; transactions and dirty
    pages that arrive later are not in it and do not need to be.
 3. **Flush the snapshot's dirty pages.** Write back every page in

@@ -312,10 +312,20 @@ def lastCheckpointEndLsn (inner : DbInner) : IO Lsn :=
 /-- Advances the FPI reference point to a completed
 checkpoint's End LSN (C++ `note_checkpoint_end`). Set by
 `takeCheckpoint`'s protocol (through the CheckpointDb slice)
-and, at open, from the meta page. -/
+and, at open, from the meta page. The pool's epoch FPI memory
+is pruned at the same moment (Stage 8): entries for pages
+clean at this completion are dropped, since such a page's
+next first modification fires the FPI trigger against the
+new reference point and records a fresh entry, while pages
+still dirty keep theirs. At open the pool is fresh and the
+memory empty, so the prune there is a no-op; at the
+recovery-end checkpoint it is what empties the memory the
+recovery sinks recorded, so the epoch restarts coherently
+with the open. -/
 def noteCheckpointEnd (inner : DbInner) (endLsn : Lsn) :
-    IO Unit :=
+    IO Unit := do
   inner.lastCkptEndLsnRef.set endLsn
+  inner.pool.pruneEpochFpi
 
 /-- WAL bytes appended since the last completed checkpoint
 (any kind): the append position now minus the append

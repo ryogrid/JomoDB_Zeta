@@ -208,6 +208,29 @@ void BufferPool::note_page_record(PageId page_id, Lsn lsn) {
     // Already dirty with a recLSN: the first record stands.
 }
 
+void BufferPool::note_page_fpi(PageId page_id, Lsn lsn) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    // Emissions for one page are serialised by its write latch
+    // (the emitting sink holds the page's guard), so LSNs for a
+    // page arrive in increasing order and a plain store keeps
+    // the newest PageImage's position.
+    epoch_fpi_[page_id] = lsn;
+}
+
+void BufferPool::prune_epoch_fpi() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (epoch_fpi_.empty()) return;
+    std::unordered_set<PageId> dirty_pages;
+    for (const FrameMeta& meta : meta_) {
+        if (meta.page_id.has_value() && meta.dirty) {
+            dirty_pages.insert(*meta.page_id);
+        }
+    }
+    std::erase_if(epoch_fpi_, [&](const auto& entry) {
+        return !dirty_pages.contains(entry.first);
+    });
+}
+
 std::vector<std::pair<PageId, Lsn>> BufferPool::snapshot_dirty_pages()
     const {
     std::vector<std::pair<PageId, Lsn>> out;
@@ -216,7 +239,16 @@ std::vector<std::pair<PageId, Lsn>> BufferPool::snapshot_dirty_pages()
         for (const FrameMeta& meta : meta_) {
             if (meta.page_id.has_value() && meta.dirty &&
                 meta.rec_lsn != kNoRecLsn) {
-                out.emplace_back(*meta.page_id, meta.rec_lsn);
+                // The seed rule of 03 section 3.2: a page with
+                // an epoch PageImage entry is seeded at the
+                // entry's position, not at the frame's recLSN —
+                // the recLSN may name a span record appended
+                // after a write-back, above the PageImage redo
+                // would need to repair a torn copy of the page.
+                Lsn seed = meta.rec_lsn;
+                const auto fpi = epoch_fpi_.find(*meta.page_id);
+                if (fpi != epoch_fpi_.end()) seed = fpi->second;
+                out.emplace_back(*meta.page_id, seed);
             }
         }
     }

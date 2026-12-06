@@ -938,6 +938,161 @@ void loser_spanning_two_checkpoints() {
     cleanup(copy);
 }
 
+// ----------------------------------------------------------------
+// The DPT seed rule of 03 section 3.2, end to end through the
+// checkpoint protocol. A page that was written back and then
+// re-dirtied by a span record within the same epoch is seeded
+// in the EndCheckpoint's DPT at the epoch's PageImage position,
+// not at the span — so redo reaches the PageImage a torn copy
+// of the page would need, and redo_start (hence the truncation
+// bound) follows the seed, retaining the PageImage's segment.
+// A page dirtied once, never written back, keeps its original
+// recLSN seed; and the epoch entry lapses at the completion
+// that finds the page clean (this checkpoint's step 3 flushed
+// it), so a later bare span seeds at itself. The sink's
+// appends are driven directly at the interface the sinks
+// themselves use — real records via append_log_record, then
+// note_page_fpi / note_page_record on the pool.
+// ----------------------------------------------------------------
+void fpi_seed_rule() {
+    const std::string base = scratch_path("fpiseed");
+    cleanup(base);
+    auto inner = DbInner::create(base, Options{.frame_count = 16});
+    CHECK(inner.has_value());
+    if (!inner) return;
+    DbInner& db = *inner.value();
+    const std::uint64_t segment_size =
+        read_meta_selection(base).meta.log_segment_size;
+    const PageId page = db.root_page_id();
+
+    auto append_image = [&](PageId id, const PageImage& image) {
+        LogRecord record;
+        record.type = LogRecordType::kPageImage;
+        record.page_id = id;
+        record.page_image = image;
+        auto appended = db.append_log_record(record);
+        CHECK(appended.has_value());
+        return appended.value_or(0);
+    };
+    auto append_span = [&](PageId id, std::uint16_t offset,
+                           std::byte before, std::byte after) {
+        LogRecord record;
+        record.type = LogRecordType::kUpdate;
+        record.page_id = id;
+        LogSpan span;
+        span.offset = offset;
+        span.before = {before};
+        span.after = {after};
+        record.spans = {span};
+        auto appended = db.append_log_record(record);
+        CHECK(appended.has_value());
+        return appended.value_or(0);
+    };
+    auto dpt_seed = [&](Lsn begin_lsn,
+                        PageId id) -> std::optional<Lsn> {
+        for (const auto& [lsn, record] : scan_log(base, segment_size)) {
+            if (record.type == LogRecordType::kEndCheckpoint &&
+                record.begin_checkpoint_lsn == begin_lsn) {
+                for (const DptEntry& entry : record.dpt) {
+                    if (entry.page_id == id) return entry.rec_lsn;
+                }
+            }
+        }
+        return std::nullopt;
+    };
+
+    // The root leaf's current image, for its PageImage record.
+    PageImage image;
+    {
+        auto guard = db.pool.fetch(page, LatchMode::kWrite);
+        CHECK(guard.has_value());
+        if (!guard) return;
+        const auto bytes = guard.value().bytes();
+        std::copy(bytes.begin(), bytes.end(), image.begin());
+    }
+    // The episode opens with the PageImage at f (the page's
+    // stamp, 0, predates the creation checkpoint's End, so
+    // trigger 1 fires), and a span follows at u.
+    const Lsn f = append_image(page, image);
+    db.pool.note_page_fpi(page, f);
+    db.pool.note_page_record(page, f);
+    const Lsn u = append_span(page, 200, image[200],
+                              image[200] ^ std::byte{0xFF});
+    db.pool.note_page_record(page, u);
+    // Write-back, in the checkpoint step-3 form: the frame goes
+    // clean; the epoch entry must survive it.
+    CHECK(db.pool.flush_pages({page}).has_value());
+    // Re-dirty by a bare span at s — no new PageImage (the
+    // page's stamp is at u, past the creation End): the
+    // (alpha) shape.
+    const Lsn s = append_span(page, 201, image[201],
+                              image[201] ^ std::byte{0xFF});
+    db.pool.note_page_record(page, s);
+    CHECK(f < s);
+
+    // Control page: allocated now, published whole (trigger
+    // 2), one span, never written back before the checkpoint.
+    auto allocated = db.allocate_page();
+    CHECK(allocated.has_value());
+    if (!allocated) return;
+    const PageId control = allocated.value();
+    PageImage control_image;
+    {
+        auto guard = db.pool.new_page(control, LatchMode::kWrite);
+        CHECK(guard.has_value());
+        if (!guard) return;
+        TreePage::init(guard.value().bytes(), PageType::kLeaf, 0,
+                       KeyDescriptor{});
+        const auto bytes = guard.value().bytes();
+        std::copy(bytes.begin(), bytes.end(), control_image.begin());
+    }
+    const Lsn fq = append_image(control, control_image);
+    db.pool.note_page_fpi(control, fq);
+    db.pool.note_page_record(control, fq);
+    const Lsn uq = append_span(control, 200, control_image[200],
+                               control_image[200] ^ std::byte{0xFF});
+    db.pool.note_page_record(control, uq);
+
+    auto outcome = db.run_checkpoint();
+    CHECK(outcome.has_value());
+    if (!outcome) return;
+    CHECK(outcome.value().dpt_pages == 2);
+    // The re-dirtied page is seeded at the PageImage's
+    // position, not the span's; the control page keeps its
+    // first record as its seed.
+    CHECK(dpt_seed(outcome.value().begin_lsn, page) ==
+          std::optional<Lsn>(f));
+    CHECK(dpt_seed(outcome.value().begin_lsn, control) ==
+          std::optional<Lsn>(fq));
+    // redo_start follows the seeds, so the truncation bound
+    // keeps the PageImage's segment: the record at f is still
+    // in the retained log.
+    CHECK(outcome.value().redo_start_lsn == std::min(f, fq));
+    bool fpi_retained = false;
+    for (const auto& [lsn, record] : scan_log(base, segment_size)) {
+        if (lsn == f && record.type == LogRecordType::kPageImage) {
+            fpi_retained = true;
+        }
+    }
+    CHECK(fpi_retained);
+
+    // The checkpoint flushed both pages in step 3, so both
+    // were clean at its completion and their epoch entries
+    // lapsed: a later bare span for the root page seeds at
+    // itself in the next checkpoint.
+    const Lsn s2 = append_span(page, 202, image[202],
+                               image[202] ^ std::byte{0xFF});
+    db.pool.note_page_record(page, s2);
+    auto outcome2 = db.run_checkpoint();
+    CHECK(outcome2.has_value());
+    if (outcome2) {
+        CHECK(dpt_seed(outcome2.value().begin_lsn, page) ==
+              std::optional<Lsn>(s2));
+    }
+    CHECK(db.shutdown().has_value());
+    cleanup(base);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -945,6 +1100,7 @@ int main(int argc, char** argv) {
     direct_checkpoint_entry();
     fuzzy_checkpoint_under_load();
     loser_spanning_two_checkpoints();
+    fpi_seed_rule();
     truncation_unlinks_segments();
     inflight_tx_pins_truncation();
     fpi_reference_point();

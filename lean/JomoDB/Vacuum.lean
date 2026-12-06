@@ -313,7 +313,11 @@ private def mkVacuumSink (db : VacuumDb) : PageChangeSink :=
             pageImage := before }
         match ← db.appendLogRecord image with
         | .error e => return .error e
-        | .ok published => pool.notePageRecord guard.pageId published
+        | .ok published =>
+          pool.notePageRecord guard.pageId published
+          -- The epoch FPI memory (Stage 8), as in the
+          -- transaction sink.
+          pool.noteEpochFpi guard.pageId published
       let after ← imageOf guard
       let record : LogRecord :=
         { type := .update, pageId := guard.pageId,
@@ -344,6 +348,9 @@ private def mkVacuumSink (db : VacuumDb) : PageChangeSink :=
       | .error e => return .error e
       | .ok published =>
         db.pool.notePageRecord guard.pageId published
+        -- A first-publication image is the page's epoch FPI
+        -- (Stage 8), as in the transaction sink.
+        db.pool.noteEpochFpi guard.pageId published
         guard.markDirty
         -- FSM registration, as in the recovery sink: a tree
         -- page's entry is recomputed from the published
@@ -1226,7 +1233,11 @@ private def collectLeaf (db : VacuumDb) (round : IO.Ref RoundState)
         | .error e =>
           guard.release
           return .error e
-        | .ok published => db.pool.notePageRecord leafId published
+        | .ok published =>
+          db.pool.notePageRecord leafId published
+          -- The epoch FPI memory (Stage 8), as in the
+          -- transaction sink.
+          db.pool.noteEpochFpi leafId published
       let rewrite : LogRecord :=
         { type := .pageRewrite, pageId := leafId, pageImage := fresh }
       match ← db.appendLogRecord rewrite with

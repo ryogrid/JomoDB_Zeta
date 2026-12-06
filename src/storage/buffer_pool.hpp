@@ -126,12 +126,48 @@ class BufferPool {
     // appended for it (the sink holds its guard), so a lookup
     // miss is a no-op.
     void note_page_record(PageId page_id, Lsn lsn);
+    // Records that a PageImage record at `lsn` was appended for
+    // `page_id` in the current checkpoint epoch: trigger 1's
+    // pre-image and trigger 2's publication alike (03 section
+    // 3.1). Every emission site reports its append here, next to
+    // its note_page_record call. The map is keyed by page, not
+    // by frame, so an entry survives the page's write-backs and
+    // frame evictions within the epoch; a newer PageImage for
+    // the same page replaces the entry (any PageImage is a
+    // complete image — replay from the newest one reconstructs
+    // the page, the records it skips being exactly those its
+    // image already reflects). Entries lapse at checkpoint
+    // completion (prune_epoch_fpi), and only for pages then
+    // clean. snapshot_dirty_pages seeds a page that has an
+    // entry at the entry's position instead of the frame's
+    // recLSN (03 section 3.2's seed rule): the frame's recLSN
+    // can name a span record — the page was re-dirtied after a
+    // write-back, in the same epoch — and redo's gate would
+    // then never reach the epoch's PageImage below it, leaving
+    // a torn page unrepairable.
+    void note_page_fpi(PageId page_id, Lsn lsn);
+    // Drops the epoch PageImage entries of the pages that are
+    // clean at a checkpoint completion. Called from
+    // DbInner::note_checkpoint_end, the moment the FPI
+    // reference point advances: from then on, a clean page's
+    // stamp predates the new reference point, so its next
+    // modification fires trigger 1 and records a fresh entry.
+    // Entries for pages still dirty are kept: a carried page
+    // that is never modified again must still seed at its FPI,
+    // and one that is modified refreshes its entry through the
+    // trigger (its stamp predates the new End). A page that is
+    // not resident is clean by construction — eviction writes
+    // a dirty page back before reusing its frame — so an entry
+    // survives exactly when some frame holds its page dirty.
+    void prune_epoch_fpi();
     // The dirty page table snapshot of 03 section 4.1, step 2:
     // (page ID, recLSN) for every resident dirty page that has a
     // recLSN, sorted by page ID so checkpoint records are
-    // deterministic. Taken under the pool mutex, as the design
-    // prescribes ("under the transaction / buffer-pool
-    // bookkeeping mutex").
+    // deterministic. A page with an epoch PageImage entry is
+    // seeded at that entry's position rather than at its
+    // frame's recLSN (see note_page_fpi). Taken under the pool
+    // mutex, as the design prescribes ("under the transaction /
+    // buffer-pool bookkeeping mutex").
     std::vector<std::pair<PageId, Lsn>> snapshot_dirty_pages() const;
     // Writes back the listed pages that are still resident and
     // dirty (the checkpoint protocol's step 3: exactly the DPT
@@ -194,6 +230,12 @@ class BufferPool {
     std::vector<std::unique_ptr<Frame>> frames_;
     std::vector<FrameMeta> meta_;
     std::unordered_map<PageId, std::size_t> page_table_;
+    // The current checkpoint epoch's PageImage position per
+    // page (see note_page_fpi). Guarded by mutex_, like the
+    // frame bookkeeping it seeds: the snapshot reads a page's
+    // frame recLSN and its epoch entry under one lock
+    // acquisition, so no append can slip between the two.
+    std::unordered_map<PageId, Lsn> epoch_fpi_;
     std::size_t clock_hand_ = 0;
     mutable std::mutex mutex_;
     std::condition_variable load_cv_;

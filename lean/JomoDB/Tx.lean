@@ -837,6 +837,11 @@ def mkCaptureSink (db : TxDb) (stateRef : IO.Ref TxState)
         -- checkpoint-era clean state in the common case:
         -- report it to the dirty page table (03 section 4.1).
         pool.notePageRecord guard.pageId lsn
+        -- And record it in the epoch FPI memory (Stage 8):
+        -- if this page is written back and re-dirtied by a
+        -- span before the next checkpoint, the snapshot seeds
+        -- its DPT entry at this LSN, not the span's.
+        pool.noteEpochFpi guard.pageId lsn
         if mode == .update then
           modifyEntry fun e => { e with lastLsn := lsn }
         return .ok ()
@@ -941,6 +946,9 @@ def mkCaptureSink (db : TxDb) (stateRef : IO.Ref TxState)
           | .error e => return .error e
           | .ok lsn =>
             pool.notePageRecord guard.pageId lsn
+            -- A first-publication image is the page's epoch
+            -- FPI (Stage 8), as in the forward path below.
+            pool.noteEpochFpi guard.pageId lsn
             guard.markDirty
             noteKind guard
             return .ok ()
@@ -952,6 +960,11 @@ def mkCaptureSink (db : TxDb) (stateRef : IO.Ref TxState)
           -- is what puts the page in the dirty page table
           -- (03 section 4.1).
           pool.notePageRecord guard.pageId lsn
+          -- A first-publication image is the page's epoch
+          -- FPI (Stage 8): the memory names it, so a later
+          -- snapshot seeds the page here even if a write-back
+          -- and a span re-dirtying intervene.
+          pool.noteEpochFpi guard.pageId lsn
           guard.markDirty
           noteKind guard
           return .ok ()

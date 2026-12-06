@@ -641,6 +641,13 @@ struct DbInner {
     }
     void note_checkpoint_end(Lsn end_lsn) {
         last_ckpt_end_lsn_.store(end_lsn);
+        // The completion also closes the pool's PageImage epoch
+        // (03 section 3.2): entries for pages clean at this
+        // moment lapse, entries for pages still dirty carry
+        // into the new epoch (see BufferPool::prune_epoch_fpi).
+        // The open-time adoption call runs on a fresh pool,
+        // whose map is empty, so this is a no-op there.
+        pool.prune_epoch_fpi();
     }
 
     // The sharp checkpoint of design-mvcc/03 section 4, for the

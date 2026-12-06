@@ -870,7 +870,14 @@ private def mkRecoveryUndoSink (db : RecoveryDb) (tx : TxId)
           pageImage := before }
       match ← appendUndoRecord db tx lastRef image with
       | .error e => return .error e
-      | .ok appended => pool.notePageRecord guard.pageId appended
+      | .ok appended =>
+        pool.notePageRecord guard.pageId appended
+        -- The epoch FPI memory (Stage 8), as in the runtime
+        -- sink. Entries recorded during recovery are pruned
+        -- again by the recovery-end checkpoint (its sharp
+        -- flush leaves every page clean at its completion),
+        -- so the memory is empty when the database opens.
+        pool.noteEpochFpi guard.pageId appended
     let spans := diffPageSpans before after
     if spans.isEmpty then return .ok ()
     let mut record : LogRecord :=
@@ -914,6 +921,11 @@ private def mkRecoveryUndoSink (db : RecoveryDb) (tx : TxId)
         | .error e => return .error e
         | .ok appended =>
           pool.notePageRecord guard.pageId appended
+          -- A first-publication image is the page's epoch
+          -- FPI (Stage 8), as in the runtime sink; the
+          -- recovery-end checkpoint's pruning applies to it
+          -- as to the FPI above.
+          pool.noteEpochFpi guard.pageId appended
           guard.markDirty
           -- FSM registration, as in the runtime sink
           -- (design-mvcc/05 sections 2–3): a tree page's entry

@@ -8,6 +8,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <utility>
@@ -457,6 +458,101 @@ void corrupt_page_rejected_on_load() {
 
 }  // namespace
 
+// ----------------------------------------------------------------
+// The epoch PageImage seed rule (03 section 3.2): a page
+// re-dirtied by a span record after a write-back is seeded in
+// the DPT snapshot at its epoch PageImage's position, not at
+// the span; the entry survives write-backs and frame
+// evictions, is kept by a completion-time prune while the page
+// is dirty, and lapses at the first prune that finds the page
+// clean. A page whose episode opened with its PageImage keeps
+// that position as its seed (the frame recLSN already names
+// it — no change).
+// ----------------------------------------------------------------
+void epoch_fpi_seed_rule() {
+    auto seed_of = [](const BufferPool& pool, PageId id) {
+        for (const auto& [page_id, seed] :
+             pool.snapshot_dirty_pages()) {
+            if (page_id == id) return std::optional<Lsn>(seed);
+        }
+        return std::optional<Lsn>{};
+    };
+
+    {
+        auto fx = make_fixture("fpi-seed", {2, 3});
+        BufferPool pool(fx.disk, 2, nullptr);
+        // Page 2's episode opens with its PageImage at 100; a
+        // span follows at 110. The seed is the PageImage's
+        // position (which the frame recLSN also names here).
+        {
+            auto g = pool.fetch(2, LatchMode::kWrite);
+            CHECK(g.has_value());
+        }
+        pool.note_page_fpi(2, 100);
+        pool.note_page_record(2, 100);
+        pool.note_page_record(2, 110);
+        CHECK(seed_of(pool, 2) == std::optional<Lsn>(100));
+        // Write-back: the frame goes clean, the entry survives.
+        CHECK(pool.flush_all().has_value());
+        CHECK(seed_of(pool, 2) == std::nullopt);
+        // Re-dirty by a bare span at 120 — the (alpha) shape.
+        // The seed is still the PageImage's position, not 120.
+        pool.note_page_record(2, 120);
+        CHECK(seed_of(pool, 2) == std::optional<Lsn>(100));
+        // A completion-time prune keeps a dirty page's entry.
+        pool.prune_epoch_fpi();
+        CHECK(seed_of(pool, 2) == std::optional<Lsn>(100));
+        // Written back again and pruned while clean: the entry
+        // lapses, and a later bare span seeds at itself.
+        CHECK(pool.flush_all().has_value());
+        pool.prune_epoch_fpi();
+        pool.note_page_record(2, 130);
+        CHECK(seed_of(pool, 2) == std::optional<Lsn>(130));
+        // Control: page 3's episode opens with its PageImage at
+        // 200 and is never written back; seed unchanged at 200.
+        {
+            auto g = pool.fetch(3, LatchMode::kWrite);
+            CHECK(g.has_value());
+        }
+        pool.note_page_fpi(3, 200);
+        pool.note_page_record(3, 200);
+        pool.note_page_record(3, 210);
+        CHECK(seed_of(pool, 3) == std::optional<Lsn>(200));
+        cleanup(fx.base);
+    }
+
+    {
+        // The entry also survives the page's frame eviction:
+        // with two frames, cycling pages 3 and 4 forces page
+        // 2's dirty frame out (its stamp 999 lands on disk,
+        // proving the eviction write-back happened).
+        auto fx = make_fixture("fpi-evict", {2, 3, 4});
+        BufferPool pool(fx.disk, 2, nullptr);
+        {
+            auto g = pool.fetch(2, LatchMode::kWrite);
+            CHECK(g.has_value());
+            TreePage(g.value().bytes()).set_page_lsn(999);
+            pool.note_page_fpi(2, 100);
+            pool.note_page_record(2, 100);
+            g.value().mark_dirty();
+        }
+        for (int i = 0; i < 6; ++i) {
+            auto g = pool.fetch(i % 2 == 0 ? 3 : 4, LatchMode::kRead);
+            CHECK(g.has_value());
+        }
+        CHECK(disk_page_lsn(fx.disk, 2) == 999);
+        // Reloaded and re-dirtied by a bare span: the seed is
+        // still the epoch PageImage's position.
+        {
+            auto g = pool.fetch(2, LatchMode::kRead);
+            CHECK(g.has_value());
+        }
+        pool.note_page_record(2, 300);
+        CHECK(seed_of(pool, 2) == std::optional<Lsn>(100));
+        cleanup(fx.base);
+    }
+}
+
 int main() {
     clock_eviction_order();
     buffer_full_when_all_pinned();
@@ -464,6 +560,7 @@ int main() {
     concurrent_miss_same_page_claim();
     concurrent_per_page_counters();
     corrupt_page_rejected_on_load();
+    epoch_fpi_seed_rule();
 
     if (failures != 0) {
         std::fprintf(stderr, "buffer_pool_test: %d check(s) failed\n",

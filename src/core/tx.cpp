@@ -639,6 +639,8 @@ class CaptureSink final : public PageChangeSink {
             if (!published) return fail_like<void>(published);
             state_.db->pool.note_page_record(guard.page_id(),
                                              published.value());
+            state_.db->pool.note_page_fpi(guard.page_id(),
+                                          published.value());
             guard.mark_dirty();
             note_page_kind(guard);
             return {};
@@ -647,9 +649,12 @@ class CaptureSink final : public PageChangeSink {
         if (!appended) return fail_like<void>(appended);
         entry_.last_lsn = state_.last_lsn;
         // The publication is the page's first record: it is what
-        // puts the page in the dirty page table (03 section 4.1).
+        // puts the page in the dirty page table (03 section 4.1)
+        // and in the epoch PageImage memory (03 section 3.2).
         state_.db->pool.note_page_record(guard.page_id(),
                                          appended.value());
+        state_.db->pool.note_page_fpi(guard.page_id(),
+                                      appended.value());
         guard.mark_dirty();
         note_page_kind(guard);
         return {};
@@ -760,9 +765,12 @@ class CaptureSink final : public PageChangeSink {
         if (!appended) return fail_like<void>(appended);
         // The FPI is the page's first record since the last
         // checkpoint-era clean state in the common case: report
-        // it to the dirty page table (03 section 4.1).
+        // it to the dirty page table (03 section 4.1) and to
+        // the epoch PageImage memory (03 section 3.2).
         state_.db->pool.note_page_record(guard.page_id(),
                                          appended.value());
+        state_.db->pool.note_page_fpi(guard.page_id(),
+                                      appended.value());
         if (mode_ == Mode::kUpdate) entry_.last_lsn = state_.last_lsn;
         return {};
     }

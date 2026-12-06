@@ -675,6 +675,216 @@ private def fpiReferencePoint (h : Harness) : IO Unit := do
   checkEq h rootImageCount 1 "ckpt-fpi-b: exactly one root FPI"
   cleanup baseB
 
+/-- Stage 8 regression: the epoch FPI seed. A page written back
+and re-dirtied by a span record inside one checkpoint epoch
+keeps the FPI that opened the epoch, and the next checkpoint's
+snapshot seeds the page's DPT entry at the FPI's position —
+not the span's — so the record at the seeded recLSN is the
+PageImage itself (shape (α) of the Stage 6 proof work). The
+control half pins the unchanged case: an episode with no
+intervening write-back seeds at its first record as before. -/
+private def epochFpiSeed (h : Harness) : IO Unit := do
+  let base ← scratchPath "fpiseed"
+  cleanup base
+  match ← Db.open base with
+  | .error _ => check h false "ckpt-seed: open"
+  | .ok db =>
+    check h true "ckpt-seed: open"
+    let rootId ← db.inner.rootPageId
+    -- Episode 1: the first commit fires the FPI trigger on
+    -- the root leaf (its stamp predates the creation
+    -- checkpoint's End), so the log gains a PageImage and an
+    -- Update for it.
+    commitKv h db (bytesOf "a") (bytesOf "1")
+    -- Write the root leaf back: its frame goes clean. The
+    -- epoch FPI memory must survive this — it is the whole
+    -- point of the fix.
+    match ← db.inner.pool.flushPages #[rootId] with
+    | .ok () => check h true "ckpt-seed: write-back"
+    | .error _ => check h false "ckpt-seed: write-back"
+    -- Episode 1 continues: a span-only re-dirtying. The
+    -- page's stamp is past the creation End, so no new FPI
+    -- fires; the frame recLSN becomes this Update's position.
+    commitKv h db (bytesOf "b") (bytesOf "2")
+    -- Checkpoint 1 (manual, fuzzy): the snapshot must seed
+    -- the root page at the FPI position.
+    match ← db.inner.runCheckpoint with
+    | .error _ => check h false "ckpt-seed: checkpoint 1"
+    | .ok outcome =>
+      check h true "ckpt-seed: checkpoint 1"
+      checkEq h outcome.dptPages 1 "ckpt-seed: one DPT page"
+      let records ← scanLog h base kLogSegmentSize
+      let mut ends : Array (Lsn × LogRecord) := #[]
+      let mut creationEnd : Lsn := 0
+      for (lsn, record) in records do
+        if record.type == .endCheckpoint then
+          if creationEnd == 0 then creationEnd := lsn
+          ends := ends.push (lsn, record)
+      checkEq h ends.size 2 "ckpt-seed: two EndCheckpoints so far"
+      -- The episode FPI: the first root PageImage after the
+      -- creation checkpoint. The re-dirtying span: the last
+      -- root Update before checkpoint 1's End.
+      let mut fpiLsn : Lsn := 0
+      let mut spanLsn : Lsn := 0
+      let mut seed1 : Lsn := 0
+      if ends.size == 2 then
+        let ckpt1End := ends[1]!.2
+        for (lsn, record) in records do
+          if record.pageId == rootId then
+            if record.type == .pageImage && lsn > creationEnd &&
+                fpiLsn == 0 then
+              fpiLsn := lsn
+            if record.type == .update && lsn < ends[1]!.1 then
+              spanLsn := lsn
+        for entry in ckpt1End.dpt do
+          if entry.pageId == rootId then seed1 := entry.recLsn
+      check h (fpiLsn != 0) "ckpt-seed: episode FPI present"
+      check h (spanLsn > fpiLsn)
+        "ckpt-seed: span re-dirtying after the FPI"
+      checkEq h seed1 fpiLsn
+        "ckpt-seed: DPT seed is the FPI position"
+      checkEq h outcome.redoStartLsn fpiLsn
+        "ckpt-seed: redo start is the FPI position"
+      -- Control: a fresh episode with no intervening
+      -- write-back. The root page's stamp now predates
+      -- checkpoint 1's End, so this commit fires a new FPI,
+      -- which is the episode's first record; the next
+      -- snapshot seeds there — the frame recLSN, unchanged
+      -- by the fix.
+      commitKv h db (bytesOf "c") (bytesOf "3")
+      match ← db.inner.runCheckpoint with
+      | .error _ => check h false "ckpt-seed: checkpoint 2"
+      | .ok outcome2 =>
+        check h true "ckpt-seed: checkpoint 2"
+        checkEq h outcome2.dptPages 1
+          "ckpt-seed: one DPT page (control)"
+        let records2 ← scanLog h base kLogSegmentSize
+        let mut ends2 : Array (Lsn × LogRecord) := #[]
+        for item in records2 do
+          if item.2.type == .endCheckpoint then
+            ends2 := ends2.push item
+        checkEq h ends2.size 3
+          "ckpt-seed: three EndCheckpoints so far"
+        let mut fpi2 : Lsn := 0
+        let mut seed2 : Lsn := 0
+        if ends2.size == 3 then
+          for (lsn, record) in records2 do
+            if record.pageId == rootId &&
+                record.type == .pageImage && lsn > ends[1]!.1 then
+              if fpi2 == 0 then fpi2 := lsn
+          for entry in ends2[2]!.2.dpt do
+            if entry.pageId == rootId then seed2 := entry.recLsn
+        check h (fpi2 > ends[1]!.1)
+          "ckpt-seed: control FPI after checkpoint 1"
+        checkEq h seed2 fpi2
+          "ckpt-seed: control seed is the episode's first record"
+        checkEq h outcome2.redoStartLsn fpi2
+          "ckpt-seed: control redo start"
+    checkDbShutdown h db "ckpt-seed: shutdown"
+  cleanup base
+
+/-- Stage 8 regression, the seed rule's other direction: an
+FPI emitted AFTER the frame recLSN. The episode opens
+span-only — write-back, then a span re-dirtying, as in
+`epochFpiSeed` — and while the page is still dirty with the
+span as its frame recLSN, a PageImage for it lands later in
+the log (the trigger firing again mid-episode, after a
+checkpoint completion advanced the reference point past the
+page's stamp) and refreshes the epoch entry to that later
+position. The next checkpoint must seed the page at the
+later FPI, not at the span: the FPI's before-image already
+reflects the span, and redo's stamp-gated PageImage
+installation replays from it for torn and intact copies
+alike, while the span is not an image and cannot repair a
+torn page. (Seeding at the minimum of the two positions
+would name the span — the defect this scenario pins.)
+
+The mid-episode FPI is driven at the sink interface — a
+genuine PageImage record appended through
+`DbInner.appendLogRecord`, followed by the pool's
+`notePageRecord` / `noteEpochFpi`, the calls `Tx`'s FPI sink
+makes when the trigger fires — as in the C++ `fpi_seed_rule`
+test: a fuzzy checkpoint flushes its snapshot's pages in
+step 3, so a page dirty at the snapshot cannot be held dirty
+across a completion by a sequential commit script, and the
+state the seed rule must handle is constructed directly. -/
+private def epochFpiSeedLateFpi (h : Harness) : IO Unit := do
+  let base ← scratchPath "fpiseed2"
+  cleanup base
+  match ← Db.open base with
+  | .error _ => check h false "ckpt-seed2: open"
+  | .ok db =>
+    check h true "ckpt-seed2: open"
+    let rootId ← db.inner.rootPageId
+    -- The episode opens with the trigger's FPI (the root
+    -- leaf's stamp predates the creation checkpoint's End),
+    -- then the page is written back and re-dirtied by a span
+    -- only, exactly as in `epochFpiSeed`: the frame recLSN
+    -- is now the span's position.
+    commitKv h db (bytesOf "a") (bytesOf "1")
+    match ← db.inner.pool.flushPages #[rootId] with
+    | .ok () => check h true "ckpt-seed2: write-back"
+    | .error _ => check h false "ckpt-seed2: write-back"
+    commitKv h db (bytesOf "b") (bytesOf "2")
+    let records ← scanLog h base kLogSegmentSize
+    let mut creationEnd : Lsn := 0
+    let mut fpi1 : Lsn := 0
+    let mut spanLsn : Lsn := 0
+    for (lsn, record) in records do
+      if record.type == .endCheckpoint && creationEnd == 0 then
+        creationEnd := lsn
+      if record.pageId == rootId then
+        if record.type == .pageImage && lsn > creationEnd &&
+            fpi1 == 0 then
+          fpi1 := lsn
+        if record.type == .update then
+          spanLsn := lsn
+    check h (fpi1 != 0) "ckpt-seed2: episode FPI present"
+    check h (spanLsn > fpi1) "ckpt-seed2: span after the FPI"
+    -- The mid-episode FPI, driven at the sink interface: a
+    -- PageImage carrying the page's current image (its stamp
+    -- is the span's LSN, the last record applied to it),
+    -- appended after the span. `notePageRecord` leaves the
+    -- frame recLSN at the span — the page was already dirty —
+    -- and `noteEpochFpi` refreshes the epoch entry to this
+    -- later position.
+    match ← db.inner.pool.fetch rootId .read with
+    | .error _ => check h false "ckpt-seed2: fetch root"
+    | .ok guard =>
+      let image ← guard.bytes
+      guard.release
+      let record : LogRecord :=
+        { type := .pageImage, pageId := rootId, pageImage := image }
+      match ← db.inner.appendLogRecord record with
+      | .error _ => check h false "ckpt-seed2: mid-episode FPI append"
+      | .ok fpi2 =>
+        check h true "ckpt-seed2: mid-episode FPI append"
+        db.inner.pool.notePageRecord rootId fpi2
+        db.inner.pool.noteEpochFpi rootId fpi2
+        check h (fpi2 > spanLsn) "ckpt-seed2: FPI after the span"
+        -- The further checkpoint: the DPT seed for the page
+        -- is the later FPI's position — under a minimum rule
+        -- it would be the span's.
+        match ← db.inner.runCheckpoint with
+        | .error _ => check h false "ckpt-seed2: checkpoint"
+        | .ok outcome =>
+          check h true "ckpt-seed2: checkpoint"
+          checkEq h outcome.dptPages 1 "ckpt-seed2: one DPT page"
+          let records2 ← scanLog h base kLogSegmentSize
+          let mut seed : Lsn := 0
+          for (_, record) in records2 do
+            if record.type == .endCheckpoint then
+              for entry in record.dpt do
+                if entry.pageId == rootId then seed := entry.recLsn
+          checkEq h seed fpi2
+            "ckpt-seed2: DPT seed is the later FPI position"
+          check h (seed != spanLsn)
+            "ckpt-seed2: seed is not the span position"
+          checkEq h outcome.redoStartLsn fpi2
+            "ckpt-seed2: redo start is the later FPI position"
+    checkDbShutdown h db "ckpt-seed2: shutdown"
+  cleanup base
+
 private def configWiring (h : Harness) : IO Unit := do
   let base ← scratchPath "config"
   cleanup base
@@ -778,6 +988,8 @@ def run (h : Harness) : IO Unit := do
   truncationUnlinksSegments h
   inflightTxPinsTruncation h
   fpiReferencePoint h
+  epochFpiSeed h
+  epochFpiSeedLateFpi h
   configWiring h
   cliConfigOption h
 

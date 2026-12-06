@@ -293,8 +293,7 @@ fails with `Error::Corrupt`. That is the expected case for a page
 not modified since the last checkpoint and torn by the
 checkpoint's own write-back (which the checkpoint protocol's
 ordering in 03 is designed to exclude), but it is not the only
-one: `03` section 3.2 records two seeding interleavings — a
-span-valued recLSN carried in a checkpoint snapshot, and a page
+one: `03` section 3.2 records one seeding interleaving — a page
 re-modified inside a checkpoint window whose pre-Begin FPI
 becomes unreachable — in which a page modified after the last
 completed checkpoint also has no usable image. This is a

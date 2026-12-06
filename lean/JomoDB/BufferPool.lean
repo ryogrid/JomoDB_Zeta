@@ -94,6 +94,27 @@ structure PoolState where
   metas : Array FrameMeta
   pageTable : Std.HashMap PageId Nat
   clockHand : Nat := 0
+  /-- The epoch FPI memory (Stage 8, the (α) countermeasure):
+  per page, the LSN of the PageImage the current checkpoint
+  epoch has emitted for it — a trigger-1 FPI (03 section 3.1)
+  or a trigger-2 first-publication image — recorded by the
+  logging sinks through `noteEpochFpi` as they append. It
+  lives here, beside the frames whose recLSNs it corrects,
+  rather than in a frame, because it must survive the page's
+  write-backs and frame evictions within the epoch: a page
+  written back and re-dirtied by a span record keeps its
+  epoch FPI, and the checkpoint snapshot (`snapshotDirtyPages`)
+  seeds the page's DPT entry at that FPI's position instead of
+  the span's, so a torn page's repair always finds a PageImage
+  at its seeded recLSN. Entries are dropped only when a newer
+  PageImage for the page supersedes them (the insert in
+  `noteEpochFpi`) or when the page is clean at a checkpoint
+  completion (`pruneEpochFpi`, driven by
+  `DbInner.noteCheckpointEnd`): a clean page's next first
+  modification fires the trigger again and records a fresh
+  entry, while a page still dirty at the completion keeps
+  its entry into the next epoch. -/
+  epochFpi : Std.TreeMap PageId Lsn := ∅
   deriving Inhabited
 
 /-- The buffer pool (C++ `BufferPool`). The WAL flush hook is the
@@ -289,12 +310,81 @@ def notePageRecord (pool : BufferPool) (pageId : PageId)
         pool.state.set (setMeta st frame { m with recLsn := lsn })
       -- Already dirty with a recLSN: the first record stands.
 
+/-- Records that the current checkpoint epoch has emitted a
+PageImage for `pageId` at `lsn` — a trigger-1 FPI (03 section
+3.1) or a trigger-2 first-publication image. The logging sinks
+call this immediately after appending the image record, beside
+their `notePageRecord` call: the insert supersedes any older
+entry for the page, so the memory always names the epoch's
+newest image for it. The entry survives the page's write-backs
+and frame evictions (it is keyed by page, not by frame) and is
+dropped only by `pruneEpochFpi` at a checkpoint completion. -/
+def noteEpochFpi (pool : BufferPool) (pageId : PageId)
+    (lsn : Lsn) : IO Unit :=
+  pool.withLock do
+    let st ← pool.state.get
+    pool.state.set { st with epochFpi := st.epochFpi.insert pageId lsn }
+
+/-- Drops the epoch FPI memory's entries for pages that are
+clean at a checkpoint completion (Stage 8 pruning rule),
+called from `DbInner.noteCheckpointEnd` — the one point every
+completed checkpoint (fuzzy, sharp, the recovery-end and
+creation checkpoints alike) passes through, right after the
+End record is durable. A page counts as clean unless it is
+resident and dirty at this instant: a non-resident page has
+no unlogged state (any modification requires residency, and a
+dirty eviction writes the page back first), and a resident
+clean page's durable image already carries every record the
+epoch wrote for it. A dropped page's next first modification
+sees a stamp older than the new `lastCheckpointEndLsn`, so
+the FPI trigger fires again and `noteEpochFpi` records a
+fresh entry; a page still dirty at the completion keeps its
+entry, because its current episode may still seed from the
+FPI the ending epoch emitted for it. -/
+def pruneEpochFpi (pool : BufferPool) : IO Unit :=
+  pool.withLock do
+    let st ← pool.state.get
+    let mut dirtyPages : Std.TreeSet PageId := ∅
+    for m in st.metas do
+      match m.pageId with
+      | some pageId =>
+        if m.dirty then dirtyPages := dirtyPages.insert pageId
+      | none => pure ()
+    let kept := st.epochFpi.filter
+      (fun pageId _ => dirtyPages.contains pageId)
+    pool.state.set { st with epochFpi := kept }
+
 /-- The dirty page table snapshot of design-mvcc/03 section 4.1,
 step 2: `(pageId, recLSN)` for every resident dirty page that has
 a recLSN, sorted by page ID so checkpoint records are
 deterministic. Taken under the pool mutex, as the design
 prescribes ("under the transaction / buffer-pool bookkeeping
-mutex"). -/
+mutex").
+
+The recLSN a page is seeded with is the epoch FPI position
+when the epoch has emitted a PageImage for the page (Stage 8,
+the (α) countermeasure — the C++ `snapshot_dirty_pages` rule),
+and the frame's recLSN otherwise. Seeding at the entry is
+correct on both sides of the comparison with the frame recLSN.
+When the entry is older — a page written back and re-dirtied
+by a span record, whose frame recLSN is the span's position —
+the entry is exactly the FPI that repair of a torn copy needs,
+and the truncation bound that follows from the seeded values
+retains its segment with no further accounting. When the entry
+is newer — an FPI emitted after the frame recLSN, as when the
+trigger fires again mid-episode after a checkpoint completed —
+the entry's before-image already reflects every earlier record
+of the episode, including that span, and PageImage
+installation in repeat-history redo is a stamp-gated
+overwrite, so replay from the entry reconstructs the page for
+torn and intact durable images alike. Seeding at the minimum
+of the two instead would leave the seed on the earlier span in
+the second case, and a span is not an image: it cannot repair
+a torn page. Seeding earlier than the frame recLSN (the first
+case) costs only replay: redo is repeat-history behind the
+page-stamp gate, so the records between the FPI and the frame
+recLSN re-apply onto the installed image exactly as an
+analysis rebuild from an older snapshot would replay them. -/
 def snapshotDirtyPages (pool : BufferPool) :
     IO (Array (PageId × Lsn)) :=
   pool.withLock do
@@ -304,7 +394,10 @@ def snapshotDirtyPages (pool : BufferPool) :
       match m.pageId with
       | some pageId =>
         if m.dirty && m.recLsn != kNoRecLsn then
-          out := out.push (pageId, m.recLsn)
+          let seed := match st.epochFpi.get? pageId with
+            | some fpiLsn => fpiLsn
+            | none => m.recLsn
+          out := out.push (pageId, seed)
       | none => pure ()
     -- The C++ `std::sort` on the pairs is lexicographic; page
     -- IDs are unique in the table, so this is a sort by page ID.
