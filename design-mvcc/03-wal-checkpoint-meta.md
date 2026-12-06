@@ -443,18 +443,37 @@ the page checksum when redo fetches it). Redo repairs it only from
 a PageImage record at or after the page's recLSN in the DPT
 (`04-aries-recovery.md` section 5): the image replaces the torn
 bytes wholesale, without ever trusting them, and the Update/CLR
-records after it apply on top. Such an image is guaranteed to exist
-whenever the page was modified after the last completed checkpoint
-— trigger 1 precedes the first such modification, and that
-modification is what put the page in the DPT. A torn page with **no**
-PageImage at or after its recLSN was not modified since the last
-completed checkpoint, so its tear can only have come from the
-checkpoint's own write-back; the retained log holds no image to
-repair it from, and open fails with `Error::Corrupt`. The
+records after it apply on top. Such an image exists for most
+modified pages — trigger 1 precedes the first modification after
+the last completed checkpoint, and that modification is what put
+the page in the DPT — but the guarantee has two holes, both in how
+the recLSN is seeded rather than in the trigger itself. First, a
+page that was written back and then re-dirtied by a span record
+within the same epoch, and is still dirty when a checkpoint begins,
+enters that checkpoint's DPT snapshot with the *span's* position as
+its recLSN; its epoch FPI sits before that position and the redo
+gate never reaches it. Second, a page that is clean when a
+checkpoint begins (and so absent from its snapshot) but is
+re-modified inside the checkpoint's window has its DPT entry
+rebuilt from that in-window record once the checkpoint's
+EndCheckpoint is adopted; its pre-Begin FPI is then unreachable by
+the same gate, and the completion-time truncation (section 5.1)
+may unlink it as well. A torn page caught by either interleaving
+has **no** PageImage at or after its recLSN even though it was
+modified after the last completed checkpoint, and its tear need
+not have come from the checkpoint's own write-back; the retained
+log holds no image to repair it from, and open fails with
+`Error::Corrupt`. (Both interleavings were confirmed against this
+design and the implementation by the formal proof effort; the
+residual exposure is workload- and storage-dependent and is
+quantified in the proof tree's probability model,
+`lean/overview/torn-page-probability-model.md`.) The remaining
+case — a page not modified since the last completed checkpoint,
+torn by the checkpoint's own write-back — is the one the
 checkpoint protocol's ordering (section 4.1) is designed to make
-that case unreachable in practice, but the design states the
-failure rather than papering over it: recovery never proceeds on a
-page it could not reconstruct.
+unreachable in practice. The design states the failure rather
+than papering over it: recovery never proceeds on a page it
+could not reconstruct.
 
 ## 4. The checkpoint protocol
 

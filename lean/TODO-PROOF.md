@@ -1666,3 +1666,189 @@ unrecoverable case with its variables identified.
       write-back, or a completion-time bound accounting
       for (B, E) first-touches) with re-proof; checking
       the C++ implementation against shapes (α)/(γ)/(δ).
+
+## Stage 7 — design fix + re-proof + implementation check
+(commissioned by Ryo 2026-12-06, as the Stage 6 follow-ons)
+
+Fix adopted (coordinator's choice, stated to Ryo with its
+cost): change the FPI trigger from "first modification
+after a completed checkpoint" to "first logged change
+since the page's last write-back" — the classic
+per-page form. It removes (α) (the re-dirtying span is
+preceded by a fresh FPI at exactly the seeded recLSN)
+and (γ) (the in-window re-modification carries its own
+FPI at its recLSN, which is ≥ B ≥ any bound) at the
+root. Cost: more PageImage records — one 4 KiB image on
+the first modification after every write-back, so WAL
+volume grows with flush frequency under pool pressure.
+The alternative (seed recLSN at the epoch FPI position;
+no WAL growth, extra DPT bookkeeping + snapshot format
+change) was considered and not adopted. (δ) is not a
+coverage case and is not addressed by this fix; it is
+covered by the implementation check below.
+
+- [x] S7.1 Implementation check: does the C++ code
+      (ryogrid/JomoDB_Zeta master, src/) actually admit
+      shapes (α), (γ), (δ)? File:line evidence for: the
+      PageImage trigger condition as coded; checkpoint
+      snapshot timing and contents; the truncation bound
+      computation; write-back's effect on DPT/frame
+      state; recovery's torn-page fetch path; and for
+      (δ), whether redo marks applied pages dirty and
+      the recovery-end checkpoint writes back all dirty
+      pages (design `04` §5 item 3 + §7, bridge B3)
+      — COMPLETE 2026-12-06 (static audit, read-only).
+      Verdicts: (α) ADMITTED in the implementation;
+      (γ) ADMITTED; (δ) EXCLUDED in the implementation.
+      Key code facts: the FPI trigger as coded
+      (`src/core/tx.cpp:751-754`) fires only when the
+      page's stamp predates `last_checkpoint_end_lsn`
+      (advanced only at checkpoint completion) — a
+      re-modification after a write-back emits no FPI,
+      exactly as designed; `note_page_record`
+      (buffer_pool.cpp:190-209) sets recLSN to the
+      dirtying record (span if no FPI); write-back
+      clears it (:163-164); the checkpoint snapshot is
+      taken just after Begin and the bound
+      min(redo_start, B, ATT firsts) is computed from
+      it with NO completion-time re-derivation and no
+      (B, E) first-touch term (checkpoint.cpp);
+      analysis adopts the EndCheckpoint DPT as seed and
+      never lowers it (recovery.cpp:148-150, 164-169);
+      the redo gate skips records below recLSN
+      (:1166-1167). (γ) refinement: even if the FPI's
+      segment survives truncation, the pre-B FPI is
+      structurally unusable — analysis seeds from the
+      new snapshot and scans from B, so the repair
+      failure is sealed when the EndCheckpoint is
+      adopted; truncation only makes it permanent.
+      (δ) excluded because BOTH B3 mechanisms exist in
+      code: redo marks applied pages dirty with the
+      FPI's LSN as recLSN (recovery.cpp:319-321,
+      296-297), and the recovery-end checkpoint is
+      sharp — flush_all + sync_db before the snapshot,
+      before open (recovery.cpp:1530-1534;
+      db_inner.cpp:756-765). Residuals: a page already
+      (α)/(γ)-uncovered at the first crash fails open
+      loudly (Corrupt), not silently; a tear of the
+      recovery-end checkpoint's own flush is the
+      design's stated checkpoint-write-back case.
+      NO mechanism-level divergence between design and
+      code anywhere checked — the divergence is between
+      design `03` §3.2's claim sentences and the
+      design's own procedures (= the code): the Stage 6
+      falsifications of (α)/(γ) apply to the
+      implementation as-is, not just to the model.
+- [x] S7.2 Design fix: design-mvcc `03` §3.1 trigger 1
+      rewritten in place to the since-write-back form
+      (trigger 2 unchanged), with `03` §3.2 and `04` §5
+      and any other references updated to match — direct
+      in-place rewrite, no revision-history framing
+      — COMPLETE 2026-12-06. Trigger 1 now reads "First
+      modification since the page's last write-back"
+      (PageImage of the pre-modification content, under
+      the modifying transaction). Touched: `03` (§1 item
+      3, §2 record table, §2.6, §3.1 preamble + trigger 1
+      + the runtime test — now the frame's clean/dirty
+      distinction, the `page_lsn < last_ckpt_end_lsn`
+      test is gone — §3.2 restated: for every DPT page a
+      PageImage exists AT its recLSN, since the recLSN
+      record is the PageImage itself; the DPT-absent
+      residual kept honestly and closed on the recovery
+      side; §5.1 parenthetical; §7 bullet), `04` (§2, §5
+      repair passage — Corrupt is now a defensive case
+      reachable only if the trigger was bypassed; §6.1;
+      A3; O1 phrase), `00` (two bullets), `05` §4.2,
+      `06` §5.1. Final grep sweep: remaining "since the
+      last checkpoint" hits are scheduling triggers, not
+      the FPI trigger.
+      SUPERSEDED the same day: when Ryo withdrew the
+      fix (see Gate 7), this rewrite was reverted and
+      replaced by the claim-sentence corrections
+      recorded there; the text above describes the
+      withdrawn design, kept as the record of what was
+      prepared.
+- [x] S7.3 Re-proof: in the torn model with the fixed
+      discipline, coverage holds unconditionally — every
+      page present in the rebuilt DPT has a PageImage at
+      its rebuilt recLSN, so every DPT-present torn page
+      is covered; the S6.2 restricted headline's coverage
+      hypothesis is thereby discharged for DPT-present
+      torn pages (the (δ) absence case remains separate)
+      — COMPLETE 2026-12-06 (`Proofs/TornPagesFixed.lean`,
+      4,519 lines; variant step `tnextF` = tnext with the
+      fpi ghost reinterpreted per dirty episode:
+      write-back removes the page from fpi, endCkpt no
+      longer clears it, crash resets it; `FInv` 27
+      fields; build 275 jobs; audit 270 theorems total,
+      standard axioms only, sorryAx 0). Headline:
+      `fpi_at_reclsn` — under FInv, whenever
+      `anaRecLsn tw p = some q`, the record at q IS a
+      PageImage (exactly the expected form, both seed
+      and scan cases); corollaries `covered_of_fpiF`,
+      `fpiAtRecLsn_of_torn` (S6.2's hypothesis discharged
+      for DPT-present torn pages), and the composed
+      headline `p2Det_torn_restrictedF` (hypotheses: the
+      Execution/Linked package + no torn page DPT-absent
+      + ¬openFailsT). (α)/(γ) exclusion kernel-pinned:
+      the fixed step REFUSES the old witnesses
+      (`gamma_refused` at the bare Update index 9,
+      `alpha_refused` at index 7), and the repaired
+      executions (PageImage inserted where the trigger
+      forces it) are covered (`gammaFixed_covered`,
+      `alphaFixed_covered`). Flagged modelling choice:
+      the crash arm sets fpi := [] rather than
+      recomputing over surviving history — justified by
+      design `04` §5 item 3 + §7 (recovery redoes every
+      dirty page and the recovery-end checkpoint writes
+      them all back before open, so every episode closes
+      across a crash), code-verified in S7.1. (δ) is NOT
+      claimed: the restricted headline keeps the explicit
+      no-DPT-absent-torn hypothesis, with B3/S7.1 as its
+      separate exclusion.
+- [x] S7.4 C++ code fix (commissioned by Ryo
+      2026-12-06): apply the since-write-back FPI
+      trigger in src/ (the trigger site is
+      `src/core/tx.cpp`'s `append_fpi_if_needed`, per
+      S7.1); build + full test suite; regression
+      evidence that a first modification after a
+      write-back now emits a PageImage (closing (α)/(γ)
+      in code)
+      — WITHDRAWN by Ryo 2026-12-06 before completion:
+      the WAL cost of the since-write-back trigger is
+      not negligible, and he accepts recovery at the
+      current probabilistic level (the S6.3 model). The
+      agent was stopped mid-work; its partial edits
+      (tx.cpp, buffer_pool.cpp/.hpp) were reverted from
+      the pristine master copy and verified clean by
+      diff.
+- [x] S7.5 Lean port mirror (commissioned by Ryo
+      2026-12-06): the same trigger change in the Lean
+      implementation port (lean/, implementation
+      modules only — not Proofs/); full port test
+      suites green
+      — WITHDRAWN with S7.4 (same decision). The agent
+      was stopped; it had worked only in its isolated
+      copy, which is discarded.
+- [x] Gate 7 — closed by Ryo's decision, 2026-12-06.
+      Stage 7 outcomes: S7.1 stands (the implementation
+      admits (α)/(γ); (δ) is excluded in code). The
+      since-write-back fix was designed (S7.2), proved
+      correct against the torn model (S7.3,
+      `Proofs/TornPagesFixed.lean` in the isolated copy
+      ~/workspace/stage7-s73 — completed but NOT
+      integrated into the proof tree, since the design
+      it proves was not adopted), and then NOT applied:
+      Ryo withdrew S7.4/S7.5 on cost grounds and accepts
+      the (α)/(γ) residual at the S6.3 probabilistic
+      level. Design-doc disposition: S7.2's rewrite was
+      reverted (the docs again describe the coded,
+      checkpoint-based trigger), and instead the two
+      falsified claim sentences were corrected in place
+      — `03` §3.2 now records both seeding interleavings
+      as known holes in the guarantee (with a pointer to
+      the S6.3 probability model), and `04` §5's repair
+      passage no longer confines the no-FPI case to the
+      checkpoint's own write-back. No audit re-run is
+      needed: the integrated proof tree is unchanged
+      since Gate 6 (252 theorems, sorryAx 0).

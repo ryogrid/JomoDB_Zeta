@@ -288,10 +288,16 @@ A torn page — one whose on-disk checksum fails when redo fetches
 it — is repaired by this pass whenever an FPI for the page exists
 at or after its `recLSN`: the FPI replaces the image wholesale
 before any physiological record is applied to it. If the torn page
-has no FPI in the retained log (it was not modified since the last
-checkpoint, yet is torn — possible only if the checkpoint's own
-write-back tore, which the checkpoint protocol's ordering in 03 is
-designed to exclude), open fails with `Error::Corrupt`. This is a
+has no FPI at or after its `recLSN` in the retained log, open
+fails with `Error::Corrupt`. That is the expected case for a page
+not modified since the last checkpoint and torn by the
+checkpoint's own write-back (which the checkpoint protocol's
+ordering in 03 is designed to exclude), but it is not the only
+one: `03` section 3.2 records two seeding interleavings — a
+span-valued recLSN carried in a checkpoint snapshot, and a page
+re-modified inside a checkpoint window whose pre-Begin FPI
+becomes unreachable — in which a page modified after the last
+completed checkpoint also has no usable image. This is a
 deliberate narrowing relative to the old D8(b) rebuild; see open
 decision O1.
 
