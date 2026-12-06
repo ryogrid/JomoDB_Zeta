@@ -1500,13 +1500,35 @@ unrecoverable case with its variables identified.
       fails (the Corrupt case) iff some torn page lacks
       an FPI at/after its recLSN in the retained prefix
       (in addition to event F for the meta/segment side)
-- [ ] S6.3 Probabilistic model of the unrecoverable case
+- [x] S6.3 Probabilistic model of the unrecoverable case
       (document, not Lean): the event defined exactly
       (crash during an exposed write-back ∧ torn landing ∧
       no FPI at/after recLSN in the retained log);
       variables identified and the probability expressed
       through them; illustrative parameter values and
       sensitivity — `lean/overview/` document, Japanese
+      — COMPLETE, 2026-12-06:
+      `lean/overview/torn-page-probability-model.md`.
+      Variables: λ (crash rate), T (checkpoint interval),
+      N (write-backs per checkpoint), τ (per-write-back
+      exposure window until durable), p_t (torn-landing
+      probability given an interrupted write; decomposed
+      as reach × partial, with storage-class ranges),
+      f (exposed fraction of write-backs — a free
+      parameter in [0,1]: the design pins that exposure is
+      confined to the checkpoint's own write-back set, but
+      no value is derivable from the documents), s
+      (sectors per page, inside p_t only). Headline
+      (first order): `P_year ≈ λ · p_t · f · N · τ / T`;
+      since N scales with T, the yearly risk is to first
+      order independent of the checkpoint interval — the
+      levers are f, τ, p_t, λ. Illustrative examples
+      (assumptions, not measurements): PLP NVMe ≈
+      3.3×10⁻⁶/year; no-PLP SSD with poor power ≈
+      3.3×10⁻²/year. Coordinator fix on integration: the
+      per-cycle formula's rate-unit convention is now
+      stated explicitly (the draft mixed per-year and
+      per-second readings of λ).
 - [ ] Gate 6 — audit re-run; boundary updated (the F-11
       assumption replaced by the proved invariant +
       restricted theorem, with the residual probability
