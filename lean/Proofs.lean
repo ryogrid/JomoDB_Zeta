@@ -338,3 +338,13 @@ import Proofs.SnapshotModel
 -- the window between the cuts superseded it (a newer
 -- version, or a delete mark that newly applies).
 import Proofs.NoLoss
+
+-- Failure characterisation (plan §6.2 item 8; S4.7):
+-- model `open` fails on a durable state iff event F —
+-- at the durable-state level (the §6.5 ladder against
+-- `selectedMeta` and the retained segments) and at the
+-- extended model's step level (no open step enabled),
+-- with the no-publish-in-flight side condition of the
+-- step level pinned by a counterexample and discharged
+-- for post-crash states.
+import Proofs.FailureChar

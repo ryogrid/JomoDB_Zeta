@@ -49,6 +49,7 @@ import Proofs.P2Corrected
 import Proofs.RecoveryEq
 import Proofs.SnapshotModel
 import Proofs.NoLoss
+import Proofs.FailureChar
 
 -- S2.1 (Stage 2, complete as amended 2026-12-05):
 -- well-formedness of the initial state, preservation
@@ -441,3 +442,23 @@ import Proofs.NoLoss
 #print axioms NoLoss.walk_supersede
 #print axioms NoLoss.mem_contentAt
 #print axioms NoLoss.checkpointCut_le_commitCut
+
+-- S4.7 (Stage 4): failure characterisation (plan
+-- §6.2 item 8) — `open` fails iff event F: the ladder
+-- form over durable states, the step-level iff under
+-- the no-publish-in-flight condition, the unconditional
+-- F → failure direction, the constructive rung-2 open
+-- execution, the condition's necessity counterexample,
+-- its post-crash discharge, and the F8 corollary.
+#print axioms FailureChar.failureEventF_iff
+#print axioms FailureChar.ladderSucceeds_iff
+#print axioms FailureChar.openRung1_enabled
+#print axioms FailureChar.openRung2_enabled
+#print axioms FailureChar.open_fails_of_F
+#print axioms FailureChar.open_begins_of_not_F
+#print axioms FailureChar.open_fails_iff
+#print axioms FailureChar.open_begins_iff_ladder
+#print axioms FailureChar.rung2_recovery_execution
+#print axioms FailureChar.pubWitness_counterexample
+#print axioms FailureChar.isPublishing_of_crash
+#print axioms FailureChar.open_begins_of_F8

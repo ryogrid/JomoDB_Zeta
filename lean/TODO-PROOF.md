@@ -1239,10 +1239,35 @@ review — F-17.)
       inside the window — the creator or deleter arm of
       supersession; `unknown` counts at 0, hence at both
       cuts). Axiom audit: standard only.
-- [ ] S4.7 Failure characterisation (§6.2.8: `open` fails on
+- [x] S4.7 Failure characterisation (§6.2.8: `open` fails on
       `d` iff event F, in the conjunction form of plan §4.1 —
       both meta copies invalid *and* a needed segment missing;
       the no-EndCheckpoint case is rung-2 recoverable)
+      — COMPLETE, 2026-12-06: `Proofs/FailureChar.lean`
+      (732 lines). There is no `open` function in the tree,
+      so the characterisation is proved at both levels and
+      tied together. Durable-state level (the plan's form):
+      `ladderSucceeds_iff : LadderSucceeds d ↔ ¬
+      FailureEventF d` — UNCONDITIONAL, both directions
+      (rung 1 = a meta copy selects; rung 2 = both copies
+      invalid but a segment is retained; the
+      no-EndCheckpoint rung-2 execution is pinned by a
+      kernel-checked witness). Step level (`WState`):
+      `open_fails_of_F` is unconditional; the converse
+      `open_fails_iff` carries ONE side condition — no
+      publish in flight on either copy. The condition is
+      proved NECESSARY, not silently assumed:
+      `pubWitness_counterexample` pins a mid-publish state
+      with ¬F where no open step is enabled (so the
+      unconditional step-level iff is false), and
+      `isPublishing_of_crash` discharges the condition at
+      every genuine open-attempt point (a crash resolves
+      every in-flight publish; open is only attempted
+      post-crash). Corollary for Stage 5:
+      `open_begins_of_F8` — under F8, open always begins
+      (rung 1, from `validMeta`), the base of S5.1's
+      unreachability corollary. Axiom audit: propext /
+      Quot.sound only.
 - [ ] Gate 4 — axiom audit re-run; boundary statement refreshed
 
 ## Stage 5 — probability layer + correspondence
