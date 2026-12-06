@@ -171,8 +171,47 @@ Mathlib/Batteries). Build with `lake build` in this directory.
   (the pre-FCW commissioned headline and its single-rw
   strengthening, and the S0.5 deleter arm) remain
   recorded as falsified in the record above and are not
-  the proved statement.** P2-det about the model is
-  Stages 4–5, not yet proved. Also machine-checked: the
+  the proved statement.** P2-det about the model —
+  COMPLETE in corrected form (Gate 4, 2026-12-06). The
+  S0.7 headline (`P2.P2DetStatement`) was FALSIFIED at
+  S4.6a (the final-table reading counts a phantom write
+  from a post-prefix committer whose outcome the
+  status-table GC dropped; counterexamples pinned in
+  `Proofs/Recovery.lean`) and, under Ryo's OD-P8 decision
+  (R2), the corrected headline is PROVED:
+  `RecoveryEq.p2Det_corrected : P2DetStatement'`, where
+  the RHS reads the prefix-time committed set (the
+  transactions with a Commit record in the prefix —
+  PROOF-PLAN §4.1's own definition text, reinstated).
+  The corrected no-loss corollary is proved
+  (`NoLoss.noLoss_corrected`), idempotence under a
+  crashed recovery is proved (`Proofs/Idempotence.lean`),
+  and open fails iff event F (`Proofs/FailureChar.lean`:
+  unconditional at the durable-state level; at the step
+  level the converse carries the no-publish-in-flight
+  condition, proved necessary by a pinned counterexample
+  and discharged at every post-crash open point). The
+  byte-level passes are machine-checked individually:
+  analysis yields the true ATT/DPT (`Proofs/Analysis.lean`),
+  redo composes and repeats history (`RedoCompose` in
+  off-stamp form — the naive image equality was falsified
+  by PageImage restamping — and `RedoHistory` in exact
+  form for the gated pass), the undo walk is exact and
+  terminating (`Proofs/Undo.lean`), truncation is safe
+  (`Proofs/Truncation.lean`), the F8 writer invariant
+  holds over the full durable model
+  (`Proofs/DurableInv.lean`), and checkpoint snapshot
+  correctness is discharged (`Proofs/SnapshotModel.lean`
+  — in global index space in general; S4.3's exact
+  retained-log form verbatim when nothing was truncated;
+  restating the analysis hypothesis at base offset
+  `deleted` remains as a named bridge). Still open
+  after Gate 4: the probability layer and the two-route
+  tie (the semantic recovery route of the headline vs
+  the byte-level pipeline) are Stage 5 (S5.1 per OD-P1
+  Option A; S5.2 Correspondence); the `CkptBound`
+  projection from the snapshot model is statable but not
+  yet done. Also machine-checked: the
   pure codec and `spliceSpans` ties; the Stage 0
   falsification artefacts. P1's graph is
   the amended §3.3 graph (Gate 0, 2026-12-05: the rw
@@ -1215,9 +1254,37 @@ review — F-17.)
       to Gate 4's boundary if not closed before.]
       S4.3–S4.5's byte-level
       theorems are unaffected.
-- [ ] S4.6b Idempotence (§6.2.7: recovery of a durable state
+- [x] S4.6b Idempotence (§6.2.7: recovery of a durable state
       produced by a crashed recovery equals recovery of the
       original — crash during recovery)
+      — COMPLETE, 2026-12-06: `Proofs/Idempotence.lean`
+      (1,412 lines). `CrashedRecovery S extra` formalises
+      the crashed recovery's appends at the full-record
+      level: for each transaction, `extra`'s records are a
+      prefix of its recovery append stream (CLRs, then
+      Abort if needed, then End — the crash cuts each
+      transaction's appends at an arbitrary point).
+      Mechanism proved: `dropout_of_crashed` (a fully
+      processed loser is absent from the extended stream's
+      ATT — not reprocessed) and `resume_of_crashed` (a
+      partially processed loser resumes exactly at the
+      frontier: the extended ATT's undo pointer and undo
+      chain equal the original continuation). Content
+      level: `recovery_idempotent_content` /
+      `idempotence_statement` — recovered content of the
+      extended prefix equals `committedContentOfPrefix'`
+      of the original. ONE recorded seam: the naive route
+      (feeding the appends through `SnapshotModel.proj`,
+      which classifies a CLR as an update-kind record) is
+      FALSIFIED and pinned (`naive_falsified`,
+      `naive_not_linked`) — a limitation of the S0.6
+      record abstraction (kind + page only, no tx field,
+      Update/CLR lumped), not a recovery-design defect;
+      for the semantic route the appends are bookkeeping
+      records (the runtime model's abort is the atomic
+      record-free `abortEffect`, plan §3.1), while the
+      full-record predicate keeps CLRs first-class for the
+      mechanism results. Axiom audit: standard only.
 - [x] S4.6c No-loss corollary (§4.3: every transaction
       committed at or before `lastCompletedCheckpoint` is
       reflected unless superseded by a later prefix-committed
@@ -1268,7 +1335,14 @@ review — F-17.)
       (rung 1, from `validMeta`), the base of S5.1's
       unreachability corollary. Axiom audit: propext /
       Quot.sound only.
-- [ ] Gate 4 — axiom audit re-run; boundary statement refreshed
+- [x] Gate 4 — axiom audit re-run; boundary statement refreshed
+      — CLOSED, 2026-12-06: full-library audit re-run on
+      the integrated tree (coordinator): **225 theorems,
+      only propext / Classical.choice / Quot.sound,
+      sorryAx 0**; main build 267 jobs green. Boundary
+      statement refreshed above (P2-det corrected form
+      proved; falsified S0.7 forms remain on record;
+      Stage 5 items named). STAGE 4 COMPLETE.
 
 ## Stage 5 — probability layer + correspondence
 

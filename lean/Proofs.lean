@@ -348,3 +348,18 @@ import Proofs.NoLoss
 -- step level pinned by a counterexample and discharged
 -- for post-crash states.
 import Proofs.FailureChar
+
+-- Stage 4 (S4.6b): idempotence — crash during recovery.
+-- The naive reading (feeding a crashed recovery's CLR
+-- appends to the semantic route through the redo
+-- classification, under which a CLR's Durable image is
+-- an update record) is falsified and pinned; the
+-- headline is proved in the route's own classification
+-- (recovery appends are bookkeeping: the runtime model
+-- produces no recovery records), composed with S4.6a,
+-- and the mechanism is proved at the record level
+-- (ended losers drop out of the ATT; the walk over the
+-- extended stream is the original walk; a partial
+-- loser's resume pointer is where the crashed walk
+-- stopped).
+import Proofs.Idempotence

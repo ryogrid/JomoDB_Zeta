@@ -50,6 +50,7 @@ import Proofs.RecoveryEq
 import Proofs.SnapshotModel
 import Proofs.NoLoss
 import Proofs.FailureChar
+import Proofs.Idempotence
 
 -- S2.1 (Stage 2, complete as amended 2026-12-05):
 -- well-formedness of the initial state, preservation
@@ -462,3 +463,20 @@ import Proofs.FailureChar
 #print axioms FailureChar.pubWitness_counterexample
 #print axioms FailureChar.isPublishing_of_crash
 #print axioms FailureChar.open_begins_of_F8
+
+-- S4.6b: idempotence — crash during recovery. The
+-- semantic headline (recovery of the post-crash prefix
+-- = the original prefix's committed content, R2
+-- reading), its packaged statement form, the combined
+-- headline over the record-level crashed-recovery
+-- predicate, the pinned falsification of the naive
+-- (redo-classification) reading, and the two mechanism
+-- theorems: drop-out of a fully processed loser, and
+-- resume of a partially undone loser.
+#print axioms Idempotence.recovery_idempotent_content
+#print axioms Idempotence.idempotence_statement
+#print axioms Idempotence.recoveredContent_idem
+#print axioms Idempotence.recovery_idempotent_of_crashed
+#print axioms Idempotence.naive_falsified
+#print axioms Idempotence.dropout_of_crashed
+#print axioms Idempotence.resume_of_crashed
