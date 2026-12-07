@@ -1,9 +1,10 @@
-# JomoDB
+# JomoDB-Z
 
-A simple embedded on-disk key-value store written in C++23,
-for x86-64 Linux and AArch64 macOS.
+A Embedded on-disk key-value store written in C++23,
+for x86-64 Linux and AArch64 macOS.  
 
-JomoDB stores key/value pairs in a single namespace on top of a
+
+JomoDB-Z stores key/value pairs in a single namespace on top of a
 concurrent B-link tree whose nodes are 4 KiB pages, managed by a
 Clock-eviction buffer pool. All access happens inside
 transactions: reads run against an MVCC snapshot, writes take
@@ -33,7 +34,7 @@ concurrency control and recovery machinery:
 - A free space map, background vacuum, and a background
   scheduler thread that runs checkpoints, vacuum, and deadlock
   sweeps.
-- A configuration file (`jomodb.conf`) read at open, and an
+- A configuration file (`JomoDB-Z.conf`) read at open, and an
   optional human-readable text log.
 
 A later addition ([`design-mvcc/08`](design-mvcc/08-streaming-api.md))
@@ -53,12 +54,12 @@ primitives; both attempts remain in the git history).
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
 cmake --build build -j
 ctest --test-dir build --output-on-failure   # the full suite
-./build/jomodb-cli /tmp/example.db           # the REPL client
+./build/JomoDB-Z-cli /tmp/example.db           # the REPL client
 
 # Release build — the build to deploy, and the only build to benchmark
 cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release
 cmake --build build-release -j
-./build-release/jomodb-bench                 # the throughput benchmark
+./build-release/JomoDB-Z-bench                 # the throughput benchmark
 ```
 
 The test suite (CTest, 33 tests) covers the page/WAL codecs,
@@ -79,7 +80,7 @@ configuration text and database/WAL bytes (including the
 headers of streamed overflow chains, under a resealed
 checksum) and exercises the result through the real
 open/recovery path in a forked child under a timeout.
-Library line coverage is measured with the `JOMODB_COVERAGE`
+Library line coverage is measured with the `JomoDB-Z_COVERAGE`
 build option and `tools/coverage.sh` (gcov-based). The
 throughput benchmark is a standalone binary, not a CTest
 test. Always benchmark the Release build — a Debug build's
@@ -105,9 +106,9 @@ ctest --test-dir build-tsan -R "stress|contention|storm|log_concurrency"
 (ThreadSanitizer needs ASLR disabled for its shadow mapping on
 some kernels — e.g. run the test binaries under `setarch -R`.)
 
-## Using JomoDB as a library
+## Using JomoDB-Z as a library
 
-JomoDB is an embedded library: build it once as a static
+JomoDB-Z is an embedded library: build it once as a static
 archive and link it into your own program. The only header a
 consumer needs is `include/jomodb/jomodb.hpp`; the library
 itself depends on nothing beyond a C++23 standard library and
