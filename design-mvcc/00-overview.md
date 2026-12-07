@@ -198,8 +198,11 @@ Component responsibilities, briefly (details in the sibling documents):
 - **Buffer pool** — unchanged Clock design. It reports dirty-page
   information to the checkpoint writer and the DPT.
 - **Free space map** — an in-memory map of per-page free space,
-  persisted inside the DB file, used to find leaves with room for an
-  insert without descending into full pages (`05`).
+  used to find leaves with room for an insert without descending
+  into full pages (`05`). It is derived state, never stored in the
+  DB file: each checkpoint snapshots it into the WAL as
+  FsmSnapshot records, and at open it is rebuilt from the latest
+  snapshot plus a reachability walk (`05` section 7).
 - **Meta page** — a fixed page of the DB file holding the restart
   certificate: the LSN from which recovery must start, the next
   transaction ID, the checkpoint bookkeeping, and a checksum. Its
@@ -246,7 +249,7 @@ Component responsibilities, briefly (details in the sibling documents):
 
 A database is a small file family, not the two files of the old
 design. The DB file sits at `filepath`; its contents change (it now
-contains the meta pages and the FSM pages). The WAL is a sequence
+also contains the meta pages). The WAL is a sequence
 of fixed-size segment files named `filepath + ".wal.0000000001"`,
 `filepath + ".wal.0000000002"`, …: an LSN is a byte offset in the
 logical stream the segments concatenate in number order, and a
@@ -291,7 +294,7 @@ src/
     page.hpp/.cpp           4 KiB page layout and codec
     buffer_pool.hpp/.cpp    Clock buffer pool
     meta_page.hpp/.cpp      meta page codec (format: doc 03)
-    free_space_map.hpp/.cpp in-memory FSM + persistence (doc 05)
+    free_space_map.hpp/.cpp in-memory FSM, WAL-snapshotted (doc 05)
   tree/
     tree.hpp/.cpp           B-link tree over versioned entries
   wal/
