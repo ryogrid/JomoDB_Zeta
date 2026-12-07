@@ -1,0 +1,11 @@
+{
+  "id": "page-6.2-a2",
+  "kind": "page",
+  "title": "write page: ログマネージャ:追記・フラッシュ・切り捨て",
+  "prompt_file": "/home/hatch/workspace/JomoDB_Zeta-wiki/deepwiki-latest-ja/.dwwm/tasks/page-6.2-a2.prompt.md",
+  "expected": {
+    "target_file": "/home/hatch/workspace/JomoDB_Zeta-wiki/deepwiki-latest-ja/6-WAL-and-Checkpoint/6.2-Log-Manager.md"
+  },
+  "attempt": 2,
+  "issued_at": "2026-12-07T22:30:06Z"
+}

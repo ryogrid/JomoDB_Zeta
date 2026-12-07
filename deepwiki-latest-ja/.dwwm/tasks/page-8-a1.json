@@ -1,0 +1,11 @@
+{
+  "id": "page-8-a1",
+  "kind": "page",
+  "title": "write page: スケジューラと保守",
+  "prompt_file": "/home/hatch/workspace/JomoDB_Zeta-wiki/deepwiki-latest-ja/.dwwm/tasks/page-8-a1.prompt.md",
+  "expected": {
+    "target_file": "/home/hatch/workspace/JomoDB_Zeta-wiki/deepwiki-latest-ja/8-Scheduler-and-Maintenance.md"
+  },
+  "attempt": 1,
+  "issued_at": "2026-12-07T22:27:00Z"
+}

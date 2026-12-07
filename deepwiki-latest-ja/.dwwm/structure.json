@@ -1,0 +1,692 @@
+{
+  "pages": [
+    {
+      "id": "1",
+      "title": "概要",
+      "file": "1-Overview.md",
+      "parent": null,
+      "kind": "index",
+      "sources": [
+        "src/core/jomodb.cpp",
+        "src/core/db_inner.hpp",
+        "src/cli/main.cpp"
+      ],
+      "diagrams": [
+        "flowchart"
+      ]
+    },
+    {
+      "id": "2",
+      "title": "コア:公開APIとトランザクション実行",
+      "file": "2-Core.md",
+      "parent": null,
+      "kind": "section",
+      "sources": [
+        "src/core/jomodb.cpp",
+        "src/core/db_inner.hpp",
+        "src/core/tx_state.hpp"
+      ],
+      "diagrams": [
+        "flowchart"
+      ]
+    },
+    {
+      "id": "2.1",
+      "title": "公開API:DbとTxの表側",
+      "file": "2-Core/2.1-Public-API.md",
+      "parent": "2",
+      "kind": "leaf",
+      "sources": [
+        "src/core/jomodb.cpp",
+        "src/core/db_inner.hpp"
+      ],
+      "diagrams": [
+        "sequence"
+      ]
+    },
+    {
+      "id": "2.2",
+      "title": "DbInner:データベース中核状態",
+      "file": "2-Core/2.2-DbInner.md",
+      "parent": "2",
+      "kind": "section",
+      "sources": [
+        "src/core/db_inner.hpp",
+        "src/core/tx_state.hpp"
+      ],
+      "diagrams": [
+        "flowchart"
+      ]
+    },
+    {
+      "id": "2.2.1",
+      "title": "TxStatusとトランザクション登録簿",
+      "file": "2-Core/2.2-DbInner/2.2.1-Tx-Status-Registry.md",
+      "parent": "2.2",
+      "kind": "leaf",
+      "sources": [
+        "src/core/db_inner.hpp",
+        "src/core/db_inner.cpp"
+      ],
+      "diagrams": [
+        "flowchart"
+      ]
+    },
+    {
+      "id": "2.2.2",
+      "title": "DbInnerのライフサイクルと内部調整",
+      "file": "2-Core/2.2-DbInner/2.2.2-DbInner-Lifecycle.md",
+      "parent": "2.2",
+      "kind": "leaf",
+      "sources": [
+        "src/core/db_inner.cpp",
+        "src/core/db_inner.hpp"
+      ],
+      "diagrams": [
+        "sequence"
+      ]
+    },
+    {
+      "id": "2.3",
+      "title": "トランザクションの実行",
+      "file": "2-Core/2.3-Transaction-Execution.md",
+      "parent": "2",
+      "kind": "section",
+      "sources": [
+        "src/core/tx.cpp",
+        "src/core/tx_state.hpp"
+      ],
+      "diagrams": [
+        "flowchart"
+      ]
+    },
+    {
+      "id": "2.3.1",
+      "title": "TxState:トランザクションの作業状態",
+      "file": "2-Core/2.3-Transaction-Execution/2.3.1-Tx-State.md",
+      "parent": "2.3",
+      "kind": "leaf",
+      "sources": [
+        "src/core/tx_state.hpp",
+        "src/core/tx.cpp"
+      ],
+      "diagrams": [
+        "flowchart"
+      ]
+    },
+    {
+      "id": "2.3.2",
+      "title": "読み取りとスナップショット可視性",
+      "file": "2-Core/2.3-Transaction-Execution/2.3.2-Reads-and-Snapshot-Visibility.md",
+      "parent": "2.3",
+      "kind": "leaf",
+      "sources": [
+        "src/core/tx.cpp",
+        "src/tx/version_store.hpp",
+        "src/tx/version_store.cpp"
+      ],
+      "diagrams": [
+        "sequence"
+      ]
+    },
+    {
+      "id": "2.3.3",
+      "title": "書き込み・コミット・アボートとFCW",
+      "file": "2-Core/2.3-Transaction-Execution/2.3.3-Writes-Commit-Abort-FCW.md",
+      "parent": "2.3",
+      "kind": "leaf",
+      "sources": [
+        "src/core/tx.cpp",
+        "src/tx/lock_manager.hpp"
+      ],
+      "diagrams": [
+        "sequence"
+      ]
+    },
+    {
+      "id": "2.3.4",
+      "title": "ストリーミングAPI",
+      "file": "2-Core/2.3-Transaction-Execution/2.3.4-Streaming-API.md",
+      "parent": "2.3",
+      "kind": "leaf",
+      "sources": [
+        "src/core/stream_state.hpp",
+        "src/core/tx.cpp"
+      ],
+      "diagrams": [
+        "sequence"
+      ]
+    },
+    {
+      "id": "3",
+      "title": "B-linkツリー",
+      "file": "3-B-Link-Tree.md",
+      "parent": null,
+      "kind": "section",
+      "sources": [
+        "src/tree/tree.hpp",
+        "src/storage/page.hpp"
+      ],
+      "diagrams": [
+        "flowchart"
+      ]
+    },
+    {
+      "id": "3.1",
+      "title": "ツリーの構造と操作",
+      "file": "3-B-Link-Tree/3.1-Tree-Operations.md",
+      "parent": "3",
+      "kind": "section",
+      "sources": [
+        "src/tree/tree.hpp",
+        "src/tree/tree.cpp"
+      ],
+      "diagrams": [
+        "flowchart"
+      ]
+    },
+    {
+      "id": "3.1.1",
+      "title": "探索・走査と右リンク追跡",
+      "file": "3-B-Link-Tree/3.1-Tree-Operations/3.1.1-Search-and-Scan.md",
+      "parent": "3.1",
+      "kind": "leaf",
+      "sources": [
+        "src/tree/tree.cpp",
+        "src/tree/tree.hpp"
+      ],
+      "diagrams": [
+        "flowchart"
+      ]
+    },
+    {
+      "id": "3.1.2",
+      "title": "挿入・削除と構造変更",
+      "file": "3-B-Link-Tree/3.1-Tree-Operations/3.1.2-Insert-Delete-Restructure.md",
+      "parent": "3.1",
+      "kind": "leaf",
+      "sources": [
+        "src/tree/tree.cpp",
+        "src/tree/tree.hpp",
+        "src/tree/page_diff.hpp"
+      ],
+      "diagrams": [
+        "flowchart"
+      ]
+    },
+    {
+      "id": "3.2",
+      "title": "ページ差分と変更シンク",
+      "file": "3-B-Link-Tree/3.2-Page-Diff-and-Change-Sink.md",
+      "parent": "3",
+      "kind": "leaf",
+      "sources": [
+        "src/tree/page_diff.hpp",
+        "src/tree/page_change_sink.hpp",
+        "src/tree/tree.cpp"
+      ],
+      "diagrams": [
+        "flowchart"
+      ]
+    },
+    {
+      "id": "3.3",
+      "title": "オーバーフローチェーン",
+      "file": "3-B-Link-Tree/3.3-Overflow-Chains.md",
+      "parent": "3",
+      "kind": "leaf",
+      "sources": [
+        "src/tree/overflow_chain.hpp",
+        "src/tree/overflow_chain.cpp",
+        "src/storage/page.hpp"
+      ],
+      "diagrams": [
+        "flowchart"
+      ]
+    },
+    {
+      "id": "4",
+      "title": "ページとストレージ",
+      "file": "4-Storage.md",
+      "parent": null,
+      "kind": "section",
+      "sources": [
+        "src/storage/page.hpp",
+        "src/storage/buffer_pool.hpp"
+      ],
+      "diagrams": [
+        "flowchart"
+      ]
+    },
+    {
+      "id": "4.1",
+      "title": "ページ形式",
+      "file": "4-Storage/4.1-Page-Format.md",
+      "parent": "4",
+      "kind": "section",
+      "sources": [
+        "src/storage/page.hpp",
+        "src/storage/page.cpp"
+      ],
+      "diagrams": [
+        "flowchart"
+      ]
+    },
+    {
+      "id": "4.1.1",
+      "title": "TreePage:セル配置とレイアウト",
+      "file": "4-Storage/4.1-Page-Format/4.1.1-Tree-Page-Layout.md",
+      "parent": "4.1",
+      "kind": "leaf",
+      "sources": [
+        "src/storage/page.hpp",
+        "src/storage/page.cpp"
+      ],
+      "diagrams": [
+        "flowchart"
+      ]
+    },
+    {
+      "id": "4.1.2",
+      "title": "OverflowPage:ヘッダとペイロード",
+      "file": "4-Storage/4.1-Page-Format/4.1.2-Overflow-Page.md",
+      "parent": "4.1",
+      "kind": "leaf",
+      "sources": [
+        "src/storage/page.cpp",
+        "src/storage/page.hpp"
+      ],
+      "diagrams": [
+        "flowchart"
+      ]
+    },
+    {
+      "id": "4.2",
+      "title": "バッファプールとClock退避",
+      "file": "4-Storage/4.2-Buffer-Pool.md",
+      "parent": "4",
+      "kind": "leaf",
+      "sources": [
+        "src/storage/buffer_pool.hpp",
+        "src/storage/buffer_pool.cpp"
+      ],
+      "diagrams": [
+        "flowchart"
+      ]
+    },
+    {
+      "id": "4.3",
+      "title": "ディスクマネージャとファイル",
+      "file": "4-Storage/4.3-Disk-Manager-and-Files.md",
+      "parent": "4",
+      "kind": "leaf",
+      "sources": [
+        "src/storage/disk_manager.hpp",
+        "src/storage/disk_manager.cpp",
+        "src/storage/file.hpp",
+        "src/storage/file.cpp"
+      ],
+      "diagrams": [
+        "flowchart"
+      ]
+    },
+    {
+      "id": "4.4",
+      "title": "メタページ",
+      "file": "4-Storage/4.4-Meta-Page.md",
+      "parent": "4",
+      "kind": "leaf",
+      "sources": [
+        "src/storage/meta_page.hpp",
+        "src/storage/meta_page.cpp"
+      ],
+      "diagrams": [
+        "flowchart"
+      ]
+    },
+    {
+      "id": "4.5",
+      "title": "空き容量マップ",
+      "file": "4-Storage/4.5-Free-Space-Map.md",
+      "parent": "4",
+      "kind": "leaf",
+      "sources": [
+        "src/storage/free_space_map.hpp",
+        "src/storage/free_space_map.cpp"
+      ],
+      "diagrams": [
+        "flowchart"
+      ]
+    },
+    {
+      "id": "5",
+      "title": "トランザクション基盤",
+      "file": "5-Transaction-Infrastructure.md",
+      "parent": null,
+      "kind": "section",
+      "sources": [
+        "src/tx/version_store.hpp",
+        "src/tx/lock_manager.hpp"
+      ],
+      "diagrams": [
+        "flowchart"
+      ]
+    },
+    {
+      "id": "5.1",
+      "title": "バージョンストアと版チェーン",
+      "file": "5-Transaction-Infrastructure/5.1-Version-Store.md",
+      "parent": "5",
+      "kind": "leaf",
+      "sources": [
+        "src/tx/version_store.hpp",
+        "src/tx/version_store.cpp"
+      ],
+      "diagrams": [
+        "flowchart"
+      ]
+    },
+    {
+      "id": "5.2",
+      "title": "ロックマネージャ:待機する2PL",
+      "file": "5-Transaction-Infrastructure/5.2-Lock-Manager.md",
+      "parent": "5",
+      "kind": "leaf",
+      "sources": [
+        "src/tx/lock_manager.hpp",
+        "src/tx/lock_manager.cpp"
+      ],
+      "diagrams": [
+        "sequence"
+      ]
+    },
+    {
+      "id": "5.3",
+      "title": "メモリ予算とスピル",
+      "file": "5-Transaction-Infrastructure/5.3-Memory-and-Spill.md",
+      "parent": "5",
+      "kind": "section",
+      "sources": [
+        "src/tx/memory_budget.hpp",
+        "src/tx/spill_file.hpp"
+      ],
+      "diagrams": [
+        "flowchart"
+      ]
+    },
+    {
+      "id": "5.3.1",
+      "title": "トランザクションメモリ予算",
+      "file": "5-Transaction-Infrastructure/5.3-Memory-and-Spill/5.3.1-Memory-Budget.md",
+      "parent": "5.3",
+      "kind": "leaf",
+      "sources": [
+        "src/tx/memory_budget.hpp",
+        "src/tx/spill_file.hpp"
+      ],
+      "diagrams": [
+        "flowchart"
+      ]
+    },
+    {
+      "id": "5.3.2",
+      "title": "スピルファイル",
+      "file": "5-Transaction-Infrastructure/5.3-Memory-and-Spill/5.3.2-Spill-File.md",
+      "parent": "5.3",
+      "kind": "leaf",
+      "sources": [
+        "src/tx/spill_file.hpp",
+        "src/tx/spill_file.cpp"
+      ],
+      "diagrams": [
+        "flowchart"
+      ]
+    },
+    {
+      "id": "6",
+      "title": "WALとチェックポイント",
+      "file": "6-WAL-and-Checkpoint.md",
+      "parent": null,
+      "kind": "section",
+      "sources": [
+        "src/wal/log_record.hpp",
+        "src/wal/log_manager.hpp"
+      ],
+      "diagrams": [
+        "flowchart"
+      ]
+    },
+    {
+      "id": "6.1",
+      "title": "ログレコード形式とコーデック",
+      "file": "6-WAL-and-Checkpoint/6.1-Log-Records.md",
+      "parent": "6",
+      "kind": "leaf",
+      "sources": [
+        "src/wal/log_record.hpp",
+        "src/wal/log_record.cpp"
+      ],
+      "diagrams": [
+        "flowchart"
+      ]
+    },
+    {
+      "id": "6.2",
+      "title": "ログマネージャ:追記・フラッシュ・切り捨て",
+      "file": "6-WAL-and-Checkpoint/6.2-Log-Manager.md",
+      "parent": "6",
+      "kind": "leaf",
+      "sources": [
+        "src/wal/log_manager.hpp",
+        "src/wal/log_manager.cpp"
+      ],
+      "diagrams": [
+        "flowchart"
+      ]
+    },
+    {
+      "id": "6.3",
+      "title": "チェックポイントプロトコル",
+      "file": "6-WAL-and-Checkpoint/6.3-Checkpoint.md",
+      "parent": "6",
+      "kind": "leaf",
+      "sources": [
+        "src/wal/checkpoint.hpp",
+        "src/wal/checkpoint.cpp",
+        "src/wal/log_manager.hpp"
+      ],
+      "diagrams": [
+        "sequence"
+      ]
+    },
+    {
+      "id": "7",
+      "title": "リカバリ",
+      "file": "7-Recovery.md",
+      "parent": null,
+      "kind": "section",
+      "sources": [
+        "src/recovery/recovery.hpp",
+        "src/wal/log_manager.hpp"
+      ],
+      "diagrams": [
+        "flowchart"
+      ]
+    },
+    {
+      "id": "7.1",
+      "title": "解析フェーズ:ATTとDPTの再構築",
+      "file": "7-Recovery/7.1-Analysis-Phase.md",
+      "parent": "7",
+      "kind": "leaf",
+      "sources": [
+        "src/recovery/recovery.cpp",
+        "src/recovery/recovery.hpp",
+        "src/wal/log_record.hpp"
+      ],
+      "diagrams": [
+        "flowchart"
+      ]
+    },
+    {
+      "id": "7.2",
+      "title": "REDO・UNDOと高速再起動",
+      "file": "7-Recovery/7.2-Redo-Undo-and-Fast-Restart.md",
+      "parent": "7",
+      "kind": "leaf",
+      "sources": [
+        "src/recovery/recovery.cpp",
+        "src/recovery/recovery.hpp",
+        "src/storage/meta_page.hpp"
+      ],
+      "diagrams": [
+        "sequence"
+      ]
+    },
+    {
+      "id": "8",
+      "title": "スケジューラと保守",
+      "file": "8-Scheduler-and-Maintenance.md",
+      "parent": null,
+      "kind": "section",
+      "sources": [
+        "src/scheduler/scheduler.hpp",
+        "src/scheduler/vacuum.hpp"
+      ],
+      "diagrams": [
+        "flowchart"
+      ]
+    },
+    {
+      "id": "8.1",
+      "title": "バックグラウンドスケジューラ",
+      "file": "8-Scheduler-and-Maintenance/8.1-Scheduler.md",
+      "parent": "8",
+      "kind": "leaf",
+      "sources": [
+        "src/scheduler/scheduler.hpp",
+        "src/scheduler/scheduler.cpp"
+      ],
+      "diagrams": [
+        "flowchart"
+      ]
+    },
+    {
+      "id": "8.2",
+      "title": "バキュームと到達可能性GC",
+      "file": "8-Scheduler-and-Maintenance/8.2-Vacuum.md",
+      "parent": "8",
+      "kind": "leaf",
+      "sources": [
+        "src/scheduler/vacuum.hpp",
+        "src/scheduler/vacuum.cpp",
+        "src/storage/free_space_map.hpp"
+      ],
+      "diagrams": [
+        "flowchart"
+      ]
+    },
+    {
+      "id": "9",
+      "title": "共通基盤",
+      "file": "9-Common.md",
+      "parent": null,
+      "kind": "section",
+      "sources": [
+        "src/common/config.hpp",
+        "src/common/text_log.hpp"
+      ],
+      "diagrams": [
+        "flowchart"
+      ]
+    },
+    {
+      "id": "9.1",
+      "title": "設定ファイルと検証",
+      "file": "9-Common/9.1-Configuration.md",
+      "parent": "9",
+      "kind": "leaf",
+      "sources": [
+        "src/common/config.hpp",
+        "src/common/config.cpp"
+      ],
+      "diagrams": [
+        "flowchart"
+      ]
+    },
+    {
+      "id": "9.2",
+      "title": "CRC32Cチェックサム",
+      "file": "9-Common/9.2-CRC32C.md",
+      "parent": "9",
+      "kind": "leaf",
+      "sources": [
+        "src/common/crc32c.hpp",
+        "src/storage/page.hpp"
+      ],
+      "diagrams": [
+        "flowchart"
+      ]
+    },
+    {
+      "id": "9.3",
+      "title": "テキストログ",
+      "file": "9-Common/9.3-Text-Log.md",
+      "parent": "9",
+      "kind": "leaf",
+      "sources": [
+        "src/common/text_log.hpp",
+        "src/common/text_log.cpp"
+      ],
+      "diagrams": [
+        "flowchart"
+      ]
+    },
+    {
+      "id": "10",
+      "title": "対話型CLI(REPL)",
+      "file": "10-CLI.md",
+      "parent": null,
+      "kind": "leaf",
+      "sources": [
+        "src/cli/main.cpp",
+        "src/core/jomodb.cpp"
+      ],
+      "diagrams": [
+        "sequence"
+      ]
+    },
+    {
+      "id": "11",
+      "title": "並行性モデルと不変条件",
+      "file": "11-Concurrency-Model.md",
+      "parent": null,
+      "kind": "leaf",
+      "sources": [
+        "src/tx/lock_manager.hpp",
+        "src/storage/buffer_pool.hpp",
+        "src/scheduler/scheduler.hpp",
+        "src/core/tx_state.hpp",
+        "src/core/db_inner.hpp"
+      ],
+      "diagrams": [
+        "flowchart"
+      ]
+    },
+    {
+      "id": "12",
+      "title": "用語集",
+      "file": "12-Glossary.md",
+      "parent": null,
+      "kind": "leaf",
+      "sources": [
+        "src/wal/log_record.hpp",
+        "src/storage/page.hpp",
+        "src/core/tx_state.hpp"
+      ],
+      "diagrams": [
+        "flowchart"
+      ]
+    }
+  ]
+}

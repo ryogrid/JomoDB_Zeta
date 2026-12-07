@@ -1,0 +1,11 @@
+{
+  "id": "page-11-a2",
+  "kind": "page",
+  "title": "write page: 並行性モデルと不変条件",
+  "prompt_file": "/home/hatch/workspace/JomoDB_Zeta-wiki/deepwiki-latest-ja/.dwwm/tasks/page-11-a2.prompt.md",
+  "expected": {
+    "target_file": "/home/hatch/workspace/JomoDB_Zeta-wiki/deepwiki-latest-ja/11-Concurrency-Model.md"
+  },
+  "attempt": 2,
+  "issued_at": "2026-12-07T22:30:07Z"
+}

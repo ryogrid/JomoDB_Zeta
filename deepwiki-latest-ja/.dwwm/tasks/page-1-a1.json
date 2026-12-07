@@ -1,0 +1,11 @@
+{
+  "id": "page-1-a1",
+  "kind": "page",
+  "title": "write page: 概要",
+  "prompt_file": "/home/hatch/workspace/JomoDB_Zeta-wiki/deepwiki-latest-ja/.dwwm/tasks/page-1-a1.prompt.md",
+  "expected": {
+    "target_file": "/home/hatch/workspace/JomoDB_Zeta-wiki/deepwiki-latest-ja/1-Overview.md"
+  },
+  "attempt": 1,
+  "issued_at": "2026-12-07T22:27:00Z"
+}

@@ -1,0 +1,11 @@
+{
+  "id": "page-3.1.1-a2",
+  "kind": "page",
+  "title": "write page: 探索・走査と右リンク追跡",
+  "prompt_file": "/home/hatch/workspace/JomoDB_Zeta-wiki/deepwiki-latest-ja/.dwwm/tasks/page-3.1.1-a2.prompt.md",
+  "expected": {
+    "target_file": "/home/hatch/workspace/JomoDB_Zeta-wiki/deepwiki-latest-ja/3-B-Link-Tree/3.1-Tree-Operations/3.1.1-Search-and-Scan.md"
+  },
+  "attempt": 2,
+  "issued_at": "2026-12-07T22:30:06Z"
+}

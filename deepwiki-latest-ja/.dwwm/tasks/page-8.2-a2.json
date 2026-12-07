@@ -1,0 +1,11 @@
+{
+  "id": "page-8.2-a2",
+  "kind": "page",
+  "title": "write page: バキュームと到達可能性GC",
+  "prompt_file": "/home/hatch/workspace/JomoDB_Zeta-wiki/deepwiki-latest-ja/.dwwm/tasks/page-8.2-a2.prompt.md",
+  "expected": {
+    "target_file": "/home/hatch/workspace/JomoDB_Zeta-wiki/deepwiki-latest-ja/8-Scheduler-and-Maintenance/8.2-Vacuum.md"
+  },
+  "attempt": 2,
+  "issued_at": "2026-12-07T22:30:07Z"
+}
