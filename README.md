@@ -1,7 +1,7 @@
 # JomoDB-Z
 
-A Embedded on-disk key-value store written in C++23,
-for x86-64 Linux and AArch64 macOS.  
+A embedded on-disk key-value store written in C++23,
+for x86-64 Linux and AArch64 macOS.
 
 
 JomoDB-Z stores key/value pairs in a single namespace on top of a
@@ -34,7 +34,7 @@ concurrency control and recovery machinery:
 - A free space map, background vacuum, and a background
   scheduler thread that runs checkpoints, vacuum, and deadlock
   sweeps.
-- A configuration file (`JomoDB-Z.conf`) read at open, and an
+- A configuration file (`jomodb.conf`) read at open, and an
   optional human-readable text log.
 
 A later addition ([`design-mvcc/08`](design-mvcc/08-streaming-api.md))
